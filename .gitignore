@@ -1,0 +1,8 @@
+node_modules
+.env
+.tg-sync-state.json
+.tg-activity-log.json
+.tg-session-pending.json
+.pinned-tracker.json
+.pinned-tracker.json.migrated
+*.log
