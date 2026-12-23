@@ -1,0 +1,1674 @@
+/* Off Days & Downtime Module — Calm, 8px-grid, tabular-figure design system.
+   Reuses existing theme tokens from index.html without altering any existing screen. */
+
+:root {
+  /* Fixed party palette (consistent everywhere; never overlaps score green/amber/red) */
+  --od-driver: #60a5fa;
+  --od-dispatch: #a78bfa;
+  --od-broker: #f472b6;
+  --od-shop: #fb923c;
+  --od-hr: #38bdf8;
+  --od-weather: #2dd4bf;
+  --od-accident: #e879f9;
+  --od-home: #94a3b8;
+
+  /* Score status colors — strictly green / amber / red, always paired with text label */
+  --od-excellent: #38c182;
+  --od-good: #52d198;
+  --od-weak: #e5a93b;
+  --od-critical: #f06a62;
+}
+
+/* ───────── Module Shell & Sticky Header ───────── */
+.od-wrap {
+  max-width: 1320px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding-bottom: 64px;
+}
+
+.od-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.od-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.od-title-group h1 {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.od-subtitle {
+  color: var(--mut);
+  font-size: 13.5px;
+  margin: 0;
+}
+
+.od-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.od-log-cta {
+  background: var(--acc);
+  border: 1px solid var(--acc);
+  color: #06101d;
+  font-weight: 600;
+  padding: 10px 18px;
+  border-radius: 10px;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-shadow: 0 2px 12px rgba(91, 156, 245, 0.25);
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.od-log-cta:hover {
+  background: var(--acc-hover);
+  border-color: var(--acc-hover);
+}
+
+.od-log-cta:focus-visible,
+.od-tab:focus-visible,
+.od-chip:focus-visible,
+.od-cal-day:focus-visible,
+.od-bar-row:focus-visible,
+.od-hm-row:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+
+/* Sub-navigation tabs + Month Picker Row */
+.od-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+}
+
+.od-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.od-tabs::-webkit-scrollbar { display: none; }
+
+.od-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--mut);
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.od-tab:hover {
+  background: var(--s2);
+  color: var(--ink);
+}
+
+.od-tab.on {
+  background: var(--accbg);
+  color: var(--acc);
+  border-color: rgba(91, 156, 245, 0.3);
+  font-weight: 600;
+}
+
+.od-month-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--s1);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 4px;
+}
+
+.od-month-picker button {
+  background: transparent;
+  border: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--mut);
+  font-size: 14px;
+}
+
+.od-month-picker button:hover {
+  background: var(--s2);
+  color: var(--ink);
+}
+
+.od-month-label {
+  font-weight: 600;
+  font-size: 14px;
+  min-width: 124px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ───────── Cards, Typography & States ───────── */
+.od-card {
+  background: var(--s1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 24px;
+}
+
+.od-card.flush {
+  padding: 0;
+  overflow: hidden;
+}
+
+.od-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.od-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0;
+}
+
+.od-card-sub {
+  font-size: 12.5px;
+  color: var(--mut);
+  margin: 4px 0 0;
+}
+
+.od-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.od-empty {
+  text-align: center;
+  padding: 48px 24px;
+  color: var(--mut);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.od-empty h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 16px;
+}
+
+.od-empty p {
+  margin: 0;
+  max-width: 440px;
+  font-size: 13.5px;
+}
+
+.od-loading {
+  display: grid;
+  gap: 16px;
+}
+
+.od-skel {
+  height: 96px;
+  border-radius: var(--radius);
+  background: linear-gradient(90deg, var(--s1) 25%, var(--s2) 50%, var(--s1) 75%);
+  background-size: 200% 100%;
+  animation: odPulse 1.4s ease-in-out infinite;
+  border: 1px solid var(--line-soft);
+}
+
+@keyframes odPulse {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.od-error-box {
+  background: var(--badbg);
+  border: 1px solid rgba(240, 106, 98, 0.38);
+  color: #ffd3d0;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ───────── Score Bands & Party Badges ───────── */
+.od-band {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.od-band.excellent { background: rgba(56, 193, 130, 0.16); color: var(--od-excellent); border: 1px solid rgba(56, 193, 130, 0.35); }
+.od-band.good      { background: rgba(82, 209, 152, 0.14); color: var(--od-good); border: 1px solid rgba(82, 209, 152, 0.3); }
+.od-band.weak      { background: rgba(229, 169, 59, 0.16); color: var(--od-weak); border: 1px solid rgba(229, 169, 59, 0.35); }
+.od-band.critical  { background: rgba(240, 106, 98, 0.16); color: var(--od-critical); border: 1px solid rgba(240, 106, 98, 0.35); }
+.od-band.none      { background: var(--s2); color: var(--mut); border: 1px solid var(--line); }
+
+.od-party-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--p-color, #94a3b8) 14%, transparent);
+  color: var(--p-color, #94a3b8);
+  border: 1px solid color-mix(in srgb, var(--p-color, #94a3b8) 35%, transparent);
+  white-space: nowrap;
+}
+
+.od-party-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--p-color, #94a3b8);
+  flex-shrink: 0;
+}
+
+/* ───────── Overview: Hero Row (Score Ring + 5 KPI Cards) ───────── */
+.od-hero {
+  display: grid;
+  grid-template-columns: 248px 1fr;
+  gap: 16px;
+  align-items: stretch;
+}
+
+.od-score-card {
+  background: var(--s1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.od-ring-wrap {
+  position: relative;
+  width: 144px;
+  height: 144px;
+  display: grid;
+  place-items: center;
+}
+
+.od-ring-svg {
+  width: 144px;
+  height: 144px;
+  transform: rotate(-90deg);
+}
+
+.od-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.od-ring-val {
+  font-size: 38px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-ring-sub {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--mut);
+}
+
+.od-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(184px, 1fr));
+  gap: 16px;
+}
+
+.od-kpi {
+  background: var(--s1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.od-kpi-lbl {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--mut);
+}
+
+.od-kpi-val {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.od-kpi-meaning {
+  font-size: 12.5px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+
+/* ───────── Two-column grids & Charts ───────── */
+.od-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.od-chart-box {
+  position: relative;
+  width: 100%;
+  overflow-x: auto;
+}
+
+.od-chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.od-tooltip {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  background: #0d141e;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  max-width: 260px;
+}
+
+/* Pareto Horizontal Bars */
+.od-pareto {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.od-bar-row {
+  display: grid;
+  grid-template-columns: 152px 1fr 72px;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+  margin: 0 -8px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  width: calc(100% + 16px);
+}
+
+.od-bar-row:hover {
+  background: var(--s2);
+}
+
+.od-bar-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.od-bar-track {
+  height: 12px;
+  background: var(--s2);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.od-bar-fill {
+  height: 100%;
+  border-radius: 6px;
+  transition: width 0.25s ease;
+}
+
+.od-bar-val {
+  font-size: 13px;
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+/* Fix First Cards */
+.od-fix-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.od-fix-item {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.od-fix-item:hover {
+  border-color: var(--acc);
+  background: var(--s3);
+}
+
+.od-fix-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.od-fix-gain {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--od-excellent);
+  font-variant-numeric: tabular-nums;
+}
+
+.od-fix-days {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-fix-action {
+  font-size: 13px;
+  color: var(--mut);
+  line-height: 1.45;
+}
+
+/* Still Off & Top Repeat Drivers Lists */
+.od-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.od-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--s2);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+}
+
+.od-list-row.clickable {
+  cursor: pointer;
+}
+
+.od-list-row.clickable:hover {
+  border-color: var(--line);
+  background: var(--s3);
+}
+
+/* ───────── Overview: Weekly Statistics Section ───────── */
+.od-wk-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 3px;
+  flex-wrap: wrap;
+}
+
+.od-wk-pick-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--mut);
+  padding: 5px 11px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.od-wk-pick-btn:hover {
+  color: var(--ink);
+  background: var(--s3);
+}
+
+.od-wk-pick-btn.on {
+  background: var(--accbg);
+  color: var(--acc);
+  border-color: rgba(91, 156, 245, 0.35);
+  font-weight: 600;
+}
+
+.od-wk-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--acc);
+  display: inline-block;
+}
+
+.od-ov-wk-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.od-ov-wk-tile {
+  background: var(--s2);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.od-ov-wk-k {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--mut);
+}
+
+.od-ov-wk-v {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.od-ov-wk-sub {
+  font-size: 12px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+
+.od-wk-daily-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
+  gap: 8px;
+}
+
+.od-wk-day-chip {
+  background: var(--s2);
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  padding: 10px 8px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.od-wk-day-chip.today {
+  border-color: rgba(91, 156, 245, 0.55);
+}
+
+.od-wk-day-chip.future {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.od-wk-day-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mut);
+}
+
+.od-wk-day-pct {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-wk-day-off {
+  font-size: 11px;
+  color: var(--mut);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ───────── Weeks Tab (Selector Cards + Day x Truck Matrix) ───────── */
+.od-weeks-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.od-week-card {
+  background: var(--s1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+  text-align: left;
+}
+
+.od-week-card:hover {
+  background: var(--s2);
+  border-color: rgba(91, 156, 245, 0.35);
+}
+
+.od-week-card.selected {
+  border-color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 7%, var(--s1));
+  box-shadow: 0 0 0 1px rgba(91, 156, 245, 0.3);
+}
+
+.od-week-card.current:not(.selected) {
+  border-color: rgba(91, 156, 245, 0.4);
+}
+
+.od-week-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.od-week-score {
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-week-summary {
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.5;
+  background: rgba(22, 31, 44, 0.55);
+  border-left: 3px solid var(--acc);
+  padding: 10px 14px;
+  border-radius: 0 8px 8px 0;
+}
+
+.od-week-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Week Matrix: Rows = Trucks, Columns = Week Days */
+.od-wm-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--s1);
+}
+
+.od-wm-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  min-width: 720px;
+}
+
+.od-wm-table th,
+.od-wm-table td {
+  padding: 6px 5px;
+  border-bottom: 1px solid var(--line-soft);
+  text-align: center;
+  vertical-align: middle;
+}
+
+.od-wm-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--s2);
+  z-index: 2;
+  padding: 10px 6px;
+  min-width: 82px;
+  border-bottom: 1px solid var(--line);
+}
+
+.od-wm-table thead th.is-today {
+  box-shadow: inset 0 -2px 0 var(--acc);
+}
+
+.od-wm-day-th-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.od-wm-day-th-sub {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+  white-space: nowrap;
+}
+
+.od-wm-sticky {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  background: var(--s1);
+  border-right: 1px solid var(--line);
+  text-align: left !important;
+  padding: 8px 12px !important;
+  min-width: 196px;
+  width: 210px;
+  white-space: nowrap;
+}
+
+.od-wm-table thead th.od-wm-sticky {
+  background: var(--s2);
+  z-index: 4;
+}
+
+.od-wm-table tfoot td {
+  background: var(--s2);
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 9px 6px;
+}
+
+.od-wm-table tfoot td.od-wm-sticky {
+  background: var(--s2);
+}
+
+.od-wm-trk-row:hover td {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.od-wm-trk-row:hover .od-wm-sticky {
+  background: var(--s2);
+}
+
+.od-wm-trk-cell {
+  cursor: pointer;
+}
+
+.od-trk-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.od-trk-log-mini {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  color: var(--mut);
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.od-trk-log-mini:hover {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #06101d;
+}
+
+.od-wm-cell {
+  width: 100%;
+  min-width: 64px;
+  max-width: 110px;
+  height: 30px;
+  border-radius: 6px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #06101d;
+  transition: transform 0.1s ease, filter 0.1s ease;
+  border: 0;
+  padding: 0 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.od-wm-cell.active-ok {
+  background: rgba(255, 255, 255, 0.035);
+  color: transparent;
+  cursor: pointer;
+}
+
+.od-wm-cell.active-ok:hover {
+  background: rgba(91, 156, 245, 0.14);
+  color: var(--acc);
+}
+
+.od-wm-cell.inactive {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.02),
+    rgba(255, 255, 255, 0.02) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  opacity: 0.45;
+  cursor: default;
+}
+
+.od-wm-cell.future {
+  background: transparent;
+  border: 1px dashed var(--line-soft);
+  cursor: default;
+}
+
+.od-wm-cell.hit {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+}
+
+.od-wm-cell.hit:hover {
+  transform: scale(1.04);
+  filter: brightness(1.06);
+}
+
+.od-wm-cell.free-home {
+  box-shadow: inset 0 0 0 2px rgba(238, 242, 247, 0.78);
+}
+
+/* Week Event Digest Feed */
+.od-wk-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.od-wk-feed-item {
+  background: var(--s2);
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--p-color, var(--acc));
+  border-radius: 9px;
+  padding: 12px 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.od-seg {
+  display: inline-flex;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 3px;
+  gap: 3px;
+}
+
+.od-seg button {
+  background: transparent;
+  border: 0;
+  color: var(--mut);
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.od-seg button:hover {
+  color: var(--ink);
+}
+
+.od-seg button.on {
+  background: var(--acc);
+  color: #06101d;
+  font-weight: 600;
+}
+
+.od-seg.full {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  width: 100%;
+}
+
+.od-seg.full button {
+  text-align: center;
+  padding: 7px 8px;
+}
+
+.od-preview-bar.ongoing {
+  background: var(--warnbg);
+  border-color: rgba(229, 169, 59, 0.45);
+  color: #ffe7b8;
+}
+
+/* ───────── Incidents Tab ───────── */
+.od-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.od-filters input[type="search"],
+.od-filters input[type="text"] {
+  min-width: 220px;
+  flex: 1;
+}
+
+.od-table-wrap {
+  overflow-x: auto;
+}
+
+.od-note-cell {
+  max-width: 320px;
+  font-size: 13px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+
+.od-voided-row {
+  opacity: 0.58;
+}
+
+/* ───────── Trucks Heatmap ───────── */
+.od-hm-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--mut);
+}
+
+.od-hm-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--s1);
+}
+
+.od-hm-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+}
+
+.od-hm-table th,
+.od-hm-table td {
+  padding: 4px 2px;
+  border-bottom: 1px solid var(--line-soft);
+  text-align: center;
+}
+
+.od-hm-table th {
+  position: sticky;
+  top: 0;
+  background: var(--s2);
+  font-size: 11px;
+  z-index: 2;
+  padding: 8px 3px;
+}
+
+.od-hm-sticky {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  background: var(--s1);
+  border-right: 1px solid var(--line);
+  text-align: left !important;
+  padding: 6px 14px !important;
+  min-width: 170px;
+}
+
+.od-hm-table th.od-hm-sticky {
+  background: var(--s2);
+  z-index: 4;
+}
+
+.od-hm-row {
+  cursor: pointer;
+}
+
+.od-hm-row:hover .od-hm-sticky {
+  background: var(--s2);
+}
+
+.od-hm-cell {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  margin: 0 auto;
+  background: var(--s2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: #06101d;
+  transition: transform 0.1s ease;
+}
+
+.od-hm-cell.active-ok {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.od-hm-cell.inactive {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.02),
+    rgba(255, 255, 255, 0.02) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  opacity: 0.45;
+}
+
+.od-hm-cell.future {
+  background: transparent;
+  border: 1px dashed var(--line-soft);
+}
+
+.od-hm-cell.hit {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.od-hm-cell.hit:hover {
+  transform: scale(1.18);
+}
+
+.od-hm-cell.free-home {
+  box-shadow: inset 0 0 0 2px rgba(238, 242, 247, 0.7);
+}
+
+/* ───────── Slide-Over Drawer (Logger, Timeline, History) ───────── */
+.od-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(2px);
+  z-index: 50;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+.od-drawer-backdrop.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.od-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(496px, 100vw);
+  background: var(--s1);
+  border-left: 1px solid var(--line);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.5);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.od-drawer.open {
+  transform: translateX(0);
+}
+
+.od-drawer-head {
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.od-drawer-head h2 {
+  font-size: 17px;
+  margin: 0;
+}
+
+.od-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.od-drawer-foot {
+  padding: 14px 24px;
+  border-top: 1px solid var(--line);
+  background: rgba(16, 22, 31, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+/* Searchable Truck Picker */
+.od-picker {
+  position: relative;
+}
+
+.od-picker-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 224px;
+  overflow-y: auto;
+  background: #0d141e;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  z-index: 65;
+  padding: 4px;
+}
+
+.od-picker-opt {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  color: var(--ink);
+  font-size: 13.5px;
+}
+
+.od-picker-opt:hover,
+.od-picker-opt.hi {
+  background: var(--accbg);
+  color: var(--ink);
+}
+
+/* Switches */
+.od-switches {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.od-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.od-switch input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--acc);
+  margin: 0;
+  padding: 0;
+}
+
+/* Calendar Range Picker */
+.od-cal {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.od-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.od-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+}
+
+.od-cal-dow {
+  text-align: center;
+  font-size: 11px;
+  color: var(--mut);
+  font-weight: 600;
+  padding: 4px 0;
+}
+
+.od-cal-day {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  height: 34px;
+  padding: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.od-cal-day:hover {
+  background: var(--s3);
+}
+
+.od-cal-day.today {
+  border-color: var(--acc);
+}
+
+.od-cal-day.in-range {
+  background: rgba(91, 156, 245, 0.2);
+  border-radius: 4px;
+}
+
+.od-cal-day.start,
+.od-cal-day.end {
+  background: var(--acc);
+  color: #06101d;
+  font-weight: 700;
+  border-radius: 7px;
+}
+
+.od-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--accbg);
+  border: 1px solid rgba(91, 156, 245, 0.32);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* Party & Reason Chips */
+.od-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.od-chip {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.od-chip:hover {
+  background: var(--s3);
+}
+
+.od-chip.on {
+  background: color-mix(in srgb, var(--p-color, var(--acc)) 22%, var(--s2));
+  border-color: var(--p-color, var(--acc));
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.od-chip.add-chip {
+  border-style: dashed;
+  color: var(--acc);
+}
+
+.od-inline-new {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.od-inline-new input {
+  flex: 1;
+}
+
+.od-word-count {
+  font-size: 12px;
+  color: var(--mut);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-word-count.over {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+/* ───────── Settings Tab ───────── */
+.od-settings-grid {
+  display: grid;
+  gap: 24px;
+}
+
+.od-reason-group {
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 16px;
+  background: rgba(22, 31, 44, 0.35);
+}
+
+.od-reason-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.od-reason-row:last-child { border-bottom: 0; }
+
+/* ───────── Import Preview Modal / Section ───────── */
+.od-import-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.od-flag-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--warnbg);
+  color: var(--warn);
+}
+
+.od-flag-badge.dup {
+  background: var(--s2);
+  color: var(--mut);
+}
+
+.od-flag-badge.ok {
+  background: var(--okbg);
+  color: var(--ok);
+}
+
+.od-choice-btns {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.od-choice-btns button {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.od-choice-btns button.on {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #06101d;
+  font-weight: 600;
+}
+
+/* Timeline inside Truck Drawer */
+.od-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.od-tl-item {
+  background: var(--s2);
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--p-color, var(--acc));
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Clean Structured Drawer Sections */
+.od-form-section {
+  background: rgba(22, 31, 44, 0.42);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.od-form-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.od-form-sec-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--mut);
+}
+
+.od-party-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.od-party-btn {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.od-party-btn:hover {
+  background: var(--s3);
+}
+
+.od-party-btn.on {
+  background: color-mix(in srgb, var(--p-color, var(--acc)) 18%, var(--s2));
+  border-color: var(--p-color, var(--acc));
+  font-weight: 600;
+}
+
+.od-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.od-quick-btn {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  color: var(--mut);
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.od-quick-btn:hover {
+  background: var(--s3);
+  color: var(--ink);
+}
+
+.od-quick-btn.on {
+  background: var(--accbg);
+  border-color: rgba(91, 156, 245, 0.45);
+  color: var(--acc);
+  font-weight: 600;
+}
+
+/* Mobile Floating CTA */
+.od-fab {
+  display: none;
+}
+
+@media (max-width: 1080px) {
+  .od-weeks-strip,
+  .od-ov-wk-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .od-hero {
+    grid-template-columns: 1fr;
+  }
+  .od-grid-2,
+  .od-fix-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 680px) {
+  .od-wrap {
+    gap: 16px;
+    padding-bottom: 88px;
+  }
+  .od-card {
+    padding: 16px;
+  }
+  .od-drawer {
+    width: 100vw;
+    border-left: 0;
+  }
+  .od-drawer-body,
+  .od-drawer-head,
+  .od-drawer-foot {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .od-bar-row {
+    grid-template-columns: 118px 1fr 56px;
+  }
+  .od-weeks-strip,
+  .od-ov-wk-kpis,
+  .od-party-grid {
+    grid-template-columns: 1fr;
+  }
+  .od-fab {
+    display: inline-flex;
+    position: fixed;
+    right: 16px;
+    bottom: 20px;
+    z-index: 40;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  }
+}

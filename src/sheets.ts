@@ -124,6 +124,30 @@ const HEADERS = {
     'read',
   ],
   pinned_state: ['key', 'value'],
+  // Off Days module (see offdays.ts)
+  offdays: [
+    'id',
+    'version',
+    'unit',
+    'driver',
+    'start_date',
+    'end_date',
+    'ongoing',
+    'hours_lost',
+    'party',
+    'reason_id',
+    'load_no',
+    'note',
+    'source',
+    'created_at',
+    'created_by',
+    'saved_at',
+    'voided',
+    'void_reason',
+  ],
+  offday_reasons: ['id', 'party', 'name', 'active'],
+  offday_fleet: ['unit', 'active_from', 'active_to'],
+  offday_settings: ['key', 'value'],
 };
 
 if (!process.env.GOOGLE_SERVICE_ACCOUNT_JSON) {
@@ -294,6 +318,8 @@ const serial = <T>(fn: () => Promise<T>): Promise<T> => {
   return run;
 };
 
+export const runSerial = serial;
+
 const append = (tab: string, values: unknown[][]) =>
   api.spreadsheets.values.append({
     spreadsheetId,
@@ -302,6 +328,8 @@ const append = (tab: string, values: unknown[][]) =>
     insertDataOption: 'INSERT_ROWS',
     requestBody: { values },
   });
+
+export const appendRows = append;
 
 const settle = () =>
   refresh().catch((err) => console.error('refresh after write failed (next poll retries)', err));

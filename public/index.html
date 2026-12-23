@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FleetOps · Corporate Operations Hub</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%2310161f%27/%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%277%27 fill=%27%235b9cf5%27/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/offdays.css">
 <style>
 :root {
   --bg: #090d12;
@@ -1920,12 +1921,20 @@ dialog.wide { width: min(680px, 94vw); max-height: 92vh; overflow: auto; }
                 <span id="pb" class="sb-badge"></span>
               </a>
             </div>
+
+            <div class="sb-row">
+              <span class="sb-chev-spacer"></span>
+              <a href="#/offdays" class="sb-item" data-nav="offdays">
+                <span class="sb-ico">🛠️</span>
+                <span class="sb-lbl">Off Days</span>
+                <span id="ob" class="sb-badge"></span>
+              </a>
+            </div>
           </div>
         </div>
 
         <div class="sb-section" style="margin-top:18px">Upcoming</div>
         <div class="sb-item sb-muted"><span class="sb-ico">📈</span><span class="sb-lbl">Grossboard</span><span class="sb-soon">Soon</span></div>
-        <div class="sb-item sb-muted"><span class="sb-ico">🛠️</span><span class="sb-lbl">Off Days &amp; Downtime</span><span class="sb-soon">Soon</span></div>
         <div class="sb-item sb-muted"><span class="sb-ico">🗺️</span><span class="sb-lbl">Market Evaluation</span><span class="sb-soon">Soon</span></div>
       </div>
 
@@ -2542,6 +2551,13 @@ function refreshBadges() {
       ab.className = p.unreadCount ? 'sb-badge pill bad' : 'sb-badge';
     }
   }).catch(() => {});
+  api('/offdays/bootstrap').then(o => {
+    const ob = $('#ob');
+    if (ob) {
+      ob.textContent = o.ongoingCount ? o.ongoingCount : '';
+      ob.className = o.ongoingCount ? 'sb-badge pill warn' : 'sb-badge';
+    }
+  }).catch(() => {});
 }
 
 function renderBreadcrumbs(a, b, c) {
@@ -2555,6 +2571,11 @@ function renderBreadcrumbs(a, b, c) {
   } else if (a === 'pinned') {
     crumbs.push({ label: 'Accounting', href: '#/accounting' });
     crumbs.push({ label: 'Pinned Messages Tracker' });
+  } else if (a === 'offdays') {
+    const tabLabels = { overview: 'Overview', weeks: 'Weeks', incidents: 'Incidents', trucks: 'Trucks', settings: 'Settings' };
+    crumbs.push({ label: 'Accounting', href: '#/accounting' });
+    crumbs.push({ label: 'Off Days', href: b ? '#/offdays/overview' : null });
+    if (b && tabLabels[b]) crumbs.push({ label: tabLabels[b] });
   } else if (a === 'recon') {
     crumbs.push({ label: 'Accounting', href: '#/accounting' });
     crumbs.push({ label: 'Reconciliation', href: '#/recon' });
@@ -2598,7 +2619,7 @@ function route() {
   setMobileSidebar(false);
   const [, a, b, , c] = location.hash.split('/');
   const isRecon = a === 'recon' || a === 'w' || a === 'units' || a === 'archive' || a === 'watch';
-  const isAccounting = a === 'accounting' || a === 'pinned' || isRecon;
+  const isAccounting = a === 'accounting' || a === 'pinned' || a === 'offdays' || isRecon;
 
   // Auto-expand sidebar groups for active route
   if (isAccounting) $('#sbAcctGroup')?.classList.remove('collapsed');
@@ -2609,6 +2630,8 @@ function route() {
       ? 'accounting'
       : a === 'pinned'
       ? 'pinned'
+      : a === 'offdays'
+      ? 'offdays'
       : a === 'recon' || a === 'w'
       ? 'weeks'
       : a === 'units'
@@ -2635,6 +2658,8 @@ function route() {
       ? accountingView
       : a === 'pinned'
       ? () => pinnedView(b && decodeURIComponent(b))
+      : a === 'offdays'
+      ? () => window.OffDaysApp?.render(b || 'overview')
       : a === 'recon'
       ? weeksView
       : a === 'w' && b
@@ -2905,6 +2930,7 @@ async function accountingView() {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <a href="#/recon" class="btn pri">Open Reconciliation</a>
+          <a href="#/offdays" class="btn">Off Days</a>
           <a href="#/pinned" class="btn">Pinned Tracker${pinned.unreadCount ? ` (${pinned.unreadCount} new)` : ''}</a>
         </div>
       </div>
@@ -5277,6 +5303,9 @@ addEventListener('keydown', e => {
       closePinnedDrawer();
       return;
     }
+    if (window.OffDaysApp?.handleEscape?.()) {
+      return;
+    }
     if (document.body.classList.contains('sb-open')) {
       setMobileSidebar(false);
       return;
@@ -5299,9 +5328,12 @@ addEventListener('keydown', e => {
   }
 });
 
+window.FleetOpsHost = { $, esc, api, toast, ask, fmtDateTime, copyText, poll, refreshBadges };
 // Re-render whenever the URL hash changes (nav tabs, in-page links, back/forward buttons)
 addEventListener('hashchange', () => { if (!$('#shell').hidden) route(); });
-
+</script>
+<script src="/offdays.js"></script>
+<script>
 api('/me').then(m => m?.user ? enter(m.user) : ($('#login').hidden = false)).catch(() => { $('#login').hidden = false; });
 </script>
 </body>

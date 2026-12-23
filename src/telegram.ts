@@ -378,6 +378,7 @@ interface MonitoredTarget {
 let tgClient: TelegramClient | null = null;
 let lastTelegramError: string | null = null;
 let isStartingListener = false;
+let isDisconnecting = false;
 const monitoredMap = new Map<string, MonitoredTarget>();
 const allGroupDialogs = new Map<string, { title: string; entity: any }>();
 let pinnedInterval: ReturnType<typeof setInterval> | null = null;
@@ -482,6 +483,7 @@ export function getTelegramStatus() {
 }
 
 export async function disconnectTelegram() {
+  isDisconnecting = true;
   if (pinnedInterval) {
     clearInterval(pinnedInterval);
     pinnedInterval = null;
@@ -489,7 +491,7 @@ export async function disconnectTelegram() {
   if (tgClient) {
     try {
       console.log('[Telegram] Disconnecting MTProto client...');
-      await tgClient.disconnect();
+      await tgClient.destroy();
     } catch (e) {
       console.error('[Telegram] Disconnect error:', e);
     } finally {
@@ -502,13 +504,20 @@ export async function disconnectTelegram() {
  * Ensures MTProto client is connected and listening.
  */
 export async function ensureTelegramConnected(): Promise<boolean> {
-  if (tgClient && tgClient.connected && monitoredMap.size > 0) {
+  if (tgClient && tgClient.connected) {
     return true;
+  }
+  if (isDisconnecting) {
+    return false;
   }
   if (isStartingListener) {
     for (let i = 0; i < 15; i++) {
       await new Promise((r) => setTimeout(r, 400));
-      if (tgClient && tgClient.connected && monitoredMap.size > 0) return true;
+      if (tgClient && tgClient.connected) return true;
+      if (!isStartingListener || isDisconnecting) break;
+    }
+    if (isStartingListener || isDisconnecting) {
+      return Boolean(tgClient && tgClient.connected);
     }
   }
   try {
@@ -918,24 +927,30 @@ export async function catchUpMissedMessages(options?: CatchUpOptions): Promise<{
  * Starts the Telegram MTProto listener in the background with automatic startup catch-up.
  */
 export async function startTelegramListener() {
-  if (isStartingListener) return;
+  if (isStartingListener || isDisconnecting) return;
   isStartingListener = true;
 
-  const apiId = Number(process.env.API_ID);
-  const apiHash = String(process.env.API_HASH ?? '');
-  const sessionStr = String(process.env.TELEGRAM_SESSION ?? '');
-
-  if (!apiId || !apiHash || !sessionStr) {
-    lastTelegramError = 'API_ID, API_HASH or TELEGRAM_SESSION is missing in environment variables.';
-    console.warn(`[Telegram] ${lastTelegramError}`);
-    isStartingListener = false;
-    return;
-  }
-
   try {
+    const wait = process.env.RENDER ? 120 - process.uptime() : 0;
+    if (wait > 0) {
+      console.log(`[Telegram] Waiting ${Math.ceil(wait)}s on Render before connecting to avoid deploy overlap...`);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+    }
+    if (isDisconnecting) return;
+
+    const apiId = Number(process.env.API_ID);
+    const apiHash = String(process.env.API_HASH ?? '');
+    const sessionStr = String(process.env.TELEGRAM_SESSION ?? '');
+
+    if (!apiId || !apiHash || !sessionStr) {
+      lastTelegramError = 'API_ID, API_HASH or TELEGRAM_SESSION is missing in environment variables.';
+      console.warn(`[Telegram] ${lastTelegramError}`);
+      return;
+    }
+
     if (tgClient) {
       try {
-        await tgClient.disconnect();
+        await tgClient.destroy();
       } catch {}
       tgClient = null;
     }

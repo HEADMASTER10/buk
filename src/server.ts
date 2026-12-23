@@ -53,6 +53,7 @@ import {
   clearTelegramActivity,
 } from './telegram.js';
 import { getPinnedState, getPinnedSnapshots, markPinnedRead, deletePinnedEdit, initPinnedStore, flushPinnedStore } from './pinned.js';
+import { initOffdays, refreshOffdays, registerOffdays } from './offdays.js';
 
 // ───────── Auth: embedded login form + signed HttpOnly session cookie ─────────
 const users = (process.env.APP_USERS ?? '')
@@ -218,6 +219,8 @@ const me = (res: Response) => res.locals.user as string;
 
 // Slice 3 routes: escrow plans, charge-from-escrow, termination preview, watchlist
 registerSlice3(app);
+// Off Days & Downtime routes
+registerOffdays(app);
 
 // ───────── Helpers ─────────
 const all = () => [...snapshot().latest.values()];
@@ -887,11 +890,13 @@ app.get(
 await ensureHeaders();
 await initPinnedStore(); // load pinned-message history from Google Sheets (must finish before the Telegram listener starts)
 await refresh();
+await initOffdays();
 await rollEscrow().catch((e) => console.error('escrow roll failed (next poll retries)', e));
 // every 15s: refresh from the sheet, then create any escrow rows that became due (a new Monday arrives -> its rows appear)
 setInterval(async () => {
   try {
     await refresh();
+    await refreshOffdays();
     await rollEscrow();
   } catch (e) {
     console.error('poll failed', e);

@@ -1,0 +1,3566 @@
+/* Off Days & Downtime Frontend Module
+   Mounted into FleetOps under Accounting & Data Entry > Off Days (#/offdays/*).
+   Zero external chart/UI dependencies; reuses FleetOpsHost helpers and theme tokens. */
+
+(function () {
+  'use strict';
+
+  const host = () => window.FleetOpsHost;
+  const esc = (s) => host().esc(s);
+  const api = (p, m, b) => host().api(p, m, b);
+  const toast = (m, k) => host().toast(m, k);
+  const ask = (opts) => host().ask(opts);
+  const fmtDateTime = (iso) => host().fmtDateTime(iso);
+  const copyText = (t, btn) => host().copyText(t, btn);
+
+  // One fixed color per party everywhere (matches CSS variables in offdays.css)
+  const PARTY_COLORS = {
+    Driver: '#60a5fa',
+    Dispatch: '#a78bfa',
+    Broker: '#f472b6',
+    'Shop/Truck': '#fb923c',
+    'HR/No driver': '#38bdf8',
+    'Weather/ELD/Transit': '#2dd4bf',
+    Accident: '#e879f9',
+    'Home time': '#94a3b8',
+  };
+
+  const PARTY_SHORT = {
+    Driver: 'Drv',
+    Dispatch: 'Dsp',
+    Broker: 'Brk',
+    'Shop/Truck': 'Shp',
+    'HR/No driver': 'HR',
+    'Weather/ELD/Transit': 'Wth',
+    Accident: 'Acc',
+    'Home time': 'Hm',
+  };
+
+  const PARTY_MEDIUM = {
+    Driver: 'Driver',
+    Dispatch: 'Dispatch',
+    Broker: 'Broker',
+    'Shop/Truck': 'Shop',
+    'HR/No driver': 'No Driver',
+    'Weather/ELD/Transit': 'Weather',
+    Accident: 'Accident',
+    'Home time': 'Home',
+  };
+
+  const BAND_CLASS = {
+    Excellent: 'excellent',
+    Good: 'good',
+    Weak: 'weak',
+    Critical: 'critical',
+  };
+
+  const BAND_COLOR = {
+    Excellent: '#38c182',
+    Good: '#52d198',
+    Weak: '#e5a93b',
+    Critical: '#f06a62',
+  };
+
+  const TABS = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'weeks', label: 'Weeks' },
+    { id: 'incidents', label: 'Incidents' },
+    { id: 'trucks', label: 'Trucks' },
+    { id: 'settings', label: 'Settings' },
+  ];
+
+  // Shared UI state (persists across tab switches)
+  const state = {
+    tab: 'overview',
+    month: '', // YYYY-MM, initialized from bootstrap.today
+    selectedWeek: null, // 1 | 2 | 3 | 4
+    bootstrap: null,
+    analytics: null,
+    incidentsData: null,
+    trucksData: null,
+    incFilter: {
+      q: '',
+      month: '', // '' = selected month or 'ALL'
+      party: '',
+      reasonId: '',
+      ongoing: false,
+      includeVoided: false,
+      sortBy: 'startDate_desc',
+    },
+    trucksFilter: {
+      q: '',
+      sortBy: 'unit',
+    },
+    weekMatrixFilter: {
+      q: '',
+      onlyAffected: false,
+      sortBy: 'unit', // 'unit' | 'lost'
+    },
+    importPreview: null,
+    importViewFilter: 'all',
+    drawerMode: null, // 'log' | 'timeline' | 'history' | 'import' | null
+    logForm: null, // preserved on failed save!
+    timelineUnit: null,
+  };
+
+  // ───────── Small Formatting & Date Utilities ─────────
+  const monthLabel = (ym) => {
+    if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return ym || '—';
+    const [y, m] = ym.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', {
+      month: 'long',
+      year: 'numeric',
+      timeZone: 'UTC',
+    });
+  };
+
+  const monthShort = (ym) => {
+    if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return ym || '';
+    const [y, m] = ym.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', {
+      month: 'short',
+      year: '2-digit',
+      timeZone: 'UTC',
+    });
+  };
+
+  const fmtDateShort = (ymd) => {
+    if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd || '—';
+    const [y, m, d] = ymd.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    });
+  };
+
+  const fmtWeekdayDate = (ymd) => {
+    if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd || '—';
+    const [y, m, d] = ymd.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    });
+  };
+
+  const fmtWeekdayShort = (ymd) => {
+    if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return '';
+    const [y, m, d] = ymd.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      weekday: 'short',
+      timeZone: 'UTC',
+    });
+  };
+
+  const shiftDateYmd = (ymd, deltaDays) => {
+    if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
+    return new Date(Date.parse(ymd + 'T00:00:00Z') + deltaDays * 86400000).toISOString().slice(0, 10);
+  };
+
+  const resolveSelectedWeek = (weeks) => {
+    if (!weeks || !weeks.length) return null;
+    if (state.selectedWeek) {
+      const found = weeks.find((w) => w.index === state.selectedWeek);
+      if (found) return found;
+    }
+    const inProg = weeks.find((w) => w.status === 'in_progress');
+    if (inProg) {
+      state.selectedWeek = inProg.index;
+      return inProg;
+    }
+    const lastCompleted = [...weeks].reverse().find((w) => w.status === 'completed' && w.capacity > 0);
+    if (lastCompleted) {
+      state.selectedWeek = lastCompleted.index;
+      return lastCompleted;
+    }
+    state.selectedWeek = weeks[0].index;
+    return weeks[0];
+  };
+
+  const uptimeColor = (pct) => {
+    if (pct === null || pct === undefined) return 'var(--mut)';
+    if (pct >= 88) return '#38c182';
+    if (pct >= 82) return '#52d198';
+    if (pct >= 76) return '#e5a93b';
+    return '#f06a62';
+  };
+
+  const shiftMonth = (ym, delta) => {
+    const [y, m] = ym.split('-').map(Number);
+    const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  };
+
+  const daysBetweenInc = (a, b) => {
+    if (!a || !b || b < a) return 0;
+    return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000) + 1;
+  };
+
+  const wordCount = (s) => {
+    const t = String(s || '').trim();
+    return t ? t.split(/\s+/).length : 0;
+  };
+
+  const fmtDays = (n) => {
+    if (n === null || n === undefined) return '—';
+    const v = Number(n);
+    return Number.isInteger(v) ? `${v}d` : `${v.toFixed(1)}d`;
+  };
+
+  const partyPill = (party) => {
+    const col = PARTY_COLORS[party] || '#94a3b8';
+    return `<span class="od-party-pill" style="--p-color:${col}"><span class="od-party-dot"></span>${esc(party)}</span>`;
+  };
+
+  const bandBadge = (band) => {
+    if (!band) return `<span class="od-band none">No data</span>`;
+    return `<span class="od-band ${BAND_CLASS[band] || 'none'}">${esc(band)}</span>`;
+  };
+
+  // ───────── Tooltip Helper ─────────
+  let tipEl = null;
+  function showTip(ev, html) {
+    if (!tipEl) {
+      tipEl = document.createElement('div');
+      tipEl.className = 'od-tooltip';
+      document.body.appendChild(tipEl);
+    }
+    tipEl.innerHTML = html;
+    tipEl.hidden = false;
+    const x = Math.min(window.innerWidth - 270, ev.clientX + 14);
+    const y = Math.min(window.innerHeight - 120, ev.clientY + 14);
+    tipEl.style.left = Math.max(8, x) + 'px';
+    tipEl.style.top = Math.max(8, y) + 'px';
+  }
+  function hideTip() {
+    if (tipEl) tipEl.hidden = true;
+  }
+
+  // ───────── Persistent Drawer DOM (lives outside #app so polling never wipes open forms) ─────────
+  function ensureDrawerDom() {
+    if (document.getElementById('odDrawer')) return;
+    const backdrop = document.createElement('div');
+    backdrop.id = 'odDrawerBackdrop';
+    backdrop.className = 'od-drawer-backdrop';
+    backdrop.addEventListener('click', closeDrawer);
+
+    const drawer = document.createElement('aside');
+    drawer.id = 'odDrawer';
+    drawer.className = 'od-drawer';
+    drawer.setAttribute('role', 'dialog');
+    drawer.setAttribute('aria-modal', 'true');
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(drawer);
+  }
+
+  function openDrawer(mode, widthPx) {
+    ensureDrawerDom();
+    state.drawerMode = mode;
+    const dr = document.getElementById('odDrawer');
+    dr.style.width = widthPx ? `min(${widthPx}px, 100vw)` : '';
+    document.getElementById('odDrawerBackdrop').classList.add('open');
+    dr.classList.add('open');
+  }
+
+  function closeDrawer() {
+    state.drawerMode = null;
+    document.getElementById('odDrawerBackdrop')?.classList.remove('open');
+    document.getElementById('odDrawer')?.classList.remove('open');
+    hideTip();
+  }
+
+  // ───────── Data Loaders ─────────
+  async function loadBootstrap(force = false) {
+    if (state.bootstrap && !force) return state.bootstrap;
+    const data = await api('/offdays/bootstrap');
+    state.bootstrap = data;
+    if (!state.month) {
+      state.month = data.today.slice(0, 7);
+    }
+    return data;
+  }
+
+  function goTab(tab, opts) {
+    if (opts && opts.filterIncidents) {
+      state.incFilter = {
+        ...state.incFilter,
+        q: opts.filterIncidents.q ?? '',
+        month: opts.filterIncidents.month ?? state.month,
+        party: opts.filterIncidents.party ?? '',
+        reasonId: opts.filterIncidents.reasonId ?? '',
+        ongoing: Boolean(opts.filterIncidents.ongoing),
+        includeVoided: false,
+      };
+    }
+    const targetHash = `#/offdays/${tab}`;
+    if (location.hash === targetHash) {
+      render(tab);
+    } else {
+      location.hash = targetHash;
+    }
+  }
+
+  // ───────── Main Entry Point ─────────
+  async function render(tabRaw) {
+    const validTab = TABS.some((t) => t.id === tabRaw) ? tabRaw : 'overview';
+    state.tab = validTab;
+    const appEl = document.getElementById('app');
+
+    // Immediate skeleton loading state
+    appEl.innerHTML = renderShellHtml(
+      `<div class="od-loading"><div class="od-skel" style="height:148px"></div><div class="od-skel" style="height:260px"></div><div class="od-skel" style="height:180px"></div></div>`
+    );
+    wireShellEvents();
+
+    try {
+      await loadBootstrap(true);
+      await renderCurrentTabContent();
+    } catch (err) {
+      if (err.message === 'Signed out') return;
+      appEl.innerHTML = renderShellHtml(
+        `<div class="od-error-box"><strong>Could not load Off Days data</strong><span>${esc(err.message)}</span><div><button class="sm" id="odRetryBtn">Retry</button></div></div>`
+      );
+      wireShellEvents();
+      document.getElementById('odRetryBtn')?.addEventListener('click', () => render(state.tab));
+    }
+  }
+
+  function renderShellHtml(bodyHtml) {
+    const showMonthPicker = state.tab !== 'settings';
+    const curMonthLbl = state.month ? monthLabel(state.month) : 'Loading...';
+    const ongoing = state.bootstrap?.ongoingCount || 0;
+
+    return `
+      <div class="od-wrap">
+        <div class="od-topbar">
+          <div class="od-title-group">
+            <h1>Off Days &amp; Downtime</h1>
+            <p class="od-subtitle">Fleet uptime %, root-cause Pareto, weekly schedule matrix, and incident audit log</p>
+          </div>
+          <div class="od-topbar-actions">
+            <button type="button" class="od-log-cta" id="odBtnLog">
+              <span aria-hidden="true">+</span>
+              <span>Log incident</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="od-nav-bar">
+          <nav class="od-tabs" aria-label="Off Days sections">
+            ${TABS.map(
+              (t) => `
+              <a href="#/offdays/${t.id}" class="od-tab ${state.tab === t.id ? 'on' : ''}">
+                ${esc(t.label)}
+                ${t.id === 'incidents' && ongoing ? `<span class="pill warn" style="font-size:11px;padding:1px 6px">${ongoing} off</span>` : ''}
+              </a>`
+            ).join('')}
+          </nav>
+          ${
+            showMonthPicker
+              ? `<div class="od-month-picker" aria-label="Select month">
+                  <button type="button" id="odPrevMo" title="Previous month" aria-label="Previous month">‹</button>
+                  <span class="od-month-label" id="odMoLabel">${esc(curMonthLbl)}</span>
+                  <button type="button" id="odNextMo" title="Next month" aria-label="Next month">›</button>
+                </div>`
+              : ''
+          }
+        </div>
+
+        <div id="odTabBody">${bodyHtml}</div>
+      </div>
+      <button type="button" class="od-log-cta od-fab" id="odFabLog" aria-label="Log incident">+ Log incident</button>
+    `;
+  }
+
+  function wireShellEvents() {
+    document.getElementById('odBtnLog')?.addEventListener('click', () => openLogDrawer());
+    document.getElementById('odFabLog')?.addEventListener('click', () => openLogDrawer());
+    document.getElementById('odPrevMo')?.addEventListener('click', () => {
+      if (!state.month) return;
+      state.month = shiftMonth(state.month, -1);
+      state.selectedWeek = null;
+      if (state.tab === 'incidents' && state.incFilter.month !== 'ALL') {
+        state.incFilter.month = state.month;
+      }
+      renderCurrentTabContent();
+    });
+    document.getElementById('odNextMo')?.addEventListener('click', () => {
+      if (!state.month) return;
+      state.month = shiftMonth(state.month, 1);
+      state.selectedWeek = null;
+      if (state.tab === 'incidents' && state.incFilter.month !== 'ALL') {
+        state.incFilter.month = state.month;
+      }
+      renderCurrentTabContent();
+    });
+  }
+
+  async function renderCurrentTabContent() {
+    const lbl = document.getElementById('odMoLabel');
+    if (lbl && state.month) lbl.textContent = monthLabel(state.month);
+
+    const body = document.getElementById('odTabBody');
+    if (!body) return;
+
+    if (state.tab === 'overview') {
+      const data = await api(`/offdays/analytics?month=${encodeURIComponent(state.month)}`);
+      state.analytics = data;
+      renderOverview(body, data);
+    } else if (state.tab === 'weeks') {
+      const [analytics, trucks] = await Promise.all([
+        api(`/offdays/analytics?month=${encodeURIComponent(state.month)}`),
+        api(`/offdays/trucks?month=${encodeURIComponent(state.month)}`),
+      ]);
+      state.analytics = analytics;
+      state.trucksData = trucks;
+      renderWeeks(body, analytics, trucks);
+    } else if (state.tab === 'incidents') {
+      if (!state.incFilter.month) state.incFilter.month = state.month;
+      await renderIncidents(body);
+    } else if (state.tab === 'trucks') {
+      const data = await api(`/offdays/trucks?month=${encodeURIComponent(state.month)}`);
+      state.trucksData = data;
+      renderTrucks(body, data);
+    } else if (state.tab === 'settings') {
+      await loadBootstrap(true);
+      renderSettings(body);
+    }
+  }
+
+  // ───────────────────────── TAB 1: OVERVIEW ─────────────────────────
+  function renderOverviewWeekSectionHtml(d, w) {
+    if (!w) return '';
+    const rankBadge =
+      w.status === 'in_progress'
+        ? `<span class="pill" style="background:var(--accbg);color:var(--acc)">In progress</span>`
+        : w.status === 'upcoming'
+        ? `<span class="pill">Upcoming</span>`
+        : w.rank !== null
+        ? `<span class="pill">Rank #${w.rank} of ${w.rankOutOf}</span>`
+        : `<span class="pill">No capacity</span>`;
+
+    const deltaHtml =
+      w.deltaUptimeVsPrior === null
+        ? '—'
+        : `<span style="color:${w.deltaUptimeVsPrior > 0 ? 'var(--ok)' : w.deltaUptimeVsPrior < 0 ? 'var(--bad)' : 'var(--ink)'}">${w.deltaUptimeVsPrior > 0 ? '+' : ''}${w.deltaUptimeVsPrior.toFixed(1)}%</span>`;
+
+    const wkCauses = Object.entries(w.byParty || {})
+      .filter(([, days]) => days > 0)
+      .sort((a, b) => b[1] - a[1]);
+    const maxCauseDays = Math.max(0.1, ...wkCauses.map(([, days]) => days));
+
+    return `
+      <div class="od-card-head">
+        <div>
+          <h3 class="od-card-title">Weekly Statistics — ${esc(w.label)}</h3>
+          <p class="od-card-sub">${esc(fmtDateShort(w.startDate))} – ${esc(fmtDateShort(w.endDate))} · Pick any week of ${esc(monthLabel(d.month))} to inspect its breakdown</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="od-wk-picker" role="tablist" aria-label="Choose week">
+            ${d.weeks
+              .map(
+                (wk) => `
+              <button type="button" role="tab" aria-selected="${wk.index === w.index ? 'true' : 'false'}"
+                class="od-wk-pick-btn ${wk.index === w.index ? 'on' : ''}" data-ov-pick-wk="${wk.index}">
+                ${wk.status === 'in_progress' ? `<span class="od-wk-live-dot" title="Current week"></span>` : ''}
+                W${wk.index} (${wk.startDate.slice(8).replace(/^0/, '')}–${wk.endDate.slice(8).replace(/^0/, '')})
+              </button>`
+              )
+              .join('')}
+          </div>
+          <button type="button" class="sm" id="odOvCopyWk">Copy report</button>
+          <button type="button" class="sm pri" id="odOvOpenWkMatrix">Open Week Matrix →</button>
+        </div>
+      </div>
+
+      <div class="od-ov-wk-kpis">
+        <div class="od-ov-wk-tile">
+          <div class="od-ov-wk-k">Week Uptime</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="od-ov-wk-v" style="color:${w.band ? BAND_COLOR[w.band] : 'var(--mut)'}">
+              ${w.availabilityPct !== null ? `${w.availabilityPct.toFixed(1)}%` : '—'}
+            </div>
+            ${bandBadge(w.band)}
+          </div>
+          <div class="od-ov-wk-sub">
+            ${w.downtimePct !== null ? `${w.downtimePct.toFixed(1)}% adj. downtime` : 'No elapsed capacity'} · ${rankBadge}
+          </div>
+        </div>
+
+        <div class="od-ov-wk-tile">
+          <div class="od-ov-wk-k">vs Prior Week</div>
+          <div class="od-ov-wk-v">${deltaHtml}</div>
+          <div class="od-ov-wk-sub">
+            ${
+              w.deltaUptimeVsPrior === null
+                ? 'No prior week to compare.'
+                : w.deltaUptimeVsPrior > 0
+                ? 'Uptime improved over the previous week.'
+                : w.deltaUptimeVsPrior < 0
+                ? 'Uptime dropped vs the previous week.'
+                : 'Same uptime as the previous week.'
+            }
+          </div>
+        </div>
+
+        <div class="od-ov-wk-tile">
+          <div class="od-ov-wk-k">Lost Days &amp; Fleet Impact</div>
+          <div class="od-ov-wk-v">${w.adjustedLostDays.toFixed(1)}d</div>
+          <div class="od-ov-wk-sub">
+            ${w.trucksAffected} truck${w.trucksAffected === 1 ? '' : 's'} affected · ${w.incidentCount} incident${w.incidentCount === 1 ? '' : 's'} · ${w.capacity} cap${w.freeHomeDays > 0 ? ` (${w.freeHomeDays.toFixed(1)}d free home)` : ''}
+          </div>
+        </div>
+
+        <div class="od-ov-wk-tile">
+          <div class="od-ov-wk-k">Top Cause &amp; Biggest Loss</div>
+          <div style="margin-top:2px">
+            ${w.topCause ? `${partyPill(w.topCause.party)} <strong class="od-num" style="margin-left:4px">${w.topCause.days.toFixed(1)}d</strong>` : '<span class="mut">No billable losses</span>'}
+          </div>
+          <div class="od-ov-wk-sub">
+            ${
+              w.biggestSingleLoss
+                ? `Biggest: Unit ${esc(w.biggestSingleLoss.unit)} (${w.biggestSingleLoss.days.toFixed(1)}d · ${esc(w.biggestSingleLoss.party)})`
+                : 'Clean week across the fleet.'
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="od-grid-2" style="margin-bottom:14px">
+        <div>
+          <div class="mut" style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:8px">Day-by-Day Uptime</div>
+          <div class="od-wk-daily-strip">
+            ${(w.dailyBreakdown || [])
+              .map((day) => {
+                const isToday = day.date === d.today;
+                const col = day.future ? 'var(--mut)' : uptimeColor(day.availabilityPct);
+                const tip = day.future
+                  ? `${fmtWeekdayDate(day.date)} — Upcoming`
+                  : `${fmtWeekdayDate(day.date)}: ${day.availabilityPct !== null ? day.availabilityPct.toFixed(1) + '% uptime' : 'No capacity'} · ${day.offTrucks} truck(s) off · ${day.adjustedLost.toFixed(1)}d billable / ${day.activeTrucks} active`;
+                return `
+                <div class="od-wk-day-chip ${isToday ? 'today' : ''} ${day.future ? 'future' : ''}" data-ov-day-tip="${esc(tip)}">
+                  <div class="od-wk-day-name">${esc(fmtWeekdayShort(day.date))} ${day.date.slice(8).replace(/^0/, '')}</div>
+                  <div class="od-wk-day-pct" style="color:${col}">${day.future || day.availabilityPct === null ? '—' : `${day.availabilityPct.toFixed(0)}%`}</div>
+                  <div class="od-wk-day-off">${day.future ? 'Future' : `${day.offTrucks} off`}</div>
+                </div>`;
+              })
+              .join('')}
+          </div>
+        </div>
+
+        <div>
+          <div class="mut" style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:8px">Week Causes</div>
+          ${
+            wkCauses.length
+              ? `<div class="od-pareto" style="gap:8px">
+                  ${wkCauses
+                    .map(([party, days]) => {
+                      const col = PARTY_COLORS[party] || '#94a3b8';
+                      const pctW = Math.max(4, (days / maxCauseDays) * 100);
+                      return `
+                      <button type="button" class="od-bar-row" style="padding:3px 6px" data-open-party="${esc(party)}">
+                        <span class="od-bar-name"><span class="od-party-dot" style="--p-color:${col}"></span>${esc(party)}</span>
+                        <span class="od-bar-track"><span class="od-bar-fill" style="width:${pctW.toFixed(1)}%;background:${col}"></span></span>
+                        <span class="od-bar-val">${days.toFixed(1)}d</span>
+                      </button>`;
+                    })
+                    .join('')}
+                </div>`
+              : `<p class="mut" style="margin:8px 0 0;font-size:13px">Zero billable off days in ${esc(w.label)}.</p>`
+          }
+        </div>
+      </div>
+
+      <div class="od-week-summary">${esc(w.summary)}</div>
+    `;
+  }
+
+  function renderOverview(container, d) {
+    const cur = d.current;
+    const uptime = cur.availabilityPct;
+    const band = cur.band;
+    const ringColor = band ? BAND_COLOR[band] : '#3a4a61';
+    const r = 58;
+    const circ = 2 * Math.PI * r;
+    const pct = uptime !== null ? Math.max(0, Math.min(100, uptime)) : 0;
+    const dashOffset = circ * (1 - pct / 100);
+
+    // KPI 1: Downtime %
+    const downtimeVal = cur.downtimePct !== null ? `${cur.downtimePct.toFixed(1)}%` : '—';
+    const downtimeMeaning =
+      cur.totalDays > 0
+        ? `${cur.activeTrucks} active trucks across ${cur.elapsedDays} elapsed days (${cur.totalDays} truck-days · target ≤ 8%).`
+        : 'No active fleet capacity recorded for this month yet.';
+
+    // KPI 2: Lost Days
+    const lostVal = `${cur.offDays.toFixed(1)}d`;
+    const lostMeaning =
+      cur.freeHomeDays > 0
+        ? `${cur.rawOffDays.toFixed(1)}d total minus ${cur.freeHomeDays.toFixed(1)}d free home time (${d.freeHomeDaysPerMonth}d/driver).`
+        : `${cur.downtimePct !== null ? cur.downtimePct.toFixed(1) + '% adjusted downtime across active fleet.' : 'No downtime yet.'}`;
+
+    // KPI 3: Change vs Last Month (Uptime %)
+    let deltaVal = '—';
+    let deltaColor = 'var(--ink)';
+    let deltaMeaning = 'No prior month baseline to compare yet.';
+    if (d.deltaUptimeVsLastMonth !== null) {
+      const s = d.deltaUptimeVsLastMonth;
+      deltaVal = `${s > 0 ? '+' : ''}${s.toFixed(1)}%`;
+      deltaColor = s > 0 ? 'var(--ok)' : s < 0 ? 'var(--bad)' : 'var(--ink)';
+      const prevLbl = monthShort(d.previousMonth.month);
+      deltaMeaning =
+        s > 0
+          ? `Uptime improved vs ${prevLbl} (${d.previousMonth.availabilityPct.toFixed(1)}% → ${cur.availabilityPct.toFixed(1)}%).`
+          : s < 0
+          ? `Uptime dropped vs ${prevLbl} (${d.previousMonth.availabilityPct.toFixed(1)}% → ${cur.availabilityPct.toFixed(1)}%).`
+          : `Matching ${prevLbl} uptime (${cur.availabilityPct.toFixed(1)}%).`;
+    }
+
+    // KPI 4: Momentum
+    let momVal = '—';
+    if (d.momentum.slopePerDay !== null) {
+      const sl = d.momentum.slopePerDay;
+      momVal = `${sl > 0 ? '+' : ''}${sl.toFixed(2)}%/d`;
+    }
+    const accelTag =
+      d.momentum.acceleration !== null
+        ? ` · Accel ${d.momentum.acceleration > 0 ? '+' : ''}${d.momentum.acceleration.toFixed(2)}`
+        : '';
+    const momMeaning = d.momentum.meaning + accelTag;
+
+    // KPI 5: Forecast (Uptime %)
+    let frcVal = 'Not enough data';
+    let frcMeaning = d.forecast.message;
+    if (d.forecast.status === 'ok' && d.forecast.projectedUptimePct !== null) {
+      frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
+      frcMeaning = `Range ${d.forecast.lowUptimePct.toFixed(1)}%–${d.forecast.highUptimePct.toFixed(1)}% · ${d.forecast.projectedLost.toFixed(1)}d lost (${d.forecast.lowLost.toFixed(1)}–${d.forecast.highLost.toFixed(1)}d).`;
+    } else if (d.forecast.status === 'completed' && d.forecast.projectedUptimePct !== null) {
+      frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
+      frcMeaning = `Final uptime · ${d.forecast.projectedLost.toFixed(1)}d billable lost days for completed month.`;
+    } else if (d.forecast.status === 'insufficient_data') {
+      frcVal = 'Not enough data';
+    }
+
+    if (cur.totalDays === 0 && cur.rawOffDays === 0 && d.monthlyHistory.length <= 1) {
+      container.innerHTML = `
+        <div class="od-card od-empty">
+          <h3>No off-day records for ${esc(monthLabel(d.month))}</h3>
+          <p>Log your first incident in under 15 seconds, or import your existing Excel report with a live preview.</p>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:8px">
+            <button type="button" class="pri" id="odEmptyLog">+ Log incident</button>
+            <button type="button" id="odEmptyImport">Import Excel report</button>
+          </div>
+        </div>`;
+      document.getElementById('odEmptyLog')?.addEventListener('click', () => openLogDrawer());
+      document.getElementById('odEmptyImport')?.addEventListener('click', () => openImportDrawer());
+      return;
+    }
+
+    const selWeek = resolveSelectedWeek(d.weeks);
+
+    container.innerHTML = `
+      <!-- 1. Top Hero: Monthly Uptime Ring + 5 KPI Cards -->
+      <section class="od-hero" aria-label="Monthly performance summary">
+        <div class="od-score-card">
+          <div class="od-ring-wrap">
+            <svg class="od-ring-svg" viewBox="0 0 144 144" aria-hidden="true">
+              <circle cx="72" cy="72" r="${r}" fill="none" stroke="var(--s3)" stroke-width="11"></circle>
+              <circle cx="72" cy="72" r="${r}" fill="none" stroke="${ringColor}" stroke-width="11"
+                stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${dashOffset.toFixed(1)}"></circle>
+            </svg>
+            <div class="od-ring-center">
+              <div class="od-ring-val" style="font-size:32px">${uptime !== null ? uptime.toFixed(1) + '%' : '—'}</div>
+              <div class="od-ring-sub">Uptime</div>
+            </div>
+          </div>
+          ${bandBadge(band)}
+          <div class="mut" style="font-size:12px">
+            ${cur.downtimePct !== null ? `${cur.downtimePct.toFixed(1)}% adj. downtime · Target ≥ 92%` : 'No capacity data'}
+          </div>
+        </div>
+
+        <div class="od-kpi-grid">
+          <div class="od-kpi">
+            <div class="od-kpi-lbl">Downtime %</div>
+            <div class="od-kpi-val">${esc(downtimeVal)}</div>
+            <div class="od-kpi-meaning">${esc(downtimeMeaning)}</div>
+          </div>
+          <div class="od-kpi">
+            <div class="od-kpi-lbl">Lost Days (Adjusted)</div>
+            <div class="od-kpi-val">${esc(lostVal)}</div>
+            <div class="od-kpi-meaning">${esc(lostMeaning)}</div>
+          </div>
+          <div class="od-kpi">
+            <div class="od-kpi-lbl">Uptime vs Last Month</div>
+            <div class="od-kpi-val" style="color:${deltaColor}">${esc(deltaVal)}</div>
+            <div class="od-kpi-meaning">${esc(deltaMeaning)}</div>
+          </div>
+          <div class="od-kpi">
+            <div class="od-kpi-lbl">Momentum (7-day MA)</div>
+            <div class="od-kpi-val">${esc(momVal)}</div>
+            <div class="od-kpi-meaning">${esc(momMeaning)}</div>
+          </div>
+          <div class="od-kpi">
+            <div class="od-kpi-lbl">Forecast Uptime</div>
+            <div class="od-kpi-val" style="${d.forecast.status === 'insufficient_data' ? 'font-size:18px;color:var(--mut)' : ''}">${esc(frcVal)}</div>
+            <div class="od-kpi-meaning">${esc(frcMeaning)}</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Weekly Statistics Section (with specific week chooser) -->
+      <section class="od-card" id="odOvWeekCard">
+        ${renderOverviewWeekSectionHtml(d, selWeek)}
+      </section>
+
+      <!-- 3. Daily Downtime Line Chart -->
+      <section class="od-card">
+        <div class="od-card-head">
+          <div>
+            <h3 class="od-card-title">Daily Downtime % — ${esc(monthLabel(d.month))}</h3>
+            <p class="od-card-sub">Daily adjusted downtime with 7-day moving average, 8% target line (92% uptime), and dashed month-end forecast</p>
+          </div>
+          <div class="od-hm-legend">
+            <span><span style="display:inline-block;width:14px;height:2px;background:#5b9cf5;vertical-align:middle;margin-right:4px"></span>Daily %</span>
+            <span><span style="display:inline-block;width:14px;height:2px;background:#eef2f7;vertical-align:middle;margin-right:4px"></span>7d MA</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed #38c182;vertical-align:middle;margin-right:4px"></span>8% Target</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed #a78bfa;vertical-align:middle;margin-right:4px"></span>Forecast</span>
+          </div>
+        </div>
+        <div class="od-chart-box" id="odDailyChart"></div>
+      </section>
+
+      <!-- 4. Causes Pareto + Stacked Monthly Causes -->
+      <section class="od-grid-2">
+        <div class="od-card">
+          <div class="od-card-head">
+            <div>
+              <h3 class="od-card-title">Causes Breakdown (Pareto)</h3>
+              <p class="od-card-sub">Sorted by billable lost days · Click any bar to inspect its incidents</p>
+            </div>
+          </div>
+          ${renderParetoHtml(d)}
+        </div>
+
+        <div class="od-card">
+          <div class="od-card-head">
+            <div>
+              <h3 class="od-card-title">Stacked Monthly Causes</h3>
+              <p class="od-card-sub">Total billable lost days stacked by cause across months · Click a segment to filter</p>
+            </div>
+          </div>
+          <div class="od-chart-box" id="odStackedChart"></div>
+        </div>
+      </section>
+
+      <!-- 5. Excel-Style Side-by-Side (Clustered) Monthly Causes Comparison -->
+      <section class="od-card">
+        <div class="od-card-head">
+          <div>
+            <h3 class="od-card-title">Monthly Causes Comparison (Side-by-Side)</h3>
+            <p class="od-card-sub">Causes standing side by side for each month (Excel comparison view) · Click any bar to view incidents</p>
+          </div>
+          <div class="od-hm-legend" id="odGroupedLegend"></div>
+        </div>
+        <div class="od-chart-box" id="odGroupedChart"></div>
+      </section>
+
+      <!-- 6. Fix First (Top 3 Causes by Uptime Impact) -->
+      <section class="od-card">
+        <div class="od-card-head">
+          <div>
+            <h3 class="od-card-title">Fix First — Highest Uptime Impact</h3>
+            <p class="od-card-sub">Top 3 causes by billable lost days and exact uptime % gained if cut in half</p>
+          </div>
+        </div>
+        ${
+          d.fixFirst.length
+            ? `<div class="od-fix-grid">
+                ${d.fixFirst
+                  .map(
+                    (f, i) => `
+                  <div class="od-fix-item" role="button" tabindex="0" data-open-party="${esc(f.party)}">
+                    <div class="od-fix-top">
+                      <span class="mut" style="font-weight:700;font-size:12px">#${i + 1}</span>
+                      ${partyPill(f.party)}
+                    </div>
+                    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
+                      <div class="od-fix-days">${f.daysLost.toFixed(1)}d <span class="mut" style="font-size:12px;font-weight:400">lost</span></div>
+                      <div class="od-fix-gain">+${f.uptimeGainIfHalved.toFixed(1)}% uptime if halved</div>
+                    </div>
+                    <div class="od-fix-action">${esc(f.action)}</div>
+                  </div>`
+                  )
+                  .join('')}
+              </div>`
+            : `<p class="mut" style="margin:0">No billable downtime causes to fix in ${esc(monthLabel(d.month))}.</p>`
+        }
+      </section>
+
+      <!-- 7. Still Off Now + Top 5 Repeat Drivers -->
+      <section class="od-grid-2">
+        <div class="od-card">
+          <div class="od-card-head">
+            <div>
+              <h3 class="od-card-title">Still Off Now (${d.stillOffNow.length})</h3>
+              <p class="od-card-sub">Active open incidents counting through today (${esc(d.today)})</p>
+            </div>
+          </div>
+          ${
+            d.stillOffNow.length
+              ? `<div class="od-list">
+                  ${d.stillOffNow
+                    .map(
+                      (s) => `
+                    <div class="od-list-row">
+                      <div style="min-width:0">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          <strong>Unit ${esc(s.unit)}</strong>
+                          ${s.driver ? `<span class="mut">${esc(s.driver)}</span>` : ''}
+                          ${partyPill(s.party)}
+                        </div>
+                        <div class="mut" style="font-size:12.5px;margin-top:4px">
+                          Since ${esc(fmtDateShort(s.startDate))} · <strong>${s.daysSoFar}d so far</strong> · ${esc(s.reasonName)}
+                          ${s.note ? ` — ${esc(s.note.slice(0, 90))}${s.note.length > 90 ? '…' : ''}` : ''}
+                        </div>
+                      </div>
+                      <button type="button" class="sm" data-edit-inc="${esc(s.id)}">Update</button>
+                    </div>`
+                    )
+                    .join('')}
+                </div>`
+              : `<p class="mut" style="margin:0">No trucks currently marked "Still off".</p>`
+          }
+        </div>
+
+        <div class="od-card">
+          <div class="od-card-head">
+            <div>
+              <h3 class="od-card-title">Top 5 Repeat Drivers</h3>
+              <p class="od-card-sub">Most frequent off-day incidents in ${esc(monthLabel(d.month))}</p>
+            </div>
+          </div>
+          ${
+            d.topRepeatDrivers.length
+              ? `<div class="od-list">
+                  ${d.topRepeatDrivers
+                    .map(
+                      (drv, idx) => `
+                    <div class="od-list-row clickable" role="button" tabindex="0" data-filter-driver="${esc(drv.driver)}" data-filter-unit="${esc(drv.units[0] || '')}">
+                      <div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          <span class="mut od-num" style="font-weight:700">#${idx + 1}</span>
+                          <strong>${esc(drv.driver)}</strong>
+                          <span class="mut" style="font-size:12px">Unit ${esc(drv.units.join(', '))}</span>
+                        </div>
+                        <div class="mut" style="font-size:12px;margin-top:3px">Most common: ${esc(drv.topParty)}</div>
+                      </div>
+                      <div style="text-align:right">
+                        <div class="od-num" style="font-weight:700">${drv.incidentCount}× · ${drv.rawDays.toFixed(1)}d</div>
+                        <div class="mut od-num" style="font-size:11.5px">${drv.adjustedDays.toFixed(1)}d billable</div>
+                      </div>
+                    </div>`
+                    )
+                    .join('')}
+                </div>`
+              : `<p class="mut" style="margin:0">No driver incidents recorded in ${esc(monthLabel(d.month))}.</p>`
+          }
+        </div>
+      </section>
+
+      <!-- 8. Monthly Downtime vs Uptime Chart + Table -->
+      <section class="od-card">
+        <div class="od-card-head">
+          <div>
+            <h3 class="od-card-title">Monthly Uptime vs Downtime</h3>
+            <p class="od-card-sub">Month-over-month fleet capacity, off days, downtime %, and uptime %</p>
+          </div>
+        </div>
+        <div class="od-chart-box" id="odMonthlyChart" style="margin-bottom:20px"></div>
+        <div class="od-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th class="num">Active Trucks</th>
+                <th class="num">Total Days</th>
+                <th class="num">Off Days</th>
+                <th class="num">Downtime</th>
+                <th class="num">Uptime</th>
+                <th class="num">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${[...d.monthlyHistory]
+                .reverse()
+                .map(
+                  (m) => `
+                <tr class="link ${m.month === d.month ? 'editing' : ''}" data-pick-month="${esc(m.month)}">
+                  <td><strong>${esc(monthLabel(m.month))}</strong></td>
+                  <td class="num">${m.activeTrucks}</td>
+                  <td class="num">${m.totalDays}</td>
+                  <td class="num" title="${m.rawOffDays}d total, ${m.freeHomeDays}d free home excluded">${m.offDays.toFixed(1)}</td>
+                  <td class="num">${m.downtimePct !== null ? m.downtimePct.toFixed(1) + '%' : '—'}</td>
+                  <td class="num"><strong style="color:${uptimeColor(m.availabilityPct)}">${m.availabilityPct !== null ? m.availabilityPct.toFixed(1) + '%' : '—'}</strong></td>
+                  <td class="num">${bandBadge(m.band)}</td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
+
+    // Render SVG Charts & wire interactive clicks + tooltips
+    mountDailyLineChart(document.getElementById('odDailyChart'), d);
+    mountStackedMonthlyChart(document.getElementById('odStackedChart'), d);
+    mountGroupedMonthlyChart(document.getElementById('odGroupedChart'), document.getElementById('odGroupedLegend'), d);
+    mountMonthlyAvsDChart(document.getElementById('odMonthlyChart'), d);
+
+    const wireOverviewWeekCard = () => {
+      const card = document.getElementById('odOvWeekCard');
+      if (!card) return;
+      const activeWk = resolveSelectedWeek(d.weeks);
+      card.querySelectorAll('[data-ov-pick-wk]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.selectedWeek = Number(btn.dataset.ovPickWk);
+          const nextWk = resolveSelectedWeek(d.weeks);
+          card.innerHTML = renderOverviewWeekSectionHtml(d, nextWk);
+          wireOverviewWeekCard();
+        });
+      });
+      card.querySelector('#odOvCopyWk')?.addEventListener('click', (ev) => {
+        if (activeWk) copyText(activeWk.copyReportText, ev.currentTarget);
+      });
+      card.querySelector('#odOvOpenWkMatrix')?.addEventListener('click', () => {
+        goTab('weeks');
+      });
+      card.querySelectorAll('[data-ov-day-tip]').forEach((chip) => {
+        chip.addEventListener('mousemove', (ev) => showTip(ev, esc(chip.dataset.ovDayTip)));
+        chip.addEventListener('mouseleave', hideTip);
+      });
+      card.querySelectorAll('[data-open-party]').forEach((el) => {
+        el.addEventListener('click', () =>
+          goTab('incidents', { filterIncidents: { month: d.month, party: el.dataset.openParty } })
+        );
+      });
+    };
+    wireOverviewWeekCard();
+
+    container.querySelectorAll('[data-open-party]').forEach((el) => {
+      if (el.closest('#odOvWeekCard')) return;
+      const handler = () =>
+        goTab('incidents', { filterIncidents: { month: d.month, party: el.dataset.openParty } });
+      el.addEventListener('click', handler);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handler();
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-filter-driver]').forEach((el) => {
+      const handler = () =>
+        goTab('incidents', {
+          filterIncidents: { month: d.month, q: el.dataset.filterDriver.replace(/^Unit\s+/, '') },
+        });
+      el.addEventListener('click', handler);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handler();
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-edit-inc]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await api(`/offdays/incidents?includeVoided=0`);
+        const found = res.items.find((x) => x.id === btn.dataset.editInc);
+        if (found) openLogDrawer(found);
+      });
+    });
+
+    container.querySelectorAll('[data-pick-month]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        state.month = tr.dataset.pickMonth;
+        state.selectedWeek = null;
+        renderCurrentTabContent();
+      });
+    });
+  }
+
+  function renderParetoHtml(d) {
+    if (!d.causes.length) {
+      return `<p class="mut" style="margin:0">No off-day incidents in ${esc(monthLabel(d.month))}.</p>`;
+    }
+    const maxVal = Math.max(...d.causes.map((c) => c.adjustedDays || c.rawDays), 0.1);
+    return `<div class="od-pareto">
+      ${d.causes
+        .map((c) => {
+          const col = PARTY_COLORS[c.party] || '#94a3b8';
+          const w = Math.max(2, (c.adjustedDays / maxVal) * 100);
+          const sub =
+            c.freeHomeDays > 0 ? ` (${c.rawDays.toFixed(1)}d raw, ${c.freeHomeDays.toFixed(1)}d free)` : '';
+          return `
+          <button type="button" class="od-bar-row" data-open-party="${esc(c.party)}"
+            title="${esc(c.party)}: ${c.adjustedDays.toFixed(1)}d billable${sub} · ${c.incidentCount} incident(s) — Click to view">
+            <span class="od-bar-name"><span class="od-party-dot" style="--p-color:${col}"></span>${esc(c.party)}</span>
+            <span class="od-bar-track"><span class="od-bar-fill" style="width:${w.toFixed(1)}%;background:${col}"></span></span>
+            <span class="od-bar-val">${c.adjustedDays.toFixed(1)}d</span>
+          </button>`;
+        })
+        .join('')}
+    </div>`;
+  }
+
+  function mountDailyLineChart(el, d) {
+    if (!el) return;
+    const pts = d.dailySeries;
+    if (!pts.length) {
+      el.innerHTML = `<p class="mut" style="margin:0">No elapsed days in ${esc(monthLabel(d.month))} yet.</p>`;
+      return;
+    }
+
+    const W = 760,
+      H = 220,
+      padL = 42,
+      padR = 16,
+      padT = 16,
+      padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxDay = Math.max(pts[pts.length - 1].day, 28);
+    const maxY = Math.max(
+      12,
+      Math.ceil(Math.max(...pts.map((p) => p.downtimePct ?? 0), 8) / 5) * 5
+    );
+
+    const xOf = (day) => padL + ((day - 1) / Math.max(1, maxDay - 1)) * plotW;
+    const yOf = (val) => padT + plotH - (Math.min(maxY, Math.max(0, val)) / maxY) * plotH;
+
+    const actualPts = pts.filter((p) => !p.isForecast && p.downtimePct !== null);
+    const forecastPts = pts.filter((p) => p.isForecast && p.downtimePct !== null);
+    const maPts = actualPts.filter((p) => p.ma7 !== null);
+
+    const linePath = (arr, key) =>
+      arr.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.day).toFixed(1)},${yOf(p[key]).toFixed(1)}`).join(' ');
+
+    const forecastPath =
+      actualPts.length && forecastPts.length
+        ? linePath([actualPts[actualPts.length - 1], ...forecastPts], 'downtimePct')
+        : '';
+
+    const yTicks = [0, Math.round(maxY / 2), maxY];
+    const targetY = yOf(8);
+
+    el.innerHTML = `
+      <svg class="od-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily downtime percentage chart">
+        ${yTicks
+          .map(
+            (t) => `
+          <line x1="${padL}" y1="${yOf(t).toFixed(1)}" x2="${W - padR}" y2="${yOf(t).toFixed(1)}" stroke="var(--line-soft)" stroke-width="1"/>
+          <text x="${padL - 8}" y="${(yOf(t) + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}%</text>`
+          )
+          .join('')}
+        <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="#38c182" stroke-width="1.5" stroke-dasharray="5 4"/>
+        <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="#38c182" font-size="10.5" text-anchor="end">8% target</text>
+
+        ${actualPts.length ? `<path d="${linePath(actualPts, 'downtimePct')}" fill="none" stroke="#5b9cf5" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
+        ${maPts.length ? `<path d="${linePath(maPts, 'ma7')}" fill="none" stroke="#eef2f7" stroke-opacity="0.7" stroke-width="1.6" stroke-linejoin="round"/>` : ''}
+        ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="6 4"/>` : ''}
+
+        ${pts
+          .filter((p) => p.day === 1 || p.day % 5 === 0 || p.day === maxDay)
+          .map(
+            (p) => `<text x="${xOf(p.day).toFixed(1)}" y="${H - 8}" fill="var(--mut)" font-size="11" text-anchor="middle">${p.day}</text>`
+          )
+          .join('')}
+
+        ${pts
+          .map(
+            (p, idx) =>
+              `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct ?? 0).toFixed(1)}" r="10" fill="transparent" data-pt-idx="${idx}" style="cursor:pointer"/>
+               ${
+                 !p.isForecast && p.downtimePct !== null
+                   ? `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct).toFixed(1)}" r="2.8" fill="#5b9cf5" pointer-events="none"/>`
+                   : ''
+               }`
+          )
+          .join('')}
+      </svg>`;
+
+    el.querySelectorAll('[data-pt-idx]').forEach((c) => {
+      const p = pts[Number(c.dataset.ptIdx)];
+      c.addEventListener('mousemove', (ev) => {
+        showTip(
+          ev,
+          `<strong>${esc(fmtDateShort(p.date))}</strong> ${p.isForecast ? '<span class="mut">(Forecast)</span>' : ''}<br>` +
+            `Downtime: <strong>${p.downtimePct !== null ? p.downtimePct.toFixed(1) + '%' : '—'}</strong><br>` +
+            (p.ma7 !== null && !p.isForecast ? `7-day MA: ${p.ma7.toFixed(1)}%<br>` : '') +
+            `Lost: ${p.adjustedLost.toFixed(1)}d / ${p.activeTrucks} trucks`
+        );
+      });
+      c.addEventListener('mouseleave', hideTip);
+    });
+  }
+
+  function mountStackedMonthlyChart(el, d) {
+    if (!el) return;
+    const months = d.monthlyHistory.slice(-8);
+    if (!months.length) {
+      el.innerHTML = `<p class="mut" style="margin:0">No monthly data yet.</p>`;
+      return;
+    }
+
+    const W = 520,
+      H = 220,
+      padL = 40,
+      padR = 12,
+      padT = 14,
+      padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxOff = Math.max(10, ...months.map((m) => m.offDays));
+    const slotW = plotW / months.length;
+    const barW = Math.min(44, Math.max(18, slotW * 0.56));
+    const parties = Object.keys(PARTY_COLORS);
+
+    const barsSvg = months
+      .map((m, mi) => {
+        const cx = padL + mi * slotW + slotW / 2;
+        let accY = padT + plotH;
+        const segs = parties
+          .map((party) => {
+            const v = m.byParty[party] || 0;
+            if (v <= 0) return '';
+            const segH = (v / maxOff) * plotH;
+            accY -= segH;
+            return `<rect x="${(cx - barW / 2).toFixed(1)}" y="${accY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, segH).toFixed(1)}"
+              rx="2" fill="${PARTY_COLORS[party]}" data-st-mo="${esc(m.month)}" data-st-party="${esc(party)}" data-st-val="${v.toFixed(1)}" style="cursor:pointer"/>`;
+          })
+          .join('');
+        return `${segs}<text x="${cx.toFixed(1)}" y="${H - 8}" fill="${m.month === d.month ? 'var(--ink)' : 'var(--mut)'}" font-weight="${m.month === d.month ? '600' : '400'}" font-size="11" text-anchor="middle">${esc(monthShort(m.month))}</text>`;
+      })
+      .join('');
+
+    el.innerHTML = `
+      <svg class="od-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Stacked monthly causes chart">
+        ${[0, Math.round(maxOff / 2), Math.ceil(maxOff)]
+          .map((t) => {
+            const y = padT + plotH - (t / maxOff) * plotH;
+            return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--line-soft)"/>
+                    <text x="${padL - 6}" y="${(y + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}d</text>`;
+          })
+          .join('')}
+        ${barsSvg}
+      </svg>`;
+
+    el.querySelectorAll('[data-st-party]').forEach((rect) => {
+      rect.addEventListener('mousemove', (ev) => {
+        showTip(
+          ev,
+          `<strong>${esc(monthLabel(rect.dataset.stMo))}</strong><br>${esc(rect.dataset.stParty)}: <strong>${esc(rect.dataset.stVal)}d</strong><br><span class="mut">Click to view incidents</span>`
+        );
+      });
+      rect.addEventListener('mouseleave', hideTip);
+      rect.addEventListener('click', () => {
+        hideTip();
+        goTab('incidents', {
+          filterIncidents: { month: rect.dataset.stMo, party: rect.dataset.stParty },
+        });
+      });
+    });
+  }
+
+  function mountGroupedMonthlyChart(el, legendEl, d) {
+    if (!el) return;
+    const months = d.monthlyHistory.slice(-8);
+    if (!months.length) {
+      el.innerHTML = `<p class="mut" style="margin:0">No monthly data yet.</p>`;
+      return;
+    }
+
+    const allParties = Object.keys(PARTY_COLORS);
+    // Show parties that have any days across displayed months (or all if completely empty)
+    const activeParties = allParties.filter((p) => months.some((m) => (m.byParty[p] || 0) > 0));
+    const parties = activeParties.length ? activeParties : allParties;
+
+    if (legendEl) {
+      legendEl.innerHTML = parties
+        .map(
+          (p) =>
+            `<span><span class="od-party-dot" style="--p-color:${PARTY_COLORS[p]};display:inline-block;margin-right:5px"></span>${esc(p)}</span>`
+        )
+        .join('');
+    }
+
+    let maxVal = 0;
+    for (const m of months) {
+      for (const p of parties) maxVal = Math.max(maxVal, m.byParty[p] || 0);
+    }
+    const maxY = Math.max(10, Math.ceil(maxVal / 10) * 10);
+
+    const W = Math.max(760, months.length * (parties.length * 18 + 44));
+    const H = 250;
+    const padL = 44;
+    const padR = 16;
+    const padT = 22;
+    const padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const slotW = plotW / months.length;
+    const groupW = Math.min(slotW * 0.78, parties.length * 26);
+    const barGap = 2;
+    const barW = Math.max(5, (groupW - barGap * (parties.length - 1)) / parties.length);
+
+    const yOf = (val) => padT + plotH - (Math.min(maxY, Math.max(0, val)) / maxY) * plotH;
+    const ticks = [0, Math.round(maxY * 0.25), Math.round(maxY * 0.5), Math.round(maxY * 0.75), maxY];
+
+    const groupsSvg = months
+      .map((m, mi) => {
+        const cx = padL + mi * slotW + slotW / 2;
+        const startX = cx - groupW / 2;
+        const divider =
+          mi > 0
+            ? `<line x1="${(padL + mi * slotW).toFixed(1)}" y1="${padT}" x2="${(padL + mi * slotW).toFixed(1)}" y2="${padT + plotH}" stroke="var(--line-soft)" stroke-dasharray="3 3"/>`
+            : '';
+
+        const bars = parties
+          .map((party, pi) => {
+            const v = m.byParty[party] || 0;
+            const bx = startX + pi * (barW + barGap);
+            const by = yOf(v);
+            const bh = Math.max(v > 0 ? 2 : 0, padT + plotH - by);
+            const valLbl =
+              v > 0 && barW >= 15
+                ? `<text x="${(bx + barW / 2).toFixed(1)}" y="${(by - 4).toFixed(1)}" fill="var(--mut)" font-size="9.5" text-anchor="middle">${v >= 10 ? Math.round(v) : v.toFixed(1)}</text>`
+                : '';
+            return v > 0
+              ? `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${PARTY_COLORS[party]}"
+                   data-grp-mo="${esc(m.month)}" data-grp-party="${esc(party)}" data-grp-val="${v.toFixed(1)}" style="cursor:pointer"/>${valLbl}`
+              : `<rect x="${bx.toFixed(1)}" y="${(padT + plotH - 1).toFixed(1)}" width="${barW.toFixed(1)}" height="1" fill="var(--line-soft)"/>`;
+          })
+          .join('');
+
+        return `${divider}${bars}
+          <text x="${cx.toFixed(1)}" y="${H - 10}" fill="${m.month === d.month ? 'var(--ink)' : 'var(--mut)'}" font-weight="${m.month === d.month ? '700' : '500'}" font-size="11.5" text-anchor="middle">${esc(monthShort(m.month))}</text>`;
+      })
+      .join('');
+
+    el.innerHTML = `
+      <svg class="od-chart-svg" viewBox="0 0 ${W} ${H}" style="min-width:${Math.min(W, 680)}px" role="img" aria-label="Side-by-side monthly causes comparison chart">
+        ${ticks
+          .map((t) => {
+            const y = yOf(t);
+            return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--line-soft)"/>
+                    <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}d</text>`;
+          })
+          .join('')}
+        ${groupsSvg}
+      </svg>`;
+
+    el.querySelectorAll('[data-grp-party]').forEach((rect) => {
+      rect.addEventListener('mousemove', (ev) => {
+        showTip(
+          ev,
+          `<strong>${esc(monthLabel(rect.dataset.grpMo))}</strong><br>${esc(rect.dataset.grpParty)}: <strong>${esc(rect.dataset.grpVal)}d</strong><br><span class="mut">Click to view incidents</span>`
+        );
+      });
+      rect.addEventListener('mouseleave', hideTip);
+      rect.addEventListener('click', () => {
+        hideTip();
+        goTab('incidents', {
+          filterIncidents: { month: rect.dataset.grpMo, party: rect.dataset.grpParty },
+        });
+      });
+    });
+  }
+
+  function mountMonthlyAvsDChart(el, d) {
+    if (!el) return;
+    const months = d.monthlyHistory.slice(-10);
+    if (!months.length) return;
+
+    const W = 760,
+      H = 176,
+      padL = 42,
+      padR = 14,
+      padT = 14,
+      padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const slotW = plotW / months.length;
+    const bw = Math.min(24, Math.max(10, slotW * 0.28));
+
+    const yOf = (pct) => padT + plotH - (Math.min(100, Math.max(0, pct)) / 100) * plotH;
+
+    el.innerHTML = `
+      <svg class="od-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly uptime versus downtime chart">
+        ${[0, 50, 100]
+          .map(
+            (t) => `<line x1="${padL}" y1="${yOf(t).toFixed(1)}" x2="${W - padR}" y2="${yOf(t).toFixed(1)}" stroke="var(--line-soft)"/>
+                    <text x="${padL - 8}" y="${(yOf(t) + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}%</text>`
+          )
+          .join('')}
+        ${months
+          .map((m, i) => {
+            const cx = padL + i * slotW + slotW / 2;
+            const av = m.availabilityPct ?? 0;
+            const dt = m.downtimePct ?? 0;
+            const avY = yOf(av);
+            const dtY = yOf(dt);
+            return `
+              <rect x="${(cx - bw - 2).toFixed(1)}" y="${avY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - avY).toFixed(1)}" rx="3" fill="#5b9cf5" data-mad="${i}" style="cursor:pointer"/>
+              <rect x="${(cx + 2).toFixed(1)}" y="${dtY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - dtY).toFixed(1)}" rx="3" fill="#fb923c" data-mad="${i}" style="cursor:pointer"/>
+              <text x="${cx.toFixed(1)}" y="${H - 7}" fill="var(--mut)" font-size="11" text-anchor="middle">${esc(monthShort(m.month))}</text>`;
+          })
+          .join('')}
+      </svg>`;
+
+    el.querySelectorAll('[data-mad]').forEach((r) => {
+      const m = months[Number(r.dataset.mad)];
+      r.addEventListener('mousemove', (ev) => {
+        showTip(
+          ev,
+          `<strong>${esc(monthLabel(m.month))}</strong><br>` +
+            `Uptime: <strong>${m.availabilityPct !== null ? m.availabilityPct.toFixed(1) + '%' : '—'}</strong>${m.band ? ` (${esc(m.band)})` : ''}<br>` +
+            `Downtime: <strong>${m.downtimePct !== null ? m.downtimePct.toFixed(1) + '%' : '—'}</strong><br>` +
+            `Lost: ${m.offDays.toFixed(1)}d / ${m.totalDays} truck-days`
+        );
+      });
+      r.addEventListener('mouseleave', hideTip);
+      r.addEventListener('click', () => {
+        hideTip();
+        state.month = m.month;
+        state.selectedWeek = null;
+        renderCurrentTabContent();
+      });
+    });
+  }
+
+  // ───────────────────────── TAB 2: WEEKS ─────────────────────────
+  function renderWeeks(container, d, trucksData) {
+    const selWeek = resolveSelectedWeek(d.weeks);
+    const mf = state.weekMatrixFilter;
+
+    // Prepare per-truck data clipped to the selected week
+    const allTrucks = (trucksData?.trucks || []).map((t) => {
+      const cellByDate = new Map();
+      let wkRawLost = 0;
+      let wkAdjLost = 0;
+      let wkOffCount = 0;
+      const incById = new Map((t.incidents || []).map((inc) => [inc.id, inc]));
+
+      for (const c of t.cells || []) {
+        if (selWeek && c.date >= selWeek.startDate && c.date <= selWeek.endDate) {
+          cellByDate.set(c.date, c);
+          if (c.party) {
+            const wgt = c.hoursLost ? c.hoursLost / 24 : 1;
+            wkRawLost += wgt;
+            if (!c.freeHome) wkAdjLost += wgt;
+            wkOffCount++;
+          }
+        }
+      }
+
+      return {
+        ...t,
+        cellByDate,
+        incById,
+        wkRawLost: Math.round(wkRawLost * 100) / 100,
+        wkAdjLost: Math.round(wkAdjLost * 100) / 100,
+        wkOffCount,
+      };
+    });
+
+    const affectedCount = allTrucks.filter((t) => t.wkOffCount > 0).length;
+    const q = mf.q.trim().toLowerCase();
+    let visibleTrucks = allTrucks.filter((t) => {
+      if (mf.onlyAffected && t.wkOffCount === 0) return false;
+      if (q && !`${t.unit} ${t.driver}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (mf.sortBy === 'lost') {
+      visibleTrucks = [...visibleTrucks].sort(
+        (a, b) =>
+          b.wkRawLost - a.wkRawLost ||
+          a.unit.localeCompare(b.unit, undefined, { numeric: true })
+      );
+    }
+
+    // Collect all incidents touching the selected week for the "What Happened" digest
+    const weekIncidentsMap = new Map();
+    if (selWeek) {
+      for (const t of allTrucks) {
+        for (const inc of t.incidents || []) {
+          const effEnd = inc.effectiveEndDate || inc.endDate || inc.startDate;
+          if (inc.startDate <= selWeek.endDate && effEnd >= selWeek.startDate) {
+            if (!weekIncidentsMap.has(inc.id)) {
+              const clipStart = inc.startDate < selWeek.startDate ? selWeek.startDate : inc.startDate;
+              const clipEnd = effEnd > selWeek.endDate ? selWeek.endDate : effEnd;
+              const cappedEnd = clipEnd > d.today ? d.today : clipEnd;
+              const daysInWk =
+                inc.hoursLost !== null
+                  ? inc.hoursLost / 24
+                  : cappedEnd >= clipStart
+                  ? daysBetweenInc(clipStart, cappedEnd)
+                  : 0;
+              weekIncidentsMap.set(inc.id, {
+                ...inc,
+                clipStart,
+                clipEnd,
+                daysInWk: Math.round(daysInWk * 100) / 100,
+                truckObj: t,
+              });
+            }
+          }
+        }
+      }
+    }
+    const weekIncidents = [...weekIncidentsMap.values()].sort(
+      (a, b) =>
+        a.clipStart.localeCompare(b.clipStart) ||
+        b.daysInWk - a.daysInWk ||
+        a.unit.localeCompare(b.unit, undefined, { numeric: true })
+    );
+
+    const daysList = selWeek?.dailyBreakdown || [];
+
+    container.innerHTML = `
+      <!-- 1. Selectable Week Cards Strip -->
+      <section class="od-weeks-strip" aria-label="Select week of month">
+        ${d.weeks
+          .map((w) => {
+            const isSel = selWeek && w.index === selWeek.index;
+            const rankBadge =
+              w.status === 'in_progress'
+                ? `<span class="pill" style="background:var(--accbg);color:var(--acc)">In progress</span>`
+                : w.status === 'upcoming'
+                ? `<span class="pill">Upcoming</span>`
+                : w.rank !== null
+                ? `<span class="pill">#${w.rank} / ${w.rankOutOf}</span>`
+                : `<span class="pill">No cap</span>`;
+            const deltaText =
+              w.deltaUptimeVsPrior === null
+                ? '—'
+                : `${w.deltaUptimeVsPrior > 0 ? '+' : ''}${w.deltaUptimeVsPrior.toFixed(1)}%`;
+            const deltaCol =
+              w.deltaUptimeVsPrior === null
+                ? 'var(--mut)'
+                : w.deltaUptimeVsPrior > 0
+                ? 'var(--ok)'
+                : w.deltaUptimeVsPrior < 0
+                ? 'var(--bad)'
+                : 'var(--mut)';
+
+            return `
+            <div class="od-week-card ${isSel ? 'selected' : ''} ${w.status === 'in_progress' ? 'current' : ''}" role="button" tabindex="0" data-sel-wk="${w.index}">
+              <div class="od-week-head">
+                <div>
+                  <strong style="font-size:14.5px">${esc(w.label)}</strong>
+                  <div class="mut" style="font-size:12px">${esc(fmtDateShort(w.startDate))} – ${esc(fmtDateShort(w.endDate))}</div>
+                </div>
+                ${rankBadge}
+              </div>
+
+              <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <div class="od-week-score" style="color:${w.band ? BAND_COLOR[w.band] : 'var(--mut)'}">
+                  ${w.availabilityPct !== null ? `${w.availabilityPct.toFixed(1)}%` : '—'}
+                </div>
+                ${bandBadge(w.band)}
+              </div>
+
+              <div class="mut od-num" style="font-size:12px;display:flex;justify-content:space-between;gap:6px">
+                <span>${w.adjustedLostDays.toFixed(1)}d lost · ${w.trucksAffected} trk</span>
+                <span style="color:${deltaCol};font-weight:600">${esc(deltaText)}</span>
+              </div>
+
+              <div class="od-week-foot" style="margin-top:auto;padding-top:4px;border-top:1px solid var(--line-soft)">
+                <span class="mut" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px">
+                  ${w.topCause ? `Top: ${esc(w.topCause.party)}` : 'Zero billable off'}
+                </span>
+                <button type="button" class="sm" data-copy-wk="${w.index}" style="padding:3px 8px;font-size:11.5px">Copy</button>
+              </div>
+            </div>`;
+          })
+          .join('')}
+      </section>
+
+      ${
+        selWeek
+          ? `
+      <!-- 2. Week Matrix: Rows = Trucks, Columns = Week Days -->
+      <section class="od-card" style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+        <div class="od-card-head" style="margin-bottom:0">
+          <div>
+            <h3 class="od-card-title">Weekly Fleet Grid — ${esc(selWeek.label)}</h3>
+            <p class="od-card-sub">
+              ${esc(fmtDateShort(selWeek.startDate))} – ${esc(fmtDateShort(selWeek.endDate))} · Click a truck to view/log, click a blank day to start an incident, or click a colored block to edit/finish
+            </p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="od-seg" role="group" aria-label="Filter trucks in week matrix">
+              <button type="button" class="${!mf.onlyAffected ? 'on' : ''}" data-wm-scope="all">All trucks (${allTrucks.length})</button>
+              <button type="button" class="${mf.onlyAffected ? 'on' : ''}" data-wm-scope="affected">With off days (${affectedCount})</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div class="od-filters" style="flex:1">
+            <input type="search" id="odWmSearch" placeholder="Filter truck # or driver..." value="${esc(mf.q)}" style="max-width:260px">
+            <select id="odWmSort" aria-label="Sort trucks">
+              <option value="unit" ${mf.sortBy === 'unit' ? 'selected' : ''}>Sort by Truck #</option>
+              <option value="lost" ${mf.sortBy === 'lost' ? 'selected' : ''}>Most lost days first</option>
+            </select>
+          </div>
+          <div class="od-hm-legend">
+            ${Object.entries(PARTY_COLORS)
+              .map(
+                ([p, col]) =>
+                  `<span><span class="od-party-dot" style="--p-color:${col};display:inline-block;margin-right:4px"></span>${esc(p)}</span>`
+              )
+              .join('')}
+            <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#94a3b8;box-shadow:inset 0 0 0 2px #eef2f7;vertical-align:middle;margin-right:4px"></span>Free home</span>
+          </div>
+        </div>
+
+        ${
+          visibleTrucks.length
+            ? `<div class="od-wm-scroll">
+                <table class="od-wm-table">
+                  <thead>
+                    <tr>
+                      <th class="od-wm-sticky">Truck / Driver</th>
+                      ${daysList
+                        .map((day) => {
+                          const isToday = day.date === d.today;
+                          const sub = day.future
+                            ? 'Upcoming'
+                            : day.availabilityPct !== null
+                            ? `${day.availabilityPct.toFixed(0)}% · ${day.offTrucks} off`
+                            : 'No cap';
+                          return `
+                          <th class="${isToday ? 'is-today' : ''}">
+                            <div class="od-wm-day-th-name">${esc(fmtWeekdayShort(day.date))} ${esc(fmtDateShort(day.date))}${isToday ? ` <span style="color:var(--acc)">●</span>` : ''}</div>
+                            <div class="od-wm-day-th-sub" style="color:${day.future ? 'var(--mut)' : uptimeColor(day.availabilityPct)}">${esc(sub)}</div>
+                          </th>`;
+                        })
+                        .join('')}
+                      <th style="min-width:68px;padding:10px 10px" class="num">Lost</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${visibleTrucks
+                      .map(
+                        (t) => `
+                      <tr class="od-wm-trk-row">
+                        <td class="od-wm-sticky od-wm-trk-cell" tabindex="0" data-wm-open-trk="${esc(t.unit)}" title="Click to open Unit ${esc(t.unit)} timeline &amp; log">
+                          <div class="od-trk-head-row">
+                            <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                              <strong>Unit ${esc(t.unit)}</strong>
+                              ${t.ongoing ? `<span class="pill warn" style="font-size:10px;padding:1px 6px">OFF</span>` : ''}
+                            </div>
+                            <button type="button" class="od-trk-log-mini" data-wm-quick-log="${esc(t.unit)}" title="Log incident for Unit ${esc(t.unit)}">+ Log</button>
+                          </div>
+                          <div class="mut" style="font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px;margin-top:2px">${esc(t.driver || 'No driver')}</div>
+                        </td>
+                        ${daysList
+                          .map((day) => {
+                            const c = t.cellByDate.get(day.date);
+                            if (!c) return `<td><div class="od-wm-cell inactive"></div></td>`;
+                            if (c.party) {
+                              const col = PARTY_COLORS[c.party] || '#94a3b8';
+                              const lbl = c.hoursLost ? `${Math.round(c.hoursLost)}h` : PARTY_MEDIUM[c.party] || PARTY_SHORT[c.party] || '';
+                              const inc = c.incidentId ? t.incById.get(c.incidentId) : null;
+                              const noteSnap = inc?.note ? `${inc.note.slice(0, 80)}${inc.note.length > 80 ? '…' : ''}` : '';
+                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><strong>${esc(c.party)}</strong> — ${esc(c.reasonName)}${c.hoursLost ? ` (${esc(c.hoursLost)}h)` : ''}${inc?.ongoing ? ' · <strong>Still off</strong>' : ''}${c.freeHome ? ' · Free home day' : ''}${noteSnap ? `<br><span class="mut">${esc(noteSnap)}</span>` : ''}<br><span class="mut">Click to view / edit / finish</span>`;
+                              return `<td><button type="button" class="od-wm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col}"
+                                data-wm-inc-unit="${esc(t.unit)}" data-wm-inc-id="${esc(c.incidentId || '')}" data-wm-tip="${esc(tip)}">${esc(lbl)}</button></td>`;
+                            }
+                            if (c.future) {
+                              return `<td><div class="od-wm-cell future" title="Upcoming"></div></td>`;
+                            }
+                            if (c.active) {
+                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><span class="mut">Running — click to log off-day starting here</span>`;
+                              return `<td><button type="button" class="od-wm-cell active-ok" data-wm-log-unit="${esc(t.unit)}" data-wm-log-date="${esc(day.date)}" data-wm-tip="${esc(tip)}">+</button></td>`;
+                            }
+                            return `<td><div class="od-wm-cell inactive" title="Inactive truck"></div></td>`;
+                          })
+                          .join('')}
+                        <td class="num" style="padding:6px 10px;white-space:nowrap;color:${t.wkRawLost > 0 ? 'var(--ink)' : 'var(--mut)'}">
+                          <strong>${t.wkRawLost > 0 ? t.wkRawLost.toFixed(1) + 'd' : '0'}</strong>
+                        </td>
+                      </tr>`
+                      )
+                      .join('')}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td class="od-wm-sticky">
+                        <strong>Daily Fleet Uptime</strong>
+                        <div class="mut" style="font-size:11px;font-weight:400">${selWeek.availabilityPct !== null ? selWeek.availabilityPct.toFixed(1) + '% week uptime' : 'No capacity'}</div>
+                      </td>
+                      ${daysList
+                        .map(
+                          (day) =>
+                            `<td style="color:${day.future ? 'var(--mut)' : uptimeColor(day.availabilityPct)}">
+                              <div>${day.future || day.availabilityPct === null ? '—' : `${day.availabilityPct.toFixed(0)}%`}</div>
+                              <div class="mut" style="font-size:10.5px;font-weight:400">${day.future ? 'Future' : `${day.offTrucks} off`}</div>
+                            </td>`
+                        )
+                        .join('')}
+                      <td class="num" style="padding:9px 10px;white-space:nowrap">
+                        <strong>${selWeek.adjustedLostDays.toFixed(1)}d</strong>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>`
+            : `<div class="od-empty" style="padding:32px 16px">
+                <h3>${mf.onlyAffected ? `No trucks had off days in ${esc(selWeek.label)}` : 'No matching trucks'}</h3>
+                <p>${mf.onlyAffected ? 'Switch to "All trucks" to see the full active fleet grid.' : 'Try clearing the truck search filter.'}</p>
+              </div>`
+        }
+      </section>
+
+      <!-- 3. Intuitive "What Happened This Week" Summary & Incident Digest -->
+      <section class="od-card">
+        <div class="od-card-head">
+          <div>
+            <h3 class="od-card-title">What Happened in ${esc(selWeek.label)} (${weekIncidents.length} incident${weekIncidents.length === 1 ? '' : 's'})</h3>
+            <p class="od-card-sub">Every off-day event touching ${esc(fmtDateShort(selWeek.startDate))} – ${esc(fmtDateShort(selWeek.endDate))}</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="sm" id="odWkCopySel">Copy weekly report</button>
+            <button type="button" class="sm pri" id="odWkLogNew">+ Log incident</button>
+          </div>
+        </div>
+
+        <div class="od-week-summary" style="margin-bottom:16px">${esc(selWeek.summary)}</div>
+
+        ${
+          weekIncidents.length
+            ? `<div class="od-wk-feed">
+                ${weekIncidents
+                  .map((inc) => {
+                    const col = PARTY_COLORS[inc.party] || '#94a3b8';
+                    const spanInWk =
+                      inc.hoursLost !== null
+                        ? `${fmtWeekdayDate(inc.clipStart)} · ${inc.hoursLost}h (${inc.daysInWk.toFixed(2)}d)`
+                        : inc.clipStart === inc.clipEnd
+                        ? `${fmtWeekdayDate(inc.clipStart)} (${inc.daysInWk.toFixed(1)}d)`
+                        : `${fmtWeekdayDate(inc.clipStart)} – ${fmtWeekdayDate(inc.clipEnd)} (${inc.daysInWk.toFixed(1)}d in week)`;
+                    const crossNote =
+                      inc.startDate < selWeek.startDate || (inc.effectiveEndDate || inc.endDate) > selWeek.endDate || inc.ongoing
+                        ? ` · Full span: ${fmtDateShort(inc.startDate)} – ${inc.ongoing ? 'Still off' : fmtDateShort(inc.endDate)}`
+                        : '';
+                    return `
+                    <div class="od-wk-feed-item" style="--p-color:${col}">
+                      <div style="min-width:0;flex:1">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          <strong>Unit ${esc(inc.unit)}</strong>
+                          ${inc.driver ? `<span class="mut">${esc(inc.driver)}</span>` : ''}
+                          ${partyPill(inc.party)}
+                          <span style="font-size:13px;font-weight:500">${esc(inc.reasonName)}</span>
+                          ${inc.loadNo ? `<code>Load ${esc(inc.loadNo)}</code>` : ''}
+                        </div>
+                        <div class="mut od-num" style="font-size:12px;margin-top:4px">${esc(spanInWk)}${esc(crossNote)}</div>
+                        ${inc.note ? `<div style="font-size:13px;color:var(--ink);margin-top:6px;line-height:1.45;white-space:pre-wrap">${esc(inc.note)}</div>` : ''}
+                      </div>
+                      <div style="display:flex;gap:6px;flex-shrink:0">
+                        <button type="button" class="sm" data-wk-feed-edit="${esc(inc.id)}" data-wk-feed-unit="${esc(inc.unit)}">Edit</button>
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>`
+            : `<p class="mut" style="margin:0">No off-day incidents recorded during ${esc(selWeek.label)}.</p>`
+        }
+      </section>`
+          : ''
+      }
+    `;
+
+    // Wire week selector cards
+    container.querySelectorAll('[data-sel-wk]').forEach((card) => {
+      const pick = () => {
+        state.selectedWeek = Number(card.dataset.selWk);
+        renderWeeks(container, d, trucksData);
+      };
+      card.addEventListener('click', (e) => {
+        if (e.target.closest('[data-copy-wk]')) return;
+        pick();
+      });
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          pick();
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-copy-wk]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const w = d.weeks.find((x) => x.index === Number(btn.dataset.copyWk));
+        if (w) copyText(w.copyReportText, btn);
+      });
+    });
+
+    document.getElementById('odWkCopySel')?.addEventListener('click', (ev) => {
+      if (selWeek) copyText(selWeek.copyReportText, ev.currentTarget);
+    });
+    document.getElementById('odWkLogNew')?.addEventListener('click', () => {
+      openLogDrawer(null, selWeek ? { startDate: selWeek.startDate <= d.today && d.today <= selWeek.endDate ? d.today : selWeek.startDate } : null);
+    });
+
+    container.querySelectorAll('[data-wm-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.weekMatrixFilter.onlyAffected = btn.dataset.wmScope === 'affected';
+        renderWeeks(container, d, trucksData);
+      });
+    });
+
+    document.getElementById('odWmSearch')?.addEventListener('input', (e) => {
+      state.weekMatrixFilter.q = e.target.value;
+      renderWeeks(container, d, trucksData);
+      const inp = document.getElementById('odWmSearch');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    });
+
+    document.getElementById('odWmSort')?.addEventListener('change', (e) => {
+      state.weekMatrixFilter.sortBy = e.target.value;
+      renderWeeks(container, d, trucksData);
+    });
+
+    // Tooltips on matrix cells
+    container.querySelectorAll('[data-wm-tip]').forEach((cell) => {
+      cell.addEventListener('mousemove', (ev) => showTip(ev, cell.dataset.wmTip));
+      cell.addEventListener('mouseleave', hideTip);
+    });
+
+    const truckMap = new Map(allTrucks.map((t) => [t.unit, t]));
+
+    // Click truck cell -> open truck timeline drawer (just like Trucks tab)
+    container.querySelectorAll('[data-wm-open-trk]').forEach((cell) => {
+      const openIt = () => {
+        hideTip();
+        const t = truckMap.get(cell.dataset.wmOpenTrk);
+        if (t) openTruckTimelineDrawer(t, d.month);
+      };
+      cell.addEventListener('click', (e) => {
+        if (e.target.closest('[data-wm-quick-log]')) return;
+        openIt();
+      });
+      cell.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openIt();
+        }
+      });
+    });
+
+    // Click "+ Log" button next to truck number -> open Log Incident drawer directly for that truck
+    container.querySelectorAll('[data-wm-quick-log]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hideTip();
+        const t = truckMap.get(btn.dataset.wmQuickLog);
+        const defaultStart =
+          selWeek && selWeek.startDate <= d.today && d.today <= selWeek.endDate
+            ? d.today
+            : selWeek?.startDate || d.today;
+        openLogDrawer(null, { unit: btn.dataset.wmQuickLog, driver: t?.driver || '', startDate: defaultStart });
+      });
+    });
+
+    // Click colored cell -> edit/finish incident directly
+    container.querySelectorAll('[data-wm-inc-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hideTip();
+        const t = truckMap.get(btn.dataset.wmIncUnit);
+        const inc = t?.incById.get(btn.dataset.wmIncId);
+        if (inc) openLogDrawer(inc);
+      });
+    });
+
+    // Click empty active cell -> quick log starting on that date (auto-counts until finished)
+    container.querySelectorAll('[data-wm-log-unit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hideTip();
+        const t = truckMap.get(btn.dataset.wmLogUnit);
+        const dt = btn.dataset.wmLogDate;
+        openLogDrawer(null, { unit: btn.dataset.wmLogUnit, driver: t?.driver || '', startDate: dt });
+      });
+    });
+
+    // Click edit on Week Feed item
+    container.querySelectorAll('[data-wk-feed-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = truckMap.get(btn.dataset.wkFeedUnit);
+        const inc = t?.incById.get(btn.dataset.wkFeedEdit);
+        if (inc) openLogDrawer(inc);
+      });
+    });
+  }
+
+  // ───────────────────────── TAB 3: INCIDENTS ─────────────────────────
+  async function renderIncidents(container) {
+    const f = state.incFilter;
+    const qs = new URLSearchParams();
+    if (f.month && f.month !== 'ALL') qs.set('month', f.month);
+    if (f.party) qs.set('party', f.party);
+    if (f.reasonId) qs.set('reasonId', f.reasonId);
+    if (f.ongoing) qs.set('ongoing', '1');
+    if (f.includeVoided) qs.set('includeVoided', '1');
+    if (f.q) qs.set('q', f.q);
+
+    const data = await api(`/offdays/incidents?${qs.toString()}`);
+    state.incidentsData = data;
+    const bs = state.bootstrap;
+
+    const items = [...data.items];
+    const [sortField, sortDir] = f.sortBy.split('_');
+    const dir = sortDir === 'asc' ? 1 : -1;
+    items.sort((a, b) => {
+      if (sortField === 'unit') return a.unit.localeCompare(b.unit, undefined, { numeric: true }) * dir;
+      if (sortField === 'days') return (a.totalDays - b.totalDays) * dir;
+      if (sortField === 'party') return a.party.localeCompare(b.party) * dir;
+      return a.startDate.localeCompare(b.startDate) * dir;
+    });
+
+    const filteredReasons = f.party ? bs.reasons.filter((r) => r.party === f.party) : bs.reasons;
+    const exportUrl = `/api/offdays/export.xlsx?${qs.toString()}`;
+
+    const hasActiveFilter = Boolean(f.q || f.party || f.reasonId || f.ongoing || f.includeVoided || f.month === 'ALL');
+
+    container.innerHTML = `
+      <div class="od-card" style="padding:16px 20px">
+        <div class="od-filters">
+          <input type="search" id="odIncSearch" placeholder="Search truck, driver, load #, note..." value="${esc(f.q)}">
+          <select id="odIncMonth" aria-label="Filter by month">
+            <option value="ALL" ${f.month === 'ALL' ? 'selected' : ''}>All months</option>
+            ${[...new Set([state.month, ...(bs.availableMonths || [])])]
+              .sort()
+              .reverse()
+              .map((m) => `<option value="${esc(m)}" ${f.month === m ? 'selected' : ''}>${esc(monthLabel(m))}</option>`)
+              .join('')}
+          </select>
+          <select id="odIncParty" aria-label="Filter by party">
+            <option value="">All parties</option>
+            ${bs.parties.map((p) => `<option value="${esc(p)}" ${f.party === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+          </select>
+          <select id="odIncReason" aria-label="Filter by reason">
+            <option value="">All reasons</option>
+            ${filteredReasons
+              .map((r) => `<option value="${esc(r.id)}" ${f.reasonId === r.id ? 'selected' : ''}>${esc(r.name)}${r.active ? '' : ' (hidden)'}</option>`)
+              .join('')}
+          </select>
+          <select id="odIncSort" aria-label="Sort incidents">
+            <option value="startDate_desc" ${f.sortBy === 'startDate_desc' ? 'selected' : ''}>Newest first</option>
+            <option value="startDate_asc" ${f.sortBy === 'startDate_asc' ? 'selected' : ''}>Oldest first</option>
+            <option value="days_desc" ${f.sortBy === 'days_desc' ? 'selected' : ''}>Longest first</option>
+            <option value="unit_asc" ${f.sortBy === 'unit_asc' ? 'selected' : ''}>Truck #</option>
+            <option value="party_asc" ${f.sortBy === 'party_asc' ? 'selected' : ''}>Party</option>
+          </select>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+            <label class="od-switch"><input type="checkbox" id="odIncOngoing" ${f.ongoing ? 'checked' : ''}> Still off only</label>
+            <label class="od-switch"><input type="checkbox" id="odIncVoided" ${f.includeVoided ? 'checked' : ''}> Show voided</label>
+            ${hasActiveFilter ? `<button type="button" class="sm" id="odIncClear">Reset filters</button>` : ''}
+            <span class="mut od-num" style="font-size:12.5px">${items.length} incident${items.length === 1 ? '' : 's'}</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="sm" id="odBtnImport">Import Excel</button>
+            <a class="btn sm" href="${exportUrl}" download>Export Excel (.xlsx)</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="od-card flush">
+        <div class="od-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Truck / Driver</th>
+                <th>Dates</th>
+                <th class="num">Duration</th>
+                <th>Party &amp; Reason</th>
+                <th>Note / Load #</th>
+                <th style="text-align:right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                items.length
+                  ? items
+                      .map((inc) => {
+                        const dateStr = inc.ongoing
+                          ? `${fmtDateShort(inc.startDate)} – <strong style="color:var(--warn)">Still off</strong>`
+                          : inc.hoursLost !== null
+                          ? `${fmtDateShort(inc.startDate)} <span class="mut">(${inc.hoursLost}h)</span>`
+                          : inc.startDate === inc.endDate
+                          ? fmtDateShort(inc.startDate)
+                          : `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)}`;
+                        const durStr =
+                          inc.hoursLost !== null
+                            ? `${inc.hoursLost}h (${inc.totalDays.toFixed(2)}d)`
+                            : `${inc.totalDays.toFixed(1)}d`;
+                        return `
+                        <tr class="${inc.voided ? 'od-voided-row' : ''}">
+                          <td>
+                            <strong>Unit ${esc(inc.unit)}</strong>
+                            <div class="mut" style="font-size:12.5px">${esc(inc.driver || 'No driver')}</div>
+                          </td>
+                          <td class="od-num" style="white-space:nowrap">${dateStr}</td>
+                          <td class="num"><strong>${esc(durStr)}</strong></td>
+                          <td>
+                            ${partyPill(inc.party)}
+                            <div class="mut" style="font-size:12.5px;margin-top:4px">${esc(inc.reasonName)}${inc.reasonActive ? '' : ' <span style="opacity:.7">(hidden)</span>'}</div>
+                          </td>
+                          <td class="od-note-cell">
+                            ${inc.loadNo ? `<div><code>Load ${esc(inc.loadNo)}</code></div>` : ''}
+                            <div>${esc(inc.note || '—')}</div>
+                            ${inc.voided ? `<div style="color:var(--bad);margin-top:4px">Voided: ${esc(inc.voidReason)}</div>` : ''}
+                          </td>
+                          <td class="act">
+                            ${!inc.voided ? `<button type="button" class="sm" data-inc-edit="${esc(inc.id)}">Edit</button>` : ''}
+                            ${!inc.voided ? `<button type="button" class="sm danger" data-inc-void="${esc(inc.id)}">Void</button>` : ''}
+                            <button type="button" class="sm" data-inc-hist="${esc(inc.id)}">History${inc.version > 1 ? ` (v${inc.version})` : ''}</button>
+                          </td>
+                        </tr>`;
+                      })
+                      .join('')
+                  : `<tr><td colspan="6"><div class="od-empty"><h3>No matching incidents</h3><p>Try clearing a filter, switching months, or log a new off-day incident.</p></div></td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+
+    let searchTimer = null;
+    document.getElementById('odIncSearch')?.addEventListener('input', (e) => {
+      state.incFilter.q = e.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => renderIncidents(container), 220);
+    });
+    document.getElementById('odIncMonth')?.addEventListener('change', (e) => {
+      state.incFilter.month = e.target.value;
+      if (e.target.value !== 'ALL') state.month = e.target.value;
+      renderIncidents(container);
+    });
+    document.getElementById('odIncParty')?.addEventListener('change', (e) => {
+      state.incFilter.party = e.target.value;
+      state.incFilter.reasonId = '';
+      renderIncidents(container);
+    });
+    document.getElementById('odIncReason')?.addEventListener('change', (e) => {
+      state.incFilter.reasonId = e.target.value;
+      renderIncidents(container);
+    });
+    document.getElementById('odIncSort')?.addEventListener('change', (e) => {
+      state.incFilter.sortBy = e.target.value;
+      renderIncidents(container);
+    });
+    document.getElementById('odIncOngoing')?.addEventListener('change', (e) => {
+      state.incFilter.ongoing = e.target.checked;
+      renderIncidents(container);
+    });
+    document.getElementById('odIncVoided')?.addEventListener('change', (e) => {
+      state.incFilter.includeVoided = e.target.checked;
+      renderIncidents(container);
+    });
+    document.getElementById('odIncClear')?.addEventListener('click', () => {
+      state.incFilter = {
+        q: '',
+        month: state.month,
+        party: '',
+        reasonId: '',
+        ongoing: false,
+        includeVoided: false,
+        sortBy: 'startDate_desc',
+      };
+      renderIncidents(container);
+    });
+    document.getElementById('odBtnImport')?.addEventListener('click', () => openImportDrawer());
+
+    const byId = new Map(items.map((x) => [x.id, x]));
+    container.querySelectorAll('[data-inc-edit]').forEach((b) => {
+      b.addEventListener('click', () => openLogDrawer(byId.get(b.dataset.incEdit)));
+    });
+    container.querySelectorAll('[data-inc-void]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const inc = byId.get(b.dataset.incVoid);
+        if (!inc) return;
+        const reason = await ask({
+          title: `Void incident for Unit ${inc.unit}?`,
+          body: `${inc.party} (${inc.startDate}${inc.ongoing ? ' – Still off' : inc.endDate !== inc.startDate ? ' – ' + inc.endDate : ''}). The audit history stays preserved.`,
+          label: 'Reason for voiding',
+          confirm: 'Void incident',
+          danger: true,
+        });
+        if (!reason) return;
+        try {
+          await api(`/offdays/incidents/${encodeURIComponent(inc.id)}/void`, 'POST', {
+            reason,
+            expectedVersion: inc.version,
+          });
+          toast('Incident voided');
+          await loadBootstrap(true);
+          host().refreshBadges();
+          renderCurrentTabContent();
+        } catch (err) {
+          toast(err.message, 'bad');
+        }
+      });
+    });
+    container.querySelectorAll('[data-inc-hist]').forEach((b) => {
+      b.addEventListener('click', () => openHistoryDrawer(b.dataset.incHist));
+    });
+  }
+
+  // ───────────────────────── TAB 4: TRUCKS HEATMAP ─────────────────────────
+  function renderTrucks(container, data) {
+    const f = state.trucksFilter;
+    const q = f.q.trim().toLowerCase();
+    let list = data.trucks.filter((t) => !q || `${t.unit} ${t.driver}`.toLowerCase().includes(q));
+    if (f.sortBy === 'lost') {
+      list = [...list].sort((a, b) => b.totalLost - a.totalLost || a.unit.localeCompare(b.unit, undefined, { numeric: true }));
+    }
+
+    const days = Array.from({ length: data.totalDays }, (_, i) => i + 1);
+
+    container.innerHTML = `
+      <div class="od-card" style="padding:16px 20px;display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div class="od-filters" style="flex:1">
+            <input type="search" id="odTrkSearch" placeholder="Filter by truck # or driver..." value="${esc(f.q)}">
+            <select id="odTrkSort" aria-label="Sort trucks">
+              <option value="unit" ${f.sortBy === 'unit' ? 'selected' : ''}>Sort by Truck #</option>
+              <option value="lost" ${f.sortBy === 'lost' ? 'selected' : ''}>Most lost days first</option>
+            </select>
+          </div>
+          <span class="mut od-num" style="font-size:12.5px">${list.length} trucks · Click any row for full timeline &amp; notes</span>
+        </div>
+        <div class="od-hm-legend">
+          ${Object.entries(PARTY_COLORS)
+            .map(
+              ([p, col]) =>
+                `<span><span class="od-party-dot" style="--p-color:${col};display:inline-block;margin-right:4px"></span>${esc(p)}</span>`
+            )
+            .join('')}
+          <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#94a3b8;box-shadow:inset 0 0 0 2px #eef2f7;vertical-align:middle;margin-right:4px"></span>Free home day</span>
+          <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;border:1px dashed var(--line);vertical-align:middle;margin-right:4px"></span>Future</span>
+        </div>
+      </div>
+
+      ${
+        list.length
+          ? `<div class="od-hm-scroll">
+              <table class="od-hm-table">
+                <thead>
+                  <tr>
+                    <th class="od-hm-sticky">Truck / Driver</th>
+                    ${days.map((day) => `<th class="od-num">${day}</th>`).join('')}
+                    <th style="padding:8px 12px" class="num">Lost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${list
+                    .map(
+                      (t) => `
+                    <tr class="od-hm-row" tabindex="0" data-hm-unit="${esc(t.unit)}">
+                      <td class="od-hm-sticky">
+                        <div class="od-trk-head-row">
+                          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                            <strong>Unit ${esc(t.unit)}</strong>
+                            ${t.ongoing ? `<span class="pill warn" style="font-size:10px;padding:1px 6px">OFF</span>` : ''}
+                          </div>
+                          <button type="button" class="od-trk-log-mini" data-hm-quick-log="${esc(t.unit)}" title="Log incident for Unit ${esc(t.unit)}">+ Log</button>
+                        </div>
+                        <div class="mut" style="font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:165px">${esc(t.driver || 'No driver')}</div>
+                      </td>
+                      ${t.cells
+                        .map((c) => {
+                          if (c.party) {
+                            const col = PARTY_COLORS[c.party] || '#94a3b8';
+                            const lbl = c.hoursLost ? `${Math.round(c.hoursLost)}h` : PARTY_SHORT[c.party] || '';
+                            return `<td><div class="od-hm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col}"
+                              data-cell-tip="${esc(`Unit ${t.unit} · ${fmtDateShort(c.date)} · ${c.party} (${c.reasonName})${c.hoursLost ? ' · ' + c.hoursLost + 'h' : ''}${c.freeHome ? ' · Free home day' : ''}`)}">${esc(lbl)}</div></td>`;
+                          }
+                          const cls = c.future ? 'future' : c.active ? 'active-ok' : 'inactive';
+                          return `<td><div class="od-hm-cell ${cls}"></div></td>`;
+                        })
+                        .join('')}
+                      <td class="num" style="padding:6px 12px;white-space:nowrap">
+                        <strong>${t.totalLost > 0 ? t.totalLost.toFixed(1) + 'd' : '0'}</strong>
+                      </td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>`
+          : `<div class="od-card od-empty"><h3>No trucks in ${esc(monthLabel(data.month))}</h3><p>Sync trucks in Settings or import your Excel report to populate fleet capacity.</p></div>`
+      }`;
+
+    document.getElementById('odTrkSearch')?.addEventListener('input', (e) => {
+      state.trucksFilter.q = e.target.value;
+      renderTrucks(container, data);
+    });
+    document.getElementById('odTrkSort')?.addEventListener('change', (e) => {
+      state.trucksFilter.sortBy = e.target.value;
+      renderTrucks(container, data);
+    });
+
+    container.querySelectorAll('[data-cell-tip]').forEach((cell) => {
+      cell.addEventListener('mousemove', (ev) => showTip(ev, esc(cell.dataset.cellTip)));
+      cell.addEventListener('mouseleave', hideTip);
+    });
+
+    const truckMap = new Map(data.trucks.map((t) => [t.unit, t]));
+    container.querySelectorAll('[data-hm-quick-log]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hideTip();
+        const t = truckMap.get(btn.dataset.hmQuickLog);
+        openLogDrawer(null, { unit: btn.dataset.hmQuickLog, driver: t?.driver || '' });
+      });
+    });
+
+    container.querySelectorAll('[data-hm-unit]').forEach((row) => {
+      const openIt = () => {
+        hideTip();
+        const t = truckMap.get(row.dataset.hmUnit);
+        if (t) openTruckTimelineDrawer(t, data.month);
+      };
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('[data-hm-quick-log]')) return;
+        openIt();
+      });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openIt();
+        }
+      });
+    });
+  }
+
+  function openTruckTimelineDrawer(truck, ym) {
+    openDrawer('timeline', 520);
+    const dr = document.getElementById('odDrawer');
+    dr.innerHTML = `
+      <div class="od-drawer-head">
+        <div>
+          <h2>Unit ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
+          <div class="mut" style="font-size:12.5px">${esc(monthLabel(ym))} · ${truck.totalLost.toFixed(1)}d total (${truck.adjustedLost.toFixed(1)}d billable) · ${truck.activeDays} active days</div>
+        </div>
+        <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
+      </div>
+      <div class="od-drawer-body">
+        ${
+          truck.incidents.length
+            ? `<div class="od-timeline">
+                ${truck.incidents
+                  .map((inc) => {
+                    const col = PARTY_COLORS[inc.party] || '#94a3b8';
+                    const span = inc.ongoing
+                      ? `${fmtDateShort(inc.startDate)} – Still off (${inc.totalDays.toFixed(1)}d)`
+                      : inc.hoursLost !== null
+                      ? `${fmtDateShort(inc.startDate)} · ${inc.hoursLost} hours (${inc.totalDays.toFixed(2)}d)`
+                      : inc.startDate === inc.endDate
+                      ? `${fmtDateShort(inc.startDate)} (1d)`
+                      : `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)} (${inc.totalDays.toFixed(1)}d)`;
+                    return `
+                    <div class="od-tl-item" style="--p-color:${col}">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                        ${partyPill(inc.party)}
+                        <span class="mut od-num" style="font-size:12.5px">${esc(span)}</span>
+                      </div>
+                      <div style="font-weight:600;font-size:13.5px">${esc(inc.reasonName)} ${inc.loadNo ? `· <code>Load ${esc(inc.loadNo)}</code>` : ''}</div>
+                      <div style="font-size:13px;color:var(--mut);white-space:pre-wrap">${esc(inc.note || 'No note added.')}</div>
+                      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+                        <button type="button" class="sm" data-tl-edit="${esc(inc.id)}">Edit</button>
+                        <button type="button" class="sm" data-tl-hist="${esc(inc.id)}">History</button>
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>`
+            : `<div class="od-empty"><h3>Zero off days in ${esc(monthLabel(ym))}</h3><p>Unit ${esc(truck.unit)} ran clean all month.</p></div>`
+        }
+      </div>
+      <div class="od-drawer-foot">
+        <button type="button" id="odDrClose2">Close</button>
+        <button type="button" class="pri" id="odTlLogUnit">+ Log incident for Unit ${esc(truck.unit)}</button>
+      </div>`;
+
+    document.getElementById('odDrClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('odDrClose2')?.addEventListener('click', closeDrawer);
+    document.getElementById('odTlLogUnit')?.addEventListener('click', () => {
+      openLogDrawer(null, { unit: truck.unit, driver: truck.driver });
+    });
+    const incMap = new Map(truck.incidents.map((x) => [x.id, x]));
+    dr.querySelectorAll('[data-tl-edit]').forEach((b) => {
+      b.addEventListener('click', () => openLogDrawer(incMap.get(b.dataset.tlEdit)));
+    });
+    dr.querySelectorAll('[data-tl-hist]').forEach((b) => {
+      b.addEventListener('click', () => openHistoryDrawer(b.dataset.tlHist));
+    });
+  }
+
+  // ───────────────────────── TAB 5: SETTINGS ─────────────────────────
+  function renderSettings(container) {
+    const bs = state.bootstrap;
+    const fleetDraft = bs.fleet.map((f) => ({ ...f }));
+
+    container.innerHTML = `
+      <div class="od-settings-grid">
+        <!-- Policy & Excel Import -->
+        <section class="od-grid-2">
+          <div class="od-card">
+            <h3 class="od-card-title">Monthly Free Home Time</h3>
+            <p class="od-card-sub">First N Home time days per driver per calendar month are excluded from adjusted downtime (consumed in date order).</p>
+            <div style="display:flex;gap:12px;align-items:end;margin-top:16px;flex-wrap:wrap">
+              <label style="max-width:180px">Free days / driver / month
+                <input type="number" id="odSetFreeHome" min="0" max="31" step="0.5" value="${esc(bs.settings.freeHomeDaysPerMonth)}">
+              </label>
+              <button type="button" class="pri" id="odSaveSettings">Save policy</button>
+            </div>
+          </div>
+
+          <div class="od-card">
+            <h3 class="od-card-title">Import Legacy Excel Report</h3>
+            <p class="od-card-sub">Preview and clean messy Excel off-day sheets (Nov/Dec 2026 or any future file). Nothing is saved until you confirm.</p>
+            <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">
+              <button type="button" class="pri" id="odSetImport">Open Excel Importer</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Reasons Manager -->
+        <section class="od-card">
+          <div class="od-card-head">
+            <div>
+              <h3 class="od-card-title">Parties &amp; Reasons</h3>
+              <p class="od-card-sub">Add, rename, or hide reasons per party. Hidden reasons stay intact on existing historical records.</p>
+            </div>
+          </div>
+          <div class="od-grid-2">
+            ${bs.parties
+              .map((party) => {
+                const list = bs.reasons.filter((r) => r.party === party);
+                return `
+                <div class="od-reason-group">
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+                    ${partyPill(party)}
+                    <span class="mut" style="font-size:12px">${list.filter((x) => x.active).length} active</span>
+                  </div>
+                  <div>
+                    ${list
+                      .map(
+                        (r) => `
+                      <div class="od-reason-row">
+                        <span style="font-size:13.5px;${r.active ? '' : 'opacity:.5;text-decoration:line-through'}">${esc(r.name)}</span>
+                        <div style="display:flex;gap:6px">
+                          <button type="button" class="sm" data-rn-edit="${esc(r.id)}">Rename</button>
+                          <button type="button" class="sm" data-rn-toggle="${esc(r.id)}" data-rn-active="${r.active ? '1' : '0'}">${r.active ? 'Hide' : 'Show'}</button>
+                        </div>
+                      </div>`
+                      )
+                      .join('')}
+                  </div>
+                  <div class="od-inline-new">
+                    <input type="text" placeholder="Add new reason..." data-rn-input="${esc(party)}">
+                    <button type="button" class="sm" data-rn-add="${esc(party)}">+ Add</button>
+                  </div>
+                </div>`;
+              })
+              .join('')}
+          </div>
+        </section>
+
+        <!-- Fleet Active Dates -->
+        <section class="od-card">
+          <div class="od-card-head">
+            <div>
+              <h3 class="od-card-title">Fleet Active Dates (offday_fleet)</h3>
+              <p class="od-card-sub">Controls truck-day capacity calculations for each month and week. Leave Active To blank for active trucks.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="sm" id="odFleetSync">Sync from Units</button>
+              <button type="button" class="sm" id="odFleetAdd">+ Add truck</button>
+              <button type="button" class="sm pri" id="odFleetSave">Save fleet</button>
+            </div>
+          </div>
+          <div class="od-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Unit #</th>
+                  <th>Active From</th>
+                  <th>Active To (blank = active)</th>
+                  <th style="text-align:right">Remove</th>
+                </tr>
+              </thead>
+              <tbody id="odFleetBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>`;
+
+    const paintFleetRows = () => {
+      const tb = document.getElementById('odFleetBody');
+      if (!tb) return;
+      tb.innerHTML = fleetDraft.length
+        ? fleetDraft
+            .map(
+              (row, i) => `
+          <tr>
+            <td><input type="text" value="${esc(row.unit)}" data-fl-i="${i}" data-fl-k="unit" style="max-width:120px" placeholder="e.g. 104"></td>
+            <td><input type="date" value="${esc(row.activeFrom)}" data-fl-i="${i}" data-fl-k="activeFrom"></td>
+            <td><input type="date" value="${esc(row.activeTo)}" data-fl-i="${i}" data-fl-k="activeTo"></td>
+            <td class="act"><button type="button" class="sm danger" data-fl-del="${i}">Remove</button></td>
+          </tr>`
+            )
+            .join('')
+        : `<tr><td colspan="4" class="mut">No trucks in offday_fleet yet. Click "Sync from Units" to seed automatically.</td></tr>`;
+
+      tb.querySelectorAll('[data-fl-i]').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          fleetDraft[Number(inp.dataset.flI)][inp.dataset.flK] = inp.value.trim();
+        });
+      });
+      tb.querySelectorAll('[data-fl-del]').forEach((b) => {
+        b.addEventListener('click', () => {
+          fleetDraft.splice(Number(b.dataset.flDel), 1);
+          paintFleetRows();
+        });
+      });
+    };
+    paintFleetRows();
+
+    document.getElementById('odSetImport')?.addEventListener('click', () => openImportDrawer());
+
+    document.getElementById('odSaveSettings')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        const v = Number(document.getElementById('odSetFreeHome').value);
+        await api('/offdays/settings', 'PATCH', { freeHomeDaysPerMonth: v });
+        await loadBootstrap(true);
+        toast(`Saved: ${v} free home days per driver per month`);
+      } catch (err) {
+        toast(err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    container.querySelectorAll('[data-rn-add]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const party = btn.dataset.rnAdd;
+        const inp = container.querySelector(`[data-rn-input="${CSS.escape(party)}"]`);
+        const name = inp?.value.trim();
+        if (!name) return;
+        btn.disabled = true;
+        try {
+          await api('/offdays/reasons', 'POST', { party, name });
+          await loadBootstrap(true);
+          toast(`Added "${name}" under ${party}`);
+          renderSettings(container);
+        } catch (err) {
+          toast(err.message, 'bad');
+          btn.disabled = false;
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-rn-edit]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.rnEdit;
+        const cur = bs.reasons.find((r) => r.id === id);
+        if (!cur) return;
+        const nextName = await ask({
+          title: `Rename reason`,
+          body: `Current name under ${cur.party}: "${cur.name}"`,
+          label: 'New reason name',
+          confirm: 'Rename',
+        });
+        if (!nextName) return;
+        try {
+          await api(`/offdays/reasons/${encodeURIComponent(id)}`, 'PATCH', { name: nextName });
+          await loadBootstrap(true);
+          toast('Reason renamed');
+          renderSettings(container);
+        } catch (err) {
+          toast(err.message, 'bad');
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-rn-toggle]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.rnToggle;
+        const nextActive = btn.dataset.rnActive !== '1';
+        try {
+          await api(`/offdays/reasons/${encodeURIComponent(id)}`, 'PATCH', { active: nextActive });
+          await loadBootstrap(true);
+          toast(nextActive ? 'Reason restored' : 'Reason hidden (preserved on past records)');
+          renderSettings(container);
+        } catch (err) {
+          toast(err.message, 'bad');
+        }
+      });
+    });
+
+    document.getElementById('odFleetSync')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        const r = await api('/offdays/fleet/sync', 'POST');
+        await loadBootstrap(true);
+        toast(r.added ? `Synced ${r.added} truck(s) from Units` : 'Fleet is already up to date with Units');
+        renderSettings(container);
+      } catch (err) {
+        toast(err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('odFleetAdd')?.addEventListener('click', () => {
+      fleetDraft.unshift({ unit: '', activeFrom: `${state.bootstrap.today.slice(0, 7)}-01`, activeTo: '' });
+      paintFleetRows();
+    });
+
+    document.getElementById('odFleetSave')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await api('/offdays/fleet', 'PUT', { fleet: fleetDraft.filter((r) => r.unit) });
+        await loadBootstrap(true);
+        toast('Fleet active dates saved');
+        renderSettings(container);
+      } catch (err) {
+        toast(err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // ───────────────────────── SLIDE-OVER LOGGER (Clean 4-Section Form) ─────────────────────────
+  async function openLogDrawer(existingInc = null, preset = null) {
+    await loadBootstrap();
+    const today = state.bootstrap.today;
+    const initStart = existingInc?.startDate || preset?.startDate || today;
+    const initEnd = existingInc
+      ? existingInc.ongoing
+        ? ''
+        : existingInc.endDate || existingInc.startDate
+      : preset?.endDate || '';
+    const initLessThanDay = existingInc ? existingInc.hoursLost !== null : false;
+    const initOngoing = existingInc ? Boolean(existingInc.ongoing) : !initLessThanDay && !initEnd;
+
+    state.logForm = {
+      id: existingInc?.id || null,
+      expectedVersion: existingInc?.version || null,
+      unit: existingInc?.unit || preset?.unit || '',
+      driver: existingInc?.driver || preset?.driver || '',
+      startDate: initStart,
+      endDate: initEnd,
+      ongoing: initOngoing,
+      lessThanDay: initLessThanDay,
+      hoursLost: existingInc?.hoursLost != null ? String(existingInc.hoursLost) : '4',
+      party: existingInc?.party || '',
+      reasonId: existingInc?.reasonId || '',
+      loadNo: existingInc?.loadNo || '',
+      note: existingInc?.note || '',
+      showCalendar: false,
+      calMonth: initStart.slice(0, 7),
+      calPickStep: initEnd ? 0 : 1, // 0 = next tap sets start, 1 = next tap sets end
+      addingReason: false,
+      newReasonName: '',
+      saving: false,
+      error: '',
+      truckQuery: existingInc?.unit || preset?.unit || '',
+      pickerOpen: false,
+      pickerIdx: 0,
+    };
+
+    openDrawer('log', 520);
+    paintLogDrawer();
+    if (!state.logForm.unit) {
+      setTimeout(() => document.getElementById('odTruckInput')?.focus(), 60);
+    }
+  }
+
+  function computePreviewText(f, today) {
+    if (!f.startDate) return 'Pick start date';
+    if (f.lessThanDay) {
+      const h = Number(f.hoursLost);
+      if (!Number.isFinite(h) || h <= 0 || h >= 24) return 'Enter hours between 0.5 and 23.5';
+      return `${h} hour${h === 1 ? '' : 's'} off (${(h / 24).toFixed(2)} days) · ${fmtDateShort(f.startDate)}`;
+    }
+    if (!f.endDate || f.ongoing) {
+      if (f.startDate > today) {
+        return `Starts ${fmtDateShort(f.startDate)} · Will auto-count days until finished`;
+      }
+      const d = daysBetweenInc(f.startDate, today);
+      return `${d} day${d === 1 ? '' : 's'} off so far · Auto-counting from ${fmtDateShort(f.startDate)} until finished`;
+    }
+    if (f.endDate < f.startDate) return 'End date cannot be before start date';
+    const d = daysBetweenInc(f.startDate, f.endDate);
+    return d === 1
+      ? `1 day off · ${fmtDateShort(f.startDate)} (Finished)`
+      : `${d} days off · ${fmtDateShort(f.startDate)} – ${fmtDateShort(f.endDate)} (Finished)`;
+  }
+
+  function buildCalendarHtml(f, today) {
+    const [y, m] = f.calMonth.split('-').map(Number);
+    const firstDow = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+    const total = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const cells = [];
+    for (let i = 0; i < firstDow; i++) cells.push(`<span></span>`);
+
+    const isAutoCount = !f.lessThanDay && (!f.endDate || f.ongoing);
+    const effEnd = isAutoCount ? (today >= f.startDate ? today : f.startDate) : f.lessThanDay ? f.startDate : f.endDate || f.startDate;
+
+    for (let day = 1; day <= total; day++) {
+      const ymd = `${f.calMonth}-${String(day).padStart(2, '0')}`;
+      const cls = ['od-cal-day'];
+      if (ymd === today) cls.push('today');
+      if (ymd === f.startDate) cls.push('start');
+      if (!f.lessThanDay && ymd === effEnd && effEnd >= f.startDate) cls.push('end');
+      if (!f.lessThanDay && f.startDate && effEnd > f.startDate && ymd > f.startDate && ymd < effEnd) {
+        cls.push('in-range');
+      }
+      cells.push(`<button type="button" class="${cls.join(' ')}" data-cal-day="${ymd}">${day}</button>`);
+    }
+
+    return `
+      <div class="od-cal">
+        <div class="od-cal-head">
+          <button type="button" class="sm" id="odCalPrev" aria-label="Previous calendar month">‹</button>
+          <div style="display:flex;align-items:center;gap:8px">
+            <strong>${esc(monthLabel(f.calMonth))}</strong>
+            <button type="button" class="sm" id="odCalToday">Today</button>
+          </div>
+          <button type="button" class="sm" id="odCalNext" aria-label="Next calendar month">›</button>
+        </div>
+        <div class="od-cal-grid">
+          ${['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => `<div class="od-cal-dow">${d}</div>`).join('')}
+          ${cells.join('')}
+        </div>
+        <div class="mut" style="font-size:11px;margin-top:8px;text-align:center">
+          ${f.lessThanDay ? 'Tap a date for this partial-day entry' : 'Tap 1 date to auto-count until finished · Tap a 2nd date to set End date'}
+        </div>
+      </div>`;
+  }
+
+  function paintLogDrawer() {
+    const dr = document.getElementById('odDrawer');
+    const f = state.logForm;
+    const bs = state.bootstrap;
+    if (!dr || !f || !bs) return;
+
+    const today = bs.today;
+    const yesterday = shiftDateYmd(today, -1);
+    const partyReasons = f.party
+      ? bs.reasons.filter((r) => r.party === f.party && (r.active || r.id === f.reasonId))
+      : [];
+    const wc = wordCount(f.note);
+    const isAutoCount = !f.lessThanDay && (!f.endDate || f.ongoing);
+    const preview = computePreviewText(f, today);
+    const badRange = !isAutoCount && !f.lessThanDay && f.endDate && f.endDate < f.startDate;
+    const mode = f.lessThanDay ? 'partial' : 'days';
+
+    dr.innerHTML = `
+      <div class="od-drawer-head">
+        <div>
+          <h2>${f.id ? `Edit Incident (v${f.expectedVersion})` : 'Log Off-Day Incident'}</h2>
+          <div class="mut" style="font-size:12px">Pick a start date to auto-count days until finished, or set an end date</div>
+        </div>
+        <button type="button" class="sm" id="odLogClose" aria-label="Close">✕</button>
+      </div>
+
+      <div class="od-drawer-body" style="gap:14px">
+        ${f.error ? `<div class="od-error-box" role="alert"><strong>Could not save</strong><span>${esc(f.error)}</span></div>` : ''}
+
+        <!-- Section 1: Truck & Driver -->
+        <div class="od-form-section">
+          <div class="od-form-sec-head">
+            <span class="od-form-sec-title">1 · Truck &amp; Driver</span>
+            ${f.unit ? `<span class="pill" style="font-size:11px">Unit ${esc(f.unit)}</span>` : ''}
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <label class="od-picker">Truck *
+              <input type="text" id="odTruckInput" value="${esc(f.truckQuery)}" placeholder="Search unit or driver..." autocomplete="off">
+              <div class="od-picker-list" id="odTruckList" ${f.pickerOpen ? '' : 'hidden'}></div>
+            </label>
+            <label>Driver
+              <input type="text" id="odDriverInput" value="${esc(f.driver)}" placeholder="Auto-filled">
+            </label>
+          </div>
+        </div>
+
+        <!-- Section 2: Duration & Dates -->
+        <div class="od-form-section">
+          <div class="od-form-sec-head">
+            <span class="od-form-sec-title">2 · Duration &amp; Dates</span>
+            <button type="button" class="od-quick-btn ${f.showCalendar ? 'on' : ''}" id="odToggleCal">
+              ${f.showCalendar ? 'Hide calendar' : 'Calendar picker'}
+            </button>
+          </div>
+
+          <div class="od-seg full" role="tablist" aria-label="Duration type">
+            <button type="button" class="${mode === 'days' ? 'on' : ''}" data-log-mode="days">Days (Auto-count / Range)</button>
+            <button type="button" class="${mode === 'partial' ? 'on' : ''}" data-log-mode="partial">Partial Day (Hours)</button>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <label>${mode === 'partial' ? 'Date *' : 'Start date *'}
+              <input type="date" id="odStartDate" value="${esc(f.startDate)}">
+            </label>
+            ${
+              mode === 'partial'
+                ? `<label>Hours lost (0.5–23.5) *
+                    <input type="number" id="odHoursLost" min="0.25" max="23.75" step="0.25" value="${esc(f.hoursLost)}">
+                  </label>`
+                : `<label>End date <span class="mut" style="font-weight:400">(blank = still off)</span>
+                    <input type="date" id="odEndDate" value="${esc(f.endDate)}">
+                  </label>`
+            }
+          </div>
+
+          <div class="od-quick-row">
+            ${
+              mode === 'days'
+                ? `
+                  <button type="button" class="od-quick-btn ${isAutoCount ? 'on' : ''}" id="odBtnAutoCount">Still off (auto-count)</button>
+                  ${
+                    isAutoCount && f.startDate && f.startDate <= today
+                      ? `<button type="button" class="od-quick-btn" id="odBtnFinishToday" style="border-color:rgba(56,193,130,0.45);color:var(--ok)">✓ Finish today</button>`
+                      : ''
+                  }
+                  <button type="button" class="od-quick-btn ${!isAutoCount && f.endDate === f.startDate ? 'on' : ''}" data-quick-span="1">1 day only</button>
+                  <button type="button" class="od-quick-btn" data-quick-span="2">2d</button>
+                  <button type="button" class="od-quick-btn" data-quick-span="3">3d</button>
+                  <button type="button" class="od-quick-btn" data-quick-date="today">Start: Today</button>
+                  <button type="button" class="od-quick-btn" data-quick-date="yesterday">Start: Yesterday</button>
+                `
+                : `
+                  <button type="button" class="od-quick-btn ${f.startDate === today ? 'on' : ''}" data-quick-date="today">Today</button>
+                  <button type="button" class="od-quick-btn ${f.startDate === yesterday ? 'on' : ''}" data-quick-date="yesterday">Yesterday</button>
+                  ${[2, 4, 6, 8, 12]
+                    .map((h) => `<button type="button" class="od-quick-btn ${Number(f.hoursLost) === h ? 'on' : ''}" data-hrs-quick="${h}">${h}h</button>`)
+                    .join('')}
+                `
+            }
+          </div>
+
+          ${f.showCalendar ? buildCalendarHtml(f, today) : ''}
+
+          <div class="od-preview-bar ${isAutoCount ? 'ongoing' : ''}" style="${badRange ? 'background:var(--badbg);border-color:rgba(240,106,98,0.45);color:#ffd3d0' : ''}">
+            <span>${esc(preview)}</span>
+          </div>
+        </div>
+
+        <!-- Section 3: Cause (Party & Reason) -->
+        <div class="od-form-section">
+          <div class="od-form-sec-head">
+            <span class="od-form-sec-title">3 · Cause *</span>
+            ${f.party ? partyPill(f.party) : `<span class="mut" style="font-size:11.5px">Select party</span>`}
+          </div>
+
+          <div class="od-party-grid">
+            ${bs.parties
+              .map((p) => {
+                const col = PARTY_COLORS[p] || '#94a3b8';
+                return `<button type="button" class="od-party-btn ${f.party === p ? 'on' : ''}" style="--p-color:${col}" data-pick-party="${esc(p)}">
+                  <span class="od-party-dot"></span>
+                  <span>${esc(p)}</span>
+                </button>`;
+              })
+              .join('')}
+          </div>
+
+          <div>
+            <div style="display:flex;align-items:flex-end;gap:8px">
+              <label style="flex:1">Reason *
+                <select id="odReasonSelect" ${!f.party ? 'disabled' : ''}>
+                  ${
+                    f.party
+                      ? `<option value="">-- Choose reason --</option>
+                         ${partyReasons
+                           .map(
+                             (r) =>
+                               `<option value="${esc(r.id)}" ${f.reasonId === r.id ? 'selected' : ''}>${esc(r.name)}${r.active ? '' : ' (hidden)'}</option>`
+                           )
+                           .join('')}`
+                      : `<option value="">Select a party above first</option>`
+                  }
+                </select>
+              </label>
+              ${
+                f.party
+                  ? `<button type="button" class="sm" id="odToggleNewReason" style="height:36px;white-space:nowrap">${f.addingReason ? 'Cancel' : '+ New'}</button>`
+                  : ''
+              }
+            </div>
+            ${
+              f.party && f.addingReason
+                ? `<div class="od-inline-new">
+                    <input type="text" id="odNewReasonInput" value="${esc(f.newReasonName)}" placeholder="New ${esc(f.party)} reason...">
+                    <button type="button" class="sm pri" id="odSaveNewReason">Add</button>
+                  </div>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <!-- Section 4: Optional Details -->
+        <div class="od-form-section">
+          <div class="od-form-sec-head">
+            <span class="od-form-sec-title">4 · Details (Optional)</span>
+            <span class="od-word-count ${wc > 400 ? 'over' : ''}" id="odWordCount">${wc} / 400 words</span>
+          </div>
+          <label>Load #
+            <input type="text" id="odLoadNo" value="${esc(f.loadNo)}" placeholder="e.g. 6596682">
+          </label>
+          <label>Note
+            <textarea id="odNote" rows="2" placeholder="What happened, shop location, ETA...">${esc(f.note)}</textarea>
+          </label>
+        </div>
+      </div>
+
+      <div class="od-drawer-foot">
+        <button type="button" id="odLogCancel" ${f.saving ? 'disabled' : ''}>Cancel</button>
+        <button type="button" class="pri" id="odLogSubmit" ${f.saving || badRange || wc > 400 ? 'disabled' : ''}>
+          ${f.saving ? 'Saving...' : f.id ? 'Save changes' : 'Save incident'}
+        </button>
+      </div>`;
+
+    wireLogDrawerEvents();
+  }
+
+  function renderTruckPickerOptions() {
+    const listEl = document.getElementById('odTruckList');
+    const f = state.logForm;
+    if (!listEl || !f) return;
+    const q = f.truckQuery.trim().toLowerCase();
+    const matches = state.bootstrap.trucks
+      .filter((t) => !q || `${t.unit} ${t.driver}`.toLowerCase().includes(q))
+      .slice(0, 24);
+    listEl.hidden = !f.pickerOpen;
+    if (!f.pickerOpen) return;
+
+    listEl.innerHTML = matches.length
+      ? matches
+          .map(
+            (t, idx) => `
+          <button type="button" class="od-picker-opt ${idx === f.pickerIdx ? 'hi' : ''}" data-trk-u="${esc(t.unit)}" data-trk-d="${esc(t.driver)}">
+            <span><strong>Unit ${esc(t.unit)}</strong>${t.archived ? ' <span class="mut">(archived)</span>' : ''}</span>
+            <span class="mut" style="font-size:12px">${esc(t.driver || 'No driver')}</span>
+          </button>`
+          )
+          .join('')
+      : `<div class="mut" style="padding:10px;font-size:12.5px">No matching truck. Press Enter to use "${esc(f.truckQuery.trim().toUpperCase())}".</div>`;
+
+    listEl.querySelectorAll('[data-trk-u]').forEach((opt) => {
+      opt.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        selectTruck(opt.dataset.trkU, opt.dataset.trkD);
+      });
+    });
+  }
+
+  function selectTruck(unit, driver) {
+    const f = state.logForm;
+    f.unit = unit;
+    f.truckQuery = unit;
+    if (driver) f.driver = driver;
+    f.pickerOpen = false;
+    paintLogDrawer();
+  }
+
+  function wireLogDrawerEvents() {
+    const f = state.logForm;
+    const today = state.bootstrap.today;
+
+    document.getElementById('odLogClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('odLogCancel')?.addEventListener('click', closeDrawer);
+
+    const truckInp = document.getElementById('odTruckInput');
+    if (truckInp) {
+      truckInp.addEventListener('focus', () => {
+        f.pickerOpen = true;
+        f.pickerIdx = 0;
+        renderTruckPickerOptions();
+      });
+      truckInp.addEventListener('blur', () => {
+        setTimeout(() => {
+          f.pickerOpen = false;
+          renderTruckPickerOptions();
+        }, 120);
+      });
+      truckInp.addEventListener('input', (e) => {
+        f.truckQuery = e.target.value;
+        f.unit = e.target.value.trim().toUpperCase();
+        f.pickerOpen = true;
+        f.pickerIdx = 0;
+        const exact = state.bootstrap.trucks.find((t) => t.unit.toLowerCase() === f.truckQuery.trim().toLowerCase());
+        if (exact && exact.driver) {
+          f.driver = exact.driver;
+          const dInp = document.getElementById('odDriverInput');
+          if (dInp) dInp.value = f.driver;
+        }
+        renderTruckPickerOptions();
+      });
+      truckInp.addEventListener('keydown', (e) => {
+        const q = f.truckQuery.trim().toLowerCase();
+        const matches = state.bootstrap.trucks
+          .filter((t) => !q || `${t.unit} ${t.driver}`.toLowerCase().includes(q))
+          .slice(0, 24);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          f.pickerOpen = true;
+          f.pickerIdx = Math.min(matches.length - 1, f.pickerIdx + 1);
+          renderTruckPickerOptions();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          f.pickerIdx = Math.max(0, f.pickerIdx - 1);
+          renderTruckPickerOptions();
+        } else if (e.key === 'Enter' && f.pickerOpen) {
+          e.preventDefault();
+          if (matches[f.pickerIdx]) {
+            selectTruck(matches[f.pickerIdx].unit, matches[f.pickerIdx].driver);
+          } else if (f.truckQuery.trim()) {
+            selectTruck(f.truckQuery.trim().toUpperCase(), f.driver);
+          }
+        }
+      });
+      renderTruckPickerOptions();
+    }
+
+    document.getElementById('odDriverInput')?.addEventListener('input', (e) => {
+      f.driver = e.target.value;
+    });
+
+    document.querySelectorAll('[data-log-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const m = btn.dataset.logMode;
+        if (m === 'partial') {
+          f.ongoing = false;
+          f.lessThanDay = true;
+          f.endDate = f.startDate;
+          if (!f.hoursLost) f.hoursLost = '4';
+        } else {
+          f.lessThanDay = false;
+          f.ongoing = !f.endDate;
+        }
+        f.calPickStep = f.endDate ? 0 : 1;
+        paintLogDrawer();
+      });
+    });
+
+    document.getElementById('odBtnAutoCount')?.addEventListener('click', () => {
+      f.lessThanDay = false;
+      f.endDate = '';
+      f.ongoing = true;
+      f.calPickStep = 1;
+      paintLogDrawer();
+    });
+
+    document.getElementById('odBtnFinishToday')?.addEventListener('click', () => {
+      f.lessThanDay = false;
+      f.endDate = today >= f.startDate ? today : f.startDate;
+      f.ongoing = false;
+      f.calPickStep = 0;
+      paintLogDrawer();
+    });
+
+    document.getElementById('odToggleCal')?.addEventListener('click', () => {
+      f.showCalendar = !f.showCalendar;
+      if (f.showCalendar && f.startDate) f.calMonth = f.startDate.slice(0, 7);
+      paintLogDrawer();
+    });
+
+    document.querySelectorAll('[data-quick-date]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.quickDate === 'yesterday' ? shiftDateYmd(today, -1) : today;
+        f.startDate = target;
+        if (f.lessThanDay) {
+          f.endDate = target;
+        } else if (f.endDate && f.endDate < target) {
+          f.endDate = '';
+          f.ongoing = true;
+        }
+        f.calMonth = target.slice(0, 7);
+        f.calPickStep = f.endDate ? 0 : 1;
+        paintLogDrawer();
+      });
+    });
+
+    document.querySelectorAll('[data-quick-span]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = Number(btn.dataset.quickSpan);
+        if (!f.startDate) f.startDate = today;
+        f.endDate = shiftDateYmd(f.startDate, n - 1);
+        f.ongoing = false;
+        f.calPickStep = 0;
+        paintLogDrawer();
+      });
+    });
+
+    document.getElementById('odCalPrev')?.addEventListener('click', () => {
+      f.calMonth = shiftMonth(f.calMonth, -1);
+      paintLogDrawer();
+    });
+    document.getElementById('odCalNext')?.addEventListener('click', () => {
+      f.calMonth = shiftMonth(f.calMonth, 1);
+      paintLogDrawer();
+    });
+    document.getElementById('odCalToday')?.addEventListener('click', () => {
+      f.calMonth = today.slice(0, 7);
+      f.startDate = today;
+      if (f.lessThanDay) {
+        f.endDate = today;
+      } else {
+        f.endDate = '';
+        f.ongoing = true;
+      }
+      f.calPickStep = 1;
+      paintLogDrawer();
+    });
+
+    document.querySelectorAll('[data-cal-day]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const picked = btn.dataset.calDay;
+        if (f.lessThanDay) {
+          f.startDate = picked;
+          f.endDate = picked;
+        } else if (f.calPickStep === 0 || !f.startDate || picked < f.startDate) {
+          f.startDate = picked;
+          f.endDate = '';
+          f.ongoing = true;
+          f.calPickStep = 1;
+        } else {
+          f.endDate = picked;
+          f.ongoing = false;
+          f.calPickStep = 0;
+        }
+        paintLogDrawer();
+      });
+    });
+
+    document.getElementById('odStartDate')?.addEventListener('change', (e) => {
+      f.startDate = e.target.value;
+      if (f.startDate) f.calMonth = f.startDate.slice(0, 7);
+      if (f.lessThanDay) {
+        f.endDate = f.startDate;
+      } else if (!f.endDate) {
+        f.ongoing = true;
+      }
+      paintLogDrawer();
+    });
+    document.getElementById('odEndDate')?.addEventListener('change', (e) => {
+      f.endDate = e.target.value;
+      f.ongoing = !f.endDate;
+      f.calPickStep = f.endDate ? 0 : 1;
+      paintLogDrawer();
+    });
+    document.getElementById('odHoursLost')?.addEventListener('input', (e) => {
+      f.hoursLost = e.target.value;
+      const bar = document.querySelector('.od-preview-bar span');
+      if (bar) bar.textContent = computePreviewText(f, today);
+    });
+    document.querySelectorAll('[data-hrs-quick]').forEach((b) => {
+      b.addEventListener('click', () => {
+        f.hoursLost = b.dataset.hrsQuick;
+        paintLogDrawer();
+      });
+    });
+
+    document.querySelectorAll('[data-pick-party]').forEach((b) => {
+      b.addEventListener('click', () => {
+        f.party = b.dataset.pickParty;
+        const firstReason = state.bootstrap.reasons.find((r) => r.party === f.party && r.active);
+        f.reasonId = firstReason ? firstReason.id : '';
+        f.addingReason = false;
+        paintLogDrawer();
+      });
+    });
+
+    document.getElementById('odReasonSelect')?.addEventListener('change', (e) => {
+      f.reasonId = e.target.value;
+    });
+
+    document.getElementById('odToggleNewReason')?.addEventListener('click', () => {
+      f.addingReason = !f.addingReason;
+      paintLogDrawer();
+      if (f.addingReason) document.getElementById('odNewReasonInput')?.focus();
+    });
+
+    document.getElementById('odNewReasonInput')?.addEventListener('input', (e) => {
+      f.newReasonName = e.target.value;
+    });
+    document.getElementById('odNewReasonInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('odSaveNewReason')?.click();
+      }
+    });
+
+    document.getElementById('odSaveNewReason')?.addEventListener('click', async () => {
+      const name = f.newReasonName.trim();
+      if (!name || !f.party) return;
+      try {
+        const res = await api('/offdays/reasons', 'POST', { party: f.party, name });
+        state.bootstrap.reasons = res.reasons;
+        f.reasonId = res.reason.id;
+        f.addingReason = false;
+        f.newReasonName = '';
+        toast(`Added reason "${res.reason.name}"`);
+        paintLogDrawer();
+      } catch (err) {
+        f.error = err.message;
+        paintLogDrawer();
+      }
+    });
+
+    document.getElementById('odLoadNo')?.addEventListener('input', (e) => {
+      f.loadNo = e.target.value;
+    });
+
+    document.getElementById('odNote')?.addEventListener('input', (e) => {
+      f.note = e.target.value;
+      const wc = wordCount(f.note);
+      const el = document.getElementById('odWordCount');
+      if (el) {
+        el.textContent = `${wc} / 400 words`;
+        el.classList.toggle('over', wc > 400);
+      }
+      const sub = document.getElementById('odLogSubmit');
+      if (sub) sub.disabled = f.saving || wc > 400;
+    });
+
+    document.getElementById('odLogSubmit')?.addEventListener('click', submitLogForm);
+  }
+
+  async function submitLogForm() {
+    const f = state.logForm;
+    if (!f || f.saving) return;
+    f.error = '';
+
+    // Client-side fast feedback (still preserves every typed character!)
+    if (!f.unit.trim()) {
+      f.error = 'Please pick a truck / unit number.';
+      return paintLogDrawer();
+    }
+    if (!f.startDate) {
+      f.error = 'Please select a start date.';
+      return paintLogDrawer();
+    }
+    const isOngoing = !f.lessThanDay && (!f.endDate || f.ongoing);
+
+    if (!isOngoing && !f.lessThanDay && f.endDate && f.endDate < f.startDate) {
+      f.error = 'End date cannot be before start date.';
+      return paintLogDrawer();
+    }
+    if (!f.party) {
+      f.error = 'Please choose a party.';
+      return paintLogDrawer();
+    }
+    if (!f.reasonId) {
+      f.error = 'Please choose a reason.';
+      return paintLogDrawer();
+    }
+
+    f.saving = true;
+    paintLogDrawer();
+
+    const payload = {
+      unit: f.unit.trim(),
+      driver: f.driver.trim(),
+      startDate: f.startDate,
+      endDate: isOngoing ? '' : f.lessThanDay ? f.startDate : f.endDate,
+      ongoing: isOngoing,
+      hoursLost: f.lessThanDay ? Number(f.hoursLost) : null,
+      party: f.party,
+      reasonId: f.reasonId,
+      loadNo: f.loadNo.trim(),
+      note: f.note.trim(),
+    };
+
+    try {
+      if (f.id) {
+        await api(`/offdays/incidents/${encodeURIComponent(f.id)}`, 'PATCH', {
+          ...payload,
+          expectedVersion: f.expectedVersion,
+        });
+        toast(`Updated Unit ${payload.unit}`);
+      } else {
+        await api('/offdays/incidents', 'POST', payload);
+        toast(`Logged off-day for Unit ${payload.unit}`);
+      }
+      state.logForm = null;
+      closeDrawer();
+      await loadBootstrap(true);
+      host().refreshBadges();
+      await renderCurrentTabContent();
+    } catch (err) {
+      // NEVER lose typed input on failed save
+      f.saving = false;
+      f.error = err.message || 'Save failed. Your input was preserved — please try again.';
+      paintLogDrawer();
+    }
+  }
+
+  // ───────────────────────── VERSION HISTORY DRAWER ─────────────────────────
+  async function openHistoryDrawer(id) {
+    openDrawer('history', 520);
+    const dr = document.getElementById('odDrawer');
+    dr.innerHTML = `<div class="od-drawer-head"><h2>Incident History</h2><button type="button" class="sm" id="odDrClose">✕</button></div>
+      <div class="od-drawer-body"><div class="od-skel"></div></div>`;
+    document.getElementById('odDrClose')?.addEventListener('click', closeDrawer);
+
+    try {
+      const vs = await api(`/offdays/incidents/${encodeURIComponent(id)}/history`);
+      dr.innerHTML = `
+        <div class="od-drawer-head">
+          <div>
+            <h2>Audit History · Unit ${esc(vs[vs.length - 1]?.unit || '')}</h2>
+            <div class="mut" style="font-size:12px">${vs.length} version${vs.length === 1 ? '' : 's'} stored (append-only)</div>
+          </div>
+          <button type="button" class="sm" id="odDrClose">✕</button>
+        </div>
+        <div class="od-drawer-body">
+          <div class="od-timeline">
+            ${[...vs]
+              .reverse()
+              .map(
+                (v) => `
+              <div class="od-tl-item" style="--p-color:${v.voided ? '#f06a62' : PARTY_COLORS[v.party] || '#5b9cf5'}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <strong>v${v.version} ${v.voided ? '· VOIDED' : v.version === 1 ? '· Created' : '· Edited'}</strong>
+                  <span class="mut" style="font-size:12px">${esc(fmtDateTime(v.savedAt))}</span>
+                </div>
+                <div style="font-size:13px">
+                  ${partyPill(v.party)} <span style="margin-left:6px">${esc(v.reasonName)}</span>
+                </div>
+                <div class="mut od-num" style="font-size:12.5px">
+                  Dates: ${esc(v.startDate)}${v.ongoing ? ' – Still off' : v.hoursLost ? ` (${v.hoursLost}h)` : v.endDate && v.endDate !== v.startDate ? ' – ' + esc(v.endDate) : ''}
+                  ${v.driver ? ` · Driver: ${esc(v.driver)}` : ''}
+                  ${v.loadNo ? ` · Load ${esc(v.loadNo)}` : ''}
+                </div>
+                ${v.note ? `<div style="font-size:12.5px;color:var(--ink)">${esc(v.note)}</div>` : ''}
+                ${v.voided ? `<div style="font-size:12.5px;color:var(--bad)">Void reason: ${esc(v.voidReason)}</div>` : ''}
+                <div class="mut" style="font-size:11.5px">By ${esc(v.createdBy)} · Source: ${esc(v.source)}</div>
+              </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+        <div class="od-drawer-foot">
+          <span></span>
+          <button type="button" id="odDrClose2">Close</button>
+        </div>`;
+      document.getElementById('odDrClose')?.addEventListener('click', closeDrawer);
+      document.getElementById('odDrClose2')?.addEventListener('click', closeDrawer);
+    } catch (err) {
+      dr.querySelector('.od-drawer-body').innerHTML = `<div class="od-error-box">${esc(err.message)}</div>`;
+    }
+  }
+
+  // ───────────────────────── EXCEL IMPORT PREVIEW DRAWER ─────────────────────────
+  async function openImportDrawer() {
+    await loadBootstrap();
+    state.importPreview = null;
+    state.importViewFilter = 'all';
+    openDrawer('import', 980);
+    paintImportDrawer();
+  }
+
+  function paintImportDrawer(extra = {}) {
+    const dr = document.getElementById('odDrawer');
+    const prev = state.importPreview;
+    const bs = state.bootstrap;
+    if (!dr) return;
+
+    if (!prev) {
+      dr.innerHTML = `
+        <div class="od-drawer-head">
+          <div>
+            <h2>Import Excel Off-Days Report</h2>
+            <div class="mut" style="font-size:12.5px">Preview every row, resolve Dispatch vs Broker &amp; unclear dates — nothing is saved until you confirm</div>
+          </div>
+          <button type="button" class="sm" id="odImpClose">✕</button>
+        </div>
+        <div class="od-drawer-body">
+          ${extra.error ? `<div class="od-error-box">${esc(extra.error)}</div>` : ''}
+          <div class="od-card" style="display:flex;flex-direction:column;gap:14px">
+            <h3 class="od-card-title">1. Choose an Excel workbook (.xlsx)</h3>
+            <input type="file" id="odImpFile" accept=".xlsx">
+            <div class="mut" style="font-size:12.5px">Or load your attached Nov/Dec 2026 report directly from <code>offdays-googlesheets/</code>:</div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap">
+              <button type="button" class="pri" id="odImpSample" ${extra.loading ? 'disabled' : ''}>
+                ${extra.loading ? 'Parsing workbook...' : 'Preview attached Nov/Dec 2026 Excel'}
+              </button>
+            </div>
+          </div>
+          <div class="mut" style="font-size:13px;line-height:1.5">
+            <strong>What the importer handles automatically:</strong>
+            <ul style="margin:6px 0 0 18px;padding:0">
+              <li>Treats blank &amp; merged truck cells as the truck above</li>
+              <li>Skips <code>No Issue / Active</code> rows and summary/total footer rows</li>
+              <li>Flags missing dates, missing years, unclear ranges, and <code>Dispatch/broker fault</code> (so you pick Dispatch or Broker)</li>
+              <li>Prevents duplicates automatically if you re-import the same sheet</li>
+            </ul>
+          </div>
+        </div>
+        <div class="od-drawer-foot">
+          <button type="button" id="odImpClose2">Close</button>
+          <span></span>
+        </div>`;
+
+      document.getElementById('odImpClose')?.addEventListener('click', closeDrawer);
+      document.getElementById('odImpClose2')?.addEventListener('click', closeDrawer);
+      document.getElementById('odImpSample')?.addEventListener('click', async () => {
+        paintImportDrawer({ loading: true });
+        try {
+          const data = await api('/offdays/import/preview', 'POST', { useAttachedSample: true });
+          state.importPreview = data;
+          paintImportDrawer();
+        } catch (err) {
+          paintImportDrawer({ error: err.message });
+        }
+      });
+      document.getElementById('odImpFile')?.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        paintImportDrawer({ loading: true });
+        try {
+          const buf = await file.arrayBuffer();
+          const resp = await fetch('/api/offdays/import/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: buf,
+          });
+          const j = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(j.error || resp.statusText);
+          state.importPreview = j;
+          paintImportDrawer();
+        } catch (err) {
+          paintImportDrawer({ error: err.message });
+        }
+      });
+      return;
+    }
+
+    const rows = prev.rows;
+    const isRowReady = (r) =>
+      !r.isDuplicate &&
+      Boolean(r.party) &&
+      Boolean(r.reasonId) &&
+      Boolean(r.startDate) &&
+      (r.ongoing || (Boolean(r.endDate) && r.endDate >= r.startDate));
+
+    const selectedCount = rows.filter((r) => r.include).length;
+    const unresolvedSelected = rows.filter((r) => r.include && !isRowReady(r)).length;
+    const needsReviewRows = rows.filter((r) => !r.isDuplicate && (r.flags.length > 0 || !isRowReady(r)));
+
+    const visibleRows = rows.filter((r) => {
+      if (state.importViewFilter === 'review') return !r.isDuplicate && (r.flags.length > 0 || !isRowReady(r));
+      if (state.importViewFilter === 'ready') return isRowReady(r) && r.flags.length === 0;
+      if (state.importViewFilter === 'dup') return r.isDuplicate;
+      return true;
+    });
+
+    dr.innerHTML = `
+      <div class="od-drawer-head">
+        <div>
+          <h2>Import Preview (${rows.length} rows parsed)</h2>
+          <div class="mut" style="font-size:12px">
+            Sheets: ${esc(prev.sheetsScanned.join(', '))} · Skipped ${prev.skippedActiveRows} Active + ${prev.skippedTotalRows} Total rows · ${prev.discoveredUnits.length} fleet trucks found
+          </div>
+        </div>
+        <button type="button" class="sm" id="odImpClose">✕</button>
+      </div>
+
+      <div class="od-drawer-body">
+        ${extra.error ? `<div class="od-error-box">${esc(extra.error)}</div>` : ''}
+
+        <div class="od-import-summary">
+          <button type="button" class="sm ${state.importViewFilter === 'all' ? 'pri' : ''}" data-imp-f="all">All (${rows.length})</button>
+          <button type="button" class="sm ${state.importViewFilter === 'review' ? 'pri' : ''}" data-imp-f="review">Flagged / Review (${needsReviewRows.length})</button>
+          <button type="button" class="sm ${state.importViewFilter === 'ready' ? 'pri' : ''}" data-imp-f="ready">Clean Ready (${prev.summary.ready})</button>
+          <button type="button" class="sm ${state.importViewFilter === 'dup' ? 'pri' : ''}" data-imp-f="dup">Duplicates (${prev.summary.duplicates})</button>
+          <span style="flex:1"></span>
+          <button type="button" class="sm" id="odImpSelectReady">Select all valid</button>
+          <button type="button" class="sm" id="odImpResetFile">Load different file</button>
+        </div>
+
+        <div class="od-table-wrap" style="border:1px solid var(--line);border-radius:10px">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px">Use</th>
+                <th>Row / Truck</th>
+                <th>Party &amp; Reason</th>
+                <th>Dates / Still off</th>
+                <th>Flags &amp; Note</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${visibleRows
+                .map((r) => {
+                  const idx = rows.indexOf(r);
+                  const needsDbChoice = r.flags.some((fl) => fl.code === 'choose_dispatch_or_broker');
+                  const partyReasons = r.party ? bs.reasons.filter((x) => x.party === r.party && x.active) : [];
+                  return `
+                  <tr style="${r.isDuplicate ? 'opacity:.5' : ''}">
+                    <td>
+                      <input type="checkbox" data-imp-inc="${idx}" ${r.include ? 'checked' : ''} ${r.isDuplicate ? 'disabled' : ''}>
+                    </td>
+                    <td style="white-space:nowrap">
+                      <strong>Unit ${esc(r.unit)}</strong>
+                      <div class="mut" style="font-size:11.5px">${esc(r.sheet)} R${r.rowNum}</div>
+                      <div class="mut" style="font-size:11.5px">${esc(r.driver || '')}</div>
+                    </td>
+                    <td style="min-width:195px">
+                      ${
+                        needsDbChoice
+                          ? `<div style="margin-bottom:6px">
+                              <div class="od-choice-btns">
+                                <button type="button" class="${r.party === 'Dispatch' ? 'on' : ''}" data-imp-db="${idx}" data-val="Dispatch">Dispatch${r.suggestedParty === 'Dispatch' ? ' ★' : ''}</button>
+                                <button type="button" class="${r.party === 'Broker' ? 'on' : ''}" data-imp-db="${idx}" data-val="Broker">Broker${r.suggestedParty === 'Broker' ? ' ★' : ''}</button>
+                              </div>
+                            </div>`
+                          : ''
+                      }
+                      <select data-imp-party="${idx}" style="width:100%;padding:5px 8px;font-size:12.5px">
+                        <option value="">-- Choose party --</option>
+                        ${bs.parties.map((p) => `<option value="${esc(p)}" ${r.party === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+                      </select>
+                      <select data-imp-reason="${idx}" style="width:100%;padding:5px 8px;font-size:12px;margin-top:4px">
+                        <option value="">-- Reason --</option>
+                        ${partyReasons.map((x) => `<option value="${esc(x.id)}" ${r.reasonId === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
+                      </select>
+                    </td>
+                    <td style="min-width:170px">
+                      <div style="display:flex;gap:4px;align-items:center">
+                        <input type="date" data-imp-start="${idx}" value="${esc(r.startDate)}" style="padding:4px 6px;font-size:12px;width:126px">
+                      </div>
+                      <div style="display:flex;gap:6px;align-items:center;margin-top:4px">
+                        ${
+                          r.ongoing
+                            ? `<span class="pill warn" style="font-size:11px">Still off</span>`
+                            : `<input type="date" data-imp-end="${idx}" value="${esc(r.endDate)}" style="padding:4px 6px;font-size:12px;width:126px">`
+                        }
+                        <label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;cursor:pointer">
+                          <input type="checkbox" data-imp-ong="${idx}" ${r.ongoing ? 'checked' : ''} style="width:14px;height:14px;padding:0"> Off
+                        </label>
+                      </div>
+                      ${
+                        !r.ongoing
+                          ? `<div style="display:flex;gap:4px;align-items:center;margin-top:4px">
+                              <span class="mut" style="font-size:11px">Hrs:</span>
+                              <input type="number" min="0" max="23.5" step="0.5" placeholder="full" data-imp-hrs="${idx}" value="${r.hoursLost != null ? esc(r.hoursLost) : ''}" style="padding:3px 6px;font-size:11.5px;width:66px">
+                            </div>`
+                          : ''
+                      }
+                      <div class="mut" style="font-size:11px;margin-top:3px">Raw: ${esc(r.rawDates || '(blank)')}${r.rawDays ? ` · ${esc(r.rawDays)}d` : ''}</div>
+                    </td>
+                    <td style="min-width:220px">
+                      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px">
+                        ${
+                          r.flags.length
+                            ? r.flags
+                                .map((fl) => `<span class="od-flag-badge ${fl.code === 'duplicate' ? 'dup' : ''}" title="${esc(fl.message)}">${esc(fl.message)}</span>`)
+                                .join('')
+                            : `<span class="od-flag-badge ok">Ready</span>`
+                        }
+                      </div>
+                      <div class="mut" style="font-size:12px;line-height:1.35">${esc(r.note || '—')}</div>
+                    </td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <label class="od-switch" style="margin-top:4px">
+          <input type="checkbox" id="odImpSkipOverlaps" checked>
+          <span>Skip rows that overlap another incident on the same truck (instead of blocking the batch)</span>
+        </label>
+      </div>
+
+      <div class="od-drawer-foot">
+        <div class="mut" style="font-size:12.5px">
+          ${selectedCount} selected${unresolvedSelected ? ` · <strong style="color:var(--warn)">${unresolvedSelected} still missing party/date</strong>` : ' · Ready to save'}
+        </div>
+        <div style="display:flex;gap:8px">
+          <button type="button" id="odImpClose2" ${extra.committing ? 'disabled' : ''}>Cancel</button>
+          <button type="button" class="pri" id="odImpCommit" ${extra.committing || !selectedCount || unresolvedSelected > 0 ? 'disabled' : ''}>
+            ${extra.committing ? 'Importing...' : `Confirm & Import ${selectedCount} Incident${selectedCount === 1 ? '' : 's'}`}
+          </button>
+        </div>
+      </div>`;
+
+    document.getElementById('odImpClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('odImpClose2')?.addEventListener('click', closeDrawer);
+    document.getElementById('odImpResetFile')?.addEventListener('click', () => {
+      state.importPreview = null;
+      paintImportDrawer();
+    });
+
+    dr.querySelectorAll('[data-imp-f]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.importViewFilter = b.dataset.impF;
+        paintImportDrawer();
+      });
+    });
+
+    document.getElementById('odImpSelectReady')?.addEventListener('click', () => {
+      for (const r of rows) {
+        if (isRowReady(r)) r.include = true;
+      }
+      paintImportDrawer();
+    });
+
+    dr.querySelectorAll('[data-imp-inc]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        rows[Number(cb.dataset.impInc)].include = cb.checked;
+        paintImportDrawer();
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-db]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const r = rows[Number(btn.dataset.impDb)];
+        r.party = btn.dataset.val;
+        const firstR = bs.reasons.find((x) => x.party === r.party && x.active);
+        r.reasonId = firstR ? firstR.id : '';
+        if (isRowReady(r)) r.include = true;
+        paintImportDrawer();
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-party]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const r = rows[Number(sel.dataset.impParty)];
+        r.party = sel.value;
+        const firstR = bs.reasons.find((x) => x.party === r.party && x.active);
+        r.reasonId = firstR ? firstR.id : '';
+        if (isRowReady(r)) r.include = true;
+        paintImportDrawer();
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-reason]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        rows[Number(sel.dataset.impReason)].reasonId = sel.value;
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-start]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const r = rows[Number(inp.dataset.impStart)];
+        r.startDate = inp.value;
+        if (!r.ongoing && (!r.endDate || r.endDate < r.startDate)) r.endDate = r.startDate;
+        paintImportDrawer();
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-end]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        rows[Number(inp.dataset.impEnd)].endDate = inp.value;
+        paintImportDrawer();
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-ong]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const r = rows[Number(cb.dataset.impOng)];
+        r.ongoing = cb.checked;
+        if (r.ongoing) {
+          r.endDate = '';
+          r.hoursLost = null;
+        } else if (!r.endDate) {
+          r.endDate = r.startDate;
+        }
+        paintImportDrawer();
+      });
+    });
+
+    dr.querySelectorAll('[data-imp-hrs]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const r = rows[Number(inp.dataset.impHrs)];
+        const v = inp.value.trim();
+        r.hoursLost = v === '' ? null : Number(v);
+        if (r.hoursLost && r.startDate) r.endDate = r.startDate;
+      });
+    });
+
+    document.getElementById('odImpCommit')?.addEventListener('click', async () => {
+      const selected = rows.filter((r) => r.include);
+      const skipOverlaps = Boolean(document.getElementById('odImpSkipOverlaps')?.checked);
+      paintImportDrawer({ committing: true });
+      try {
+        const resp = await fetch('/api/offdays/import/commit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify({
+            rows: selected,
+            discoveredUnits: prev.discoveredUnits,
+            skipOverlaps,
+          }),
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error((j.errors?.length ? j.errors.join('\n') : j.error) || resp.statusText);
+        toast(
+          `Imported ${j.saved} incident(s)` +
+            (j.skippedDuplicates ? ` · skipped ${j.skippedDuplicates} duplicate/overlap` : '') +
+            (j.fleetAdded ? ` · added ${j.fleetAdded} truck(s) to fleet` : '')
+        );
+        state.importPreview = null;
+        closeDrawer();
+        await loadBootstrap(true);
+        host().refreshBadges();
+        await renderCurrentTabContent();
+      } catch (err) {
+        paintImportDrawer({ error: err.message });
+      }
+    });
+  }
+
+  // Expose public API to index.html router
+  window.OffDaysApp = {
+    render,
+    openLogDrawer,
+    openImportDrawer,
+    handleEscape() {
+      if (state.drawerMode) {
+        closeDrawer();
+        return true;
+      }
+      return false;
+    },
+  };
+})();
