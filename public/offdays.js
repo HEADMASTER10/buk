@@ -13,16 +13,16 @@
   const fmtDateTime = (iso) => host().fmtDateTime(iso);
   const copyText = (t, btn) => host().copyText(t, btn);
 
-  // One fixed color per party everywhere (matches CSS variables in offdays.css)
+  // One fixed BUK slide color per party everywhere (matches CSS variables in offdays.css)
   const PARTY_COLORS = {
-    Driver: '#60a5fa',
-    Dispatch: '#a78bfa',
-    Broker: '#f472b6',
-    'Shop/Truck': '#fb923c',
-    'HR/No driver': '#38bdf8',
-    'Weather/ELD/Transit': '#2dd4bf',
-    Accident: '#e879f9',
-    'Home time': '#94a3b8',
+    Driver: '#0284c7',
+    Dispatch: '#e5356b',
+    Broker: '#db2777',
+    'Shop/Truck': '#2253e6',
+    'HR/No driver': '#9346e8',
+    'Weather/ELD/Transit': '#f97316',
+    Accident: '#dc2626',
+    'Home time': '#0ca688',
   };
 
   const PARTY_SHORT = {
@@ -55,10 +55,10 @@
   };
 
   const BAND_COLOR = {
-    Excellent: '#38c182',
-    Good: '#52d198',
-    Weak: '#e5a93b',
-    Critical: '#f06a62',
+    Excellent: '#15803d',
+    Good: '#0d9488',
+    Weak: '#b45309',
+    Critical: '#dc2626',
   };
 
   const TABS = [
@@ -189,10 +189,10 @@
 
   const uptimeColor = (pct) => {
     if (pct === null || pct === undefined) return 'var(--mut)';
-    if (pct >= 88) return '#38c182';
-    if (pct >= 82) return '#52d198';
-    if (pct >= 76) return '#e5a93b';
-    return '#f06a62';
+    if (pct >= 88) return '#15803d';
+    if (pct >= 82) return '#0d9488';
+    if (pct >= 76) return '#b45309';
+    return '#dc2626';
   };
 
   const shiftMonth = (ym, delta) => {
@@ -357,7 +357,6 @@
         <div class="od-topbar">
           <div class="od-title-group">
             <h1>Off Days &amp; Downtime</h1>
-            <p class="od-subtitle">Fleet uptime %, root-cause Pareto, weekly schedule matrix, and incident audit log</p>
           </div>
           <div class="od-topbar-actions">
             <button type="button" class="od-log-cta" id="odBtnLog">
@@ -475,7 +474,7 @@
       <div class="od-card-head">
         <div>
           <h3 class="od-card-title">Weekly Statistics — ${esc(w.label)}</h3>
-          <p class="od-card-sub">${esc(fmtDateShort(w.startDate))} – ${esc(fmtDateShort(w.endDate))} · Pick any week of ${esc(monthLabel(d.month))} to inspect its breakdown</p>
+          <p class="od-card-sub">${esc(fmtDateShort(w.startDate))} – ${esc(fmtDateShort(w.endDate))}</p>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <div class="od-wk-picker" role="tablist" aria-label="Choose week">
@@ -514,15 +513,7 @@
           <div class="od-ov-wk-k">vs Prior Week</div>
           <div class="od-ov-wk-v">${deltaHtml}</div>
           <div class="od-ov-wk-sub">
-            ${
-              w.deltaUptimeVsPrior === null
-                ? 'No prior week to compare.'
-                : w.deltaUptimeVsPrior > 0
-                ? 'Uptime improved over the previous week.'
-                : w.deltaUptimeVsPrior < 0
-                ? 'Uptime dropped vs the previous week.'
-                : 'Same uptime as the previous week.'
-            }
+            ${w.deltaUptimeVsPrior === null ? 'No prior week' : 'Uptime change'}
           </div>
         </div>
 
@@ -549,7 +540,7 @@
         </div>
       </div>
 
-      <div class="od-grid-2" style="margin-bottom:14px">
+      <div class="od-grid-2">
         <div>
           <div class="mut" style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:8px">Day-by-Day Uptime</div>
           <div class="od-wk-daily-strip">
@@ -589,12 +580,10 @@
                     })
                     .join('')}
                 </div>`
-              : `<p class="mut" style="margin:8px 0 0;font-size:13px">Zero billable off days in ${esc(w.label)}.</p>`
+              : `<p class="mut" style="margin:8px 0 0;font-size:13px">Zero billable off days.</p>`
           }
         </div>
       </div>
-
-      <div class="od-week-summary">${esc(w.summary)}</div>
     `;
   }
 
@@ -602,7 +591,7 @@
     const cur = d.current;
     const uptime = cur.availabilityPct;
     const band = cur.band;
-    const ringColor = band ? BAND_COLOR[band] : '#3a4a61';
+    const ringColor = band ? BAND_COLOR[band] : '#cbd5e1';
     const r = 58;
     const circ = 2 * Math.PI * r;
     const pct = uptime !== null ? Math.max(0, Math.min(100, uptime)) : 0;
@@ -612,31 +601,26 @@
     const downtimeVal = cur.downtimePct !== null ? `${cur.downtimePct.toFixed(1)}%` : '—';
     const downtimeMeaning =
       cur.totalDays > 0
-        ? `${cur.activeTrucks} active trucks across ${cur.elapsedDays} elapsed days (${cur.totalDays} truck-days · target ≤ 8%).`
-        : 'No active fleet capacity recorded for this month yet.';
+        ? `${cur.activeTrucks} trucks · ${cur.totalDays} truck-days`
+        : 'No capacity data';
 
     // KPI 2: Lost Days
     const lostVal = fmtDays(cur.offDays);
     const lostMeaning =
       cur.freeHomeDays > 0
-        ? `${fmtDays(cur.rawOffDays)} total minus ${fmtDays(cur.freeHomeDays)} free home time (${fmtNum(d.freeHomeDaysPerMonth)}d/driver).`
-        : `${cur.downtimePct !== null ? cur.downtimePct.toFixed(1) + '% adjusted downtime across active fleet.' : 'No downtime yet.'}`;
+        ? `${fmtDays(cur.rawOffDays)} total · ${fmtDays(cur.freeHomeDays)} free home`
+        : `${fmtDays(cur.rawOffDays)} total`;
 
     // KPI 3: Change vs Last Month (Uptime %)
     let deltaVal = '—';
     let deltaColor = 'var(--ink)';
-    let deltaMeaning = 'No prior month baseline to compare yet.';
+    let deltaMeaning = 'No prior month';
     if (d.deltaUptimeVsLastMonth !== null) {
       const s = d.deltaUptimeVsLastMonth;
       deltaVal = `${s > 0 ? '+' : ''}${s.toFixed(1)}%`;
       deltaColor = s > 0 ? 'var(--ok)' : s < 0 ? 'var(--bad)' : 'var(--ink)';
       const prevLbl = monthShort(d.previousMonth.month);
-      deltaMeaning =
-        s > 0
-          ? `Uptime improved vs ${prevLbl} (${d.previousMonth.availabilityPct.toFixed(1)}% → ${cur.availabilityPct.toFixed(1)}%).`
-          : s < 0
-          ? `Uptime dropped vs ${prevLbl} (${d.previousMonth.availabilityPct.toFixed(1)}% → ${cur.availabilityPct.toFixed(1)}%).`
-          : `Matching ${prevLbl} uptime (${cur.availabilityPct.toFixed(1)}%).`;
+      deltaMeaning = `${prevLbl}: ${d.previousMonth.availabilityPct.toFixed(1)}% → ${cur.availabilityPct.toFixed(1)}%`;
     }
 
     // KPI 4: Momentum
@@ -645,23 +629,26 @@
       const sl = d.momentum.slopePerDay;
       momVal = `${sl > 0 ? '+' : ''}${sl.toFixed(2)}%/d`;
     }
-    const accelTag =
-      d.momentum.acceleration !== null
-        ? ` · Accel ${d.momentum.acceleration > 0 ? '+' : ''}${d.momentum.acceleration.toFixed(2)}`
-        : '';
-    const momMeaning = d.momentum.meaning + accelTag;
+    const momMeaning =
+      d.momentum.direction === 'improving'
+        ? 'Improving'
+        : d.momentum.direction === 'worsening'
+        ? 'Worsening'
+        : d.momentum.direction === 'steady'
+        ? 'Steady'
+        : 'Needs 13+ days';
 
     // KPI 5: Forecast (Uptime %)
-    let frcVal = 'Not enough data';
-    let frcMeaning = d.forecast.message;
+    let frcVal = '—';
+    let frcMeaning = 'Needs 14+ days';
     if (d.forecast.status === 'ok' && d.forecast.projectedUptimePct !== null) {
       frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
-      frcMeaning = `Range ${d.forecast.lowUptimePct.toFixed(1)}%–${d.forecast.highUptimePct.toFixed(1)}% · ${fmtDays(d.forecast.projectedLost)} lost (${fmtNum(d.forecast.lowLost)}–${fmtDays(d.forecast.highLost)}).`;
+      frcMeaning = `${d.forecast.lowUptimePct.toFixed(1)}%–${d.forecast.highUptimePct.toFixed(1)}% · ${fmtDays(d.forecast.projectedLost)} lost`;
     } else if (d.forecast.status === 'completed' && d.forecast.projectedUptimePct !== null) {
       frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
-      frcMeaning = `Final uptime · ${fmtDays(d.forecast.projectedLost)} billable lost days for completed month.`;
-    } else if (d.forecast.status === 'insufficient_data') {
-      frcVal = 'Not enough data';
+      frcMeaning = `Final · ${fmtDays(d.forecast.projectedLost)} lost`;
+    } else if (d.forecast.status === 'upcoming') {
+      frcMeaning = 'Upcoming month';
     }
 
     if (cur.totalDays === 0 && cur.rawOffDays === 0 && d.monthlyHistory.length <= 1) {
@@ -741,13 +728,12 @@
         <div class="od-card-head">
           <div>
             <h3 class="od-card-title">Daily Downtime % — ${esc(monthLabel(d.month))}</h3>
-            <p class="od-card-sub">Daily adjusted downtime with 7-day moving average, 8% target line (92% uptime), and dashed month-end forecast</p>
           </div>
           <div class="od-hm-legend">
-            <span><span style="display:inline-block;width:14px;height:2px;background:#5b9cf5;vertical-align:middle;margin-right:4px"></span>Daily %</span>
-            <span><span style="display:inline-block;width:14px;height:2px;background:#eef2f7;vertical-align:middle;margin-right:4px"></span>7d MA</span>
-            <span><span style="display:inline-block;width:14px;border-top:2px dashed #38c182;vertical-align:middle;margin-right:4px"></span>8% Target</span>
-            <span><span style="display:inline-block;width:14px;border-top:2px dashed #a78bfa;vertical-align:middle;margin-right:4px"></span>Forecast</span>
+            <span><span style="display:inline-block;width:14px;height:2px;background:#2347d1;vertical-align:middle;margin-right:4px"></span>Daily %</span>
+            <span><span style="display:inline-block;width:14px;height:2px;background:#0f2342;vertical-align:middle;margin-right:4px"></span>7d MA</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed #15803d;vertical-align:middle;margin-right:4px"></span>8% Target</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed #742bd6;vertical-align:middle;margin-right:4px"></span>Forecast</span>
           </div>
         </div>
         <div class="od-chart-box" id="odDailyChart"></div>
@@ -757,20 +743,14 @@
       <section class="od-grid-2">
         <div class="od-card">
           <div class="od-card-head">
-            <div>
-              <h3 class="od-card-title">Causes Breakdown (Pareto)</h3>
-              <p class="od-card-sub">Sorted by billable lost days · Click any bar to inspect its incidents</p>
-            </div>
+            <h3 class="od-card-title">Causes Breakdown</h3>
           </div>
           ${renderParetoHtml(d)}
         </div>
 
         <div class="od-card">
           <div class="od-card-head">
-            <div>
-              <h3 class="od-card-title">Stacked Monthly Causes</h3>
-              <p class="od-card-sub">Total billable lost days stacked by cause across months · Click a segment to filter</p>
-            </div>
+            <h3 class="od-card-title">Stacked Monthly Causes</h3>
           </div>
           <div class="od-chart-box" id="odStackedChart"></div>
         </div>
@@ -779,10 +759,7 @@
       <!-- 5. Excel-Style Side-by-Side (Clustered) Monthly Causes Comparison -->
       <section class="od-card">
         <div class="od-card-head">
-          <div>
-            <h3 class="od-card-title">Monthly Causes Comparison (Side-by-Side)</h3>
-            <p class="od-card-sub">Causes standing side by side for each month (Excel comparison view) · Click any bar to view incidents</p>
-          </div>
+          <h3 class="od-card-title">Monthly Causes Comparison</h3>
           <div class="od-hm-legend" id="odGroupedLegend"></div>
         </div>
         <div class="od-chart-box" id="odGroupedChart"></div>
@@ -791,10 +768,7 @@
       <!-- 6. Fix First (Top 3 Causes by Uptime Impact) -->
       <section class="od-card">
         <div class="od-card-head">
-          <div>
-            <h3 class="od-card-title">Fix First — Highest Uptime Impact</h3>
-            <p class="od-card-sub">Top 3 causes by billable lost days and exact uptime % gained if cut in half</p>
-          </div>
+          <h3 class="od-card-title">Fix First</h3>
         </div>
         ${
           d.fixFirst.length
@@ -824,10 +798,7 @@
       <section class="od-grid-2">
         <div class="od-card">
           <div class="od-card-head">
-            <div>
-              <h3 class="od-card-title">Still Off Now (${d.stillOffNow.length})</h3>
-              <p class="od-card-sub">Active open incidents counting through today (${esc(d.today)})</p>
-            </div>
+            <h3 class="od-card-title">Still Off Now (${d.stillOffNow.length})</h3>
           </div>
           ${
             d.stillOffNow.length
@@ -858,10 +829,7 @@
 
         <div class="od-card">
           <div class="od-card-head">
-            <div>
-              <h3 class="od-card-title">Top 5 Repeat Drivers</h3>
-              <p class="od-card-sub">Most frequent off-day incidents in ${esc(monthLabel(d.month))}</p>
-            </div>
+            <h3 class="od-card-title">Top 5 Repeat Drivers</h3>
           </div>
           ${
             d.topRepeatDrivers.length
@@ -894,10 +862,7 @@
       <!-- 8. Monthly Downtime vs Uptime Chart + Table -->
       <section class="od-card">
         <div class="od-card-head">
-          <div>
-            <h3 class="od-card-title">Monthly Uptime vs Downtime</h3>
-            <p class="od-card-sub">Month-over-month fleet capacity, off days, downtime %, and uptime %</p>
-          </div>
+          <h3 class="od-card-title">Monthly Uptime vs Downtime</h3>
         </div>
         <div class="od-chart-box" id="odMonthlyChart" style="margin-bottom:20px"></div>
         <div class="od-table-wrap">
@@ -1097,12 +1062,12 @@
           <text x="${padL - 8}" y="${(yOf(t) + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}%</text>`
           )
           .join('')}
-        <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="#38c182" stroke-width="1.5" stroke-dasharray="5 4"/>
-        <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="#38c182" font-size="10.5" text-anchor="end">8% target</text>
+        <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="#15803d" stroke-width="1.5" stroke-dasharray="5 4"/>
+        <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="#15803d" font-size="10.5" text-anchor="end">8% target</text>
 
-        ${actualPts.length ? `<path d="${linePath(actualPts, 'downtimePct')}" fill="none" stroke="#5b9cf5" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
-        ${maPts.length ? `<path d="${linePath(maPts, 'ma7')}" fill="none" stroke="#eef2f7" stroke-opacity="0.7" stroke-width="1.6" stroke-linejoin="round"/>` : ''}
-        ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="6 4"/>` : ''}
+        ${actualPts.length ? `<path d="${linePath(actualPts, 'downtimePct')}" fill="none" stroke="#2347d1" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
+        ${maPts.length ? `<path d="${linePath(maPts, 'ma7')}" fill="none" stroke="#0f2342" stroke-opacity="0.7" stroke-width="1.8" stroke-linejoin="round"/>` : ''}
+        ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="#742bd6" stroke-width="2" stroke-dasharray="6 4"/>` : ''}
 
         ${pts
           .filter((p) => p.day === 1 || p.day % 5 === 0 || p.day === maxDay)
@@ -1117,7 +1082,7 @@
               `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct ?? 0).toFixed(1)}" r="10" fill="transparent" data-pt-idx="${idx}" style="cursor:pointer"/>
                ${
                  !p.isForecast && p.downtimePct !== null
-                   ? `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct).toFixed(1)}" r="2.8" fill="#5b9cf5" pointer-events="none"/>`
+                   ? `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct).toFixed(1)}" r="2.8" fill="#2347d1" pointer-events="none"/>`
                    : ''
                }`
           )
@@ -1345,8 +1310,8 @@
             const avY = yOf(av);
             const dtY = yOf(dt);
             return `
-              <rect x="${(cx - bw - 2).toFixed(1)}" y="${avY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - avY).toFixed(1)}" rx="3" fill="#5b9cf5" data-mad="${i}" style="cursor:pointer"/>
-              <rect x="${(cx + 2).toFixed(1)}" y="${dtY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - dtY).toFixed(1)}" rx="3" fill="#fb923c" data-mad="${i}" style="cursor:pointer"/>
+              <rect x="${(cx - bw - 2).toFixed(1)}" y="${avY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - avY).toFixed(1)}" rx="3" fill="#2347d1" data-mad="${i}" style="cursor:pointer"/>
+              <rect x="${(cx + 2).toFixed(1)}" y="${dtY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - dtY).toFixed(1)}" rx="3" fill="#f97316" data-mad="${i}" style="cursor:pointer"/>
               <text x="${cx.toFixed(1)}" y="${H - 7}" fill="var(--mut)" font-size="11" text-anchor="middle">${esc(monthShort(m.month))}</text>`;
           })
           .join('')}
@@ -1425,42 +1390,6 @@
       );
     }
 
-    // Collect all incidents touching the selected week for the "What Happened" digest
-    const weekIncidentsMap = new Map();
-    if (selWeek) {
-      for (const t of allTrucks) {
-        for (const inc of t.wkIncs || t.incidents || []) {
-          const effEnd = inc.effectiveEndDate || inc.endDate || inc.startDate;
-          if (inc.startDate <= selWeek.endDate && effEnd >= selWeek.startDate) {
-            if (!weekIncidentsMap.has(inc.id)) {
-              const clipStart = inc.startDate < selWeek.startDate ? selWeek.startDate : inc.startDate;
-              const clipEnd = effEnd > selWeek.endDate ? selWeek.endDate : effEnd;
-              const cappedEnd = clipEnd > d.today ? d.today : clipEnd;
-              const daysInWk =
-                inc.hoursLost !== null
-                  ? inc.hoursLost / 24
-                  : cappedEnd >= clipStart
-                  ? daysBetweenInc(clipStart, cappedEnd)
-                  : 0;
-              weekIncidentsMap.set(inc.id, {
-                ...inc,
-                clipStart,
-                clipEnd,
-                daysInWk: Math.round(daysInWk * 100) / 100,
-                truckObj: t,
-              });
-            }
-          }
-        }
-      }
-    }
-    const weekIncidents = [...weekIncidentsMap.values()].sort(
-      (a, b) =>
-        a.clipStart.localeCompare(b.clipStart) ||
-        b.daysInWk - a.daysInWk ||
-        a.unit.localeCompare(b.unit, undefined, { numeric: true })
-    );
-
     const daysList = selWeek?.dailyBreakdown || [];
 
     container.innerHTML = `
@@ -1538,13 +1467,10 @@
       <section class="od-card" style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
         <div class="od-card-head" style="margin-bottom:0">
           <div>
-            <h3 class="od-card-title">Weekly Fleet Grid — ${esc(selWeek.label)} · ${esc(fmtDaysWord(selWeek.rawLostDays))} off</h3>
-            <p class="od-card-sub">
-              ${esc(fmtDateShort(selWeek.startDate))} – ${esc(fmtDateShort(selWeek.endDate))} · Click a colored tag to read its note &amp; days off · Click a truck unit to view/edit logs
-            </p>
+            <h3 class="od-card-title">${esc(selWeek.label)} · ${esc(fmtDaysWord(selWeek.rawLostDays))} off</h3>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button type="button" class="sm pri" id="odWkOpenReport">Weekly Report (2 Slides)</button>
+            <button type="button" class="sm pri" id="odWkOpenReport">Weekly Report</button>
             <div class="od-seg" role="group" aria-label="Filter trucks in week matrix">
               <button type="button" class="${!mf.onlyAffected ? 'on' : ''}" data-wm-scope="all">All trucks (${allTrucks.length})</button>
               <button type="button" class="${mf.onlyAffected ? 'on' : ''}" data-wm-scope="affected">With off days (${affectedCount})</button>
@@ -1668,56 +1594,6 @@
                 <p>${mf.onlyAffected ? 'Switch to "All trucks" to see the full active fleet grid.' : 'Try clearing the truck search filter.'}</p>
               </div>`
         }
-      </section>
-
-      <!-- 3. Intuitive "What Happened This Week" Summary & Incident Digest -->
-      <section class="od-card">
-        <div class="od-card-head">
-          <div>
-            <h3 class="od-card-title">What Happened in ${esc(selWeek.label)} (${weekIncidents.length} incident${weekIncidents.length === 1 ? '' : 's'})</h3>
-            <p class="od-card-sub">Every off-day event touching ${esc(fmtDateShort(selWeek.startDate))} – ${esc(fmtDateShort(selWeek.endDate))}</p>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="sm" id="odWkCopySel">Copy weekly report</button>
-            <button type="button" class="sm pri" id="odWkLogNew">+ Log incident</button>
-          </div>
-        </div>
-
-        <div class="od-week-summary" style="margin-bottom:16px">${esc(selWeek.summary)}</div>
-
-        ${
-          weekIncidents.length
-            ? `<div class="od-wk-feed">
-                ${weekIncidents
-                  .map((inc) => {
-                    const col = PARTY_COLORS[inc.party] || '#94a3b8';
-                    const spanInWk =
-                      inc.clipStart === inc.clipEnd
-                        ? `${fmtWeekdayDate(inc.clipStart)} (${fmtDaysWord(inc.daysInWk)})`
-                        : `${fmtWeekdayDate(inc.clipStart)} – ${fmtWeekdayDate(inc.clipEnd)} (${fmtDaysWord(inc.daysInWk)} in week)`;
-                    const crossNote =
-                      inc.startDate < selWeek.startDate || (inc.effectiveEndDate || inc.endDate) > selWeek.endDate || inc.ongoing
-                        ? ` · Full span: ${fmtDateShort(inc.startDate)} – ${inc.ongoing ? 'Still off' : fmtDateShort(inc.endDate)}`
-                        : '';
-                    return `
-                    <div class="od-wk-feed-item" style="--p-color:${col}">
-                      <div style="min-width:0;flex:1">
-                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                          <button type="button" class="sm" data-wk-feed-unit-open="${esc(inc.unit)}" style="padding:2px 8px;font-weight:700">Unit ${esc(inc.unit)}</button>
-                          ${inc.driver ? `<span class="mut">${esc(inc.driver)}</span>` : ''}
-                          ${partyPill(inc.party)}
-                          <span style="font-size:13px;font-weight:500">${esc(inc.reasonName)}</span>
-                          ${inc.loadNo ? `<code>Load ${esc(inc.loadNo)}</code>` : ''}
-                        </div>
-                        <div class="mut od-num" style="font-size:12px;margin-top:4px">${esc(spanInWk)}${esc(crossNote)}</div>
-                        ${inc.note ? `<div style="font-size:13px;color:var(--ink);margin-top:6px;line-height:1.45;white-space:pre-wrap">${esc(inc.note)}</div>` : ''}
-                      </div>
-                    </div>`;
-                  })
-                  .join('')}
-              </div>`
-            : `<p class="mut" style="margin:0">No off-day incidents recorded during ${esc(selWeek.label)}.</p>`
-        }
       </section>`
           : ''
       }
@@ -1749,14 +1625,8 @@
       });
     });
 
-    document.getElementById('odWkCopySel')?.addEventListener('click', (ev) => {
-      if (selWeek) copyText(selWeek.copyReportText, ev.currentTarget);
-    });
     document.getElementById('odWkOpenReport')?.addEventListener('click', () => {
       if (selWeek) openWeeklyReportDrawer(d, selWeek, trucksData);
-    });
-    document.getElementById('odWkLogNew')?.addEventListener('click', () => {
-      openLogDrawer(null, selWeek ? { startDate: selWeek.startDate <= d.today && d.today <= selWeek.endDate ? d.today : selWeek.startDate } : null);
     });
 
     container.querySelectorAll('[data-wm-scope]').forEach((btn) => {
@@ -1839,14 +1709,6 @@
         const t = truckMap.get(btn.dataset.wmLogUnit);
         const dt = btn.dataset.wmLogDate;
         openLogDrawer(null, { unit: btn.dataset.wmLogUnit, driver: t?.driver || '', startDate: dt });
-      });
-    });
-
-    // Click Unit button on Week Feed item -> open truck timeline drawer
-    container.querySelectorAll('[data-wk-feed-unit-open]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const t = truckMap.get(btn.dataset.wkFeedUnitOpen);
-        if (t) openTruckTimelineDrawer(t, d.month);
       });
     });
   }
@@ -2084,7 +1946,7 @@
               <option value="lost" ${f.sortBy === 'lost' ? 'selected' : ''}>Most lost days first</option>
             </select>
           </div>
-          <span class="mut od-num" style="font-size:12.5px">${list.length} trucks · Click a colored tag to read its note · Click a unit to view/edit logs</span>
+          <span class="mut od-num" style="font-size:12.5px">${list.length} trucks</span>
         </div>
         <div class="od-hm-legend">
           ${Object.entries(PARTY_COLORS)
@@ -2204,7 +2066,7 @@
 
   // Read-only Off-Day Tag Detail Drawer (shown when clicking Home / Shop / No Driver tags in Weeks or Trucks)
   function openTagDetailDrawer(inc, truck, opts = {}) {
-    openDrawer('tag_detail', 440);
+    openDrawer('tag_detail', 480);
     const dr = document.getElementById('odDrawer');
     const col = PARTY_COLORS[inc.party] || '#94a3b8';
     const today = opts.today || state.bootstrap?.today || '';
@@ -2218,7 +2080,7 @@
       const cappedEnd = today && clipEnd > today ? today : clipEnd;
       const daysInWk = cappedEnd >= clipStart ? daysBetweenInc(clipStart, cappedEnd) : 0;
       if (daysInWk !== totalDays) {
-        weekDaysHtml = `<div class="mut" style="font-size:12px;margin-top:4px">${esc(fmtDaysWord(daysInWk))} in ${esc(opts.week.label)}</div>`;
+        weekDaysHtml = `<div class="mut" style="font-size:13px;margin-top:4px">${esc(fmtDaysWord(daysInWk))} in ${esc(opts.week.label)}</div>`;
       }
     }
 
@@ -2232,15 +2094,14 @@
       <div class="od-drawer-head">
         <div>
           <h2>Unit ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
-          <div class="mut" style="font-size:12px">Off-day details</div>
         </div>
         <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
       </div>
       <div class="od-drawer-body">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
           ${partyPill(inc.party)}
-          <span style="font-weight:600;font-size:14px">${esc(inc.reasonName || '')}</span>
-          ${inc.ongoing ? `<span class="pill warn" style="font-size:11px">Still off</span>` : ''}
+          <span style="font-weight:700;font-size:16px;color:var(--ink)">${esc(inc.reasonName || '')}</span>
+          ${inc.ongoing ? `<span class="pill warn" style="font-size:12px">Still off</span>` : ''}
         </div>
 
         <div class="od-tag-summary">
@@ -2251,18 +2112,18 @@
           </div>
           <div class="od-tag-stat">
             <div class="od-tag-stat-k">Dates</div>
-            <div class="od-tag-stat-v" style="font-size:16px;margin-top:8px">${esc(dateSpan)}</div>
-            ${inc.loadNo ? `<div class="mut" style="font-size:12px;margin-top:4px">Load <code>${esc(inc.loadNo)}</code></div>` : ''}
+            <div class="od-tag-stat-v" style="font-size:19px;margin-top:10px">${esc(dateSpan)}</div>
+            ${inc.loadNo ? `<div class="mut" style="font-size:13px;margin-top:6px">Load <code>${esc(inc.loadNo)}</code></div>` : ''}
           </div>
         </div>
 
         <div>
-          <div class="mut" style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px">Note</div>
-          <div class="od-tag-note-box" style="--p-color:${col}">${esc(inc.note || 'No note added for this entry.')}</div>
+          <div class="mut" style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px">Explanation / Note</div>
+          <div class="od-tag-note-box" style="--p-color:${col}">${esc(inc.note || 'No note added.')}</div>
         </div>
       </div>
       <div class="od-drawer-foot">
-        <span class="mut" style="font-size:12px">Edit via Incidents log or by clicking Unit ${esc(truck.unit)}</span>
+        <span></span>
         <button type="button" class="pri" id="odDrClose2">Close</button>
       </div>`;
 
@@ -2342,8 +2203,7 @@
         <section class="od-grid-2">
           <div class="od-card">
             <h3 class="od-card-title">Monthly Free Home Time</h3>
-            <p class="od-card-sub">First N Home time days per driver per calendar month are excluded from adjusted downtime (consumed in date order).</p>
-            <div style="display:flex;gap:12px;align-items:end;margin-top:16px;flex-wrap:wrap">
+            <div style="display:flex;gap:12px;align-items:end;margin-top:14px;flex-wrap:wrap">
               <label style="max-width:180px">Free days / driver / month
                 <input type="number" id="odSetFreeHome" min="0" max="31" step="0.5" value="${esc(bs.settings.freeHomeDaysPerMonth)}">
               </label>
@@ -2352,9 +2212,8 @@
           </div>
 
           <div class="od-card">
-            <h3 class="od-card-title">Import Legacy Excel Report</h3>
-            <p class="od-card-sub">Preview and clean messy Excel off-day sheets (Nov/Dec 2026 or any future file). Nothing is saved until you confirm.</p>
-            <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">
+            <h3 class="od-card-title">Import Excel Report</h3>
+            <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
               <button type="button" class="pri" id="odSetImport">Open Excel Importer</button>
             </div>
           </div>
@@ -2363,10 +2222,7 @@
         <!-- Reasons Manager -->
         <section class="od-card">
           <div class="od-card-head">
-            <div>
-              <h3 class="od-card-title">Parties &amp; Reasons</h3>
-              <p class="od-card-sub">Add, rename, or hide reasons per party. Hidden reasons stay intact on existing historical records.</p>
-            </div>
+            <h3 class="od-card-title">Parties &amp; Reasons</h3>
           </div>
           <div class="od-grid-2">
             ${bs.parties
@@ -2405,10 +2261,7 @@
         <!-- Fleet Active Dates -->
         <section class="od-card">
           <div class="od-card-head">
-            <div>
-              <h3 class="od-card-title">Fleet Active Dates (offday_fleet)</h3>
-              <p class="od-card-sub">Controls truck-day capacity calculations for each month and week. Leave Active To blank for active trucks.</p>
-            </div>
+            <h3 class="od-card-title">Fleet Active Dates</h3>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button type="button" class="sm" id="odFleetSync">Sync from Units</button>
               <button type="button" class="sm" id="odFleetAdd">+ Add truck</button>
@@ -2667,9 +2520,6 @@
           ${['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => `<div class="od-cal-dow">${d}</div>`).join('')}
           ${cells.join('')}
         </div>
-        <div class="mut" style="font-size:11px;margin-top:8px;text-align:center">
-          Tap 1 date to auto-count until finished · Tap a 2nd date to set End date
-        </div>
       </div>`;
   }
 
@@ -2690,10 +2540,7 @@
 
     dr.innerHTML = `
       <div class="od-drawer-head">
-        <div>
-          <h2>${f.id ? `Edit Off-Day Log (v${f.expectedVersion})` : 'Log Off-Day'}</h2>
-          <div class="mut" style="font-size:12px">Pick a start date to auto-count days until finished, or set an end date</div>
-        </div>
+        <h2>${f.id ? `Edit Off-Day Log (v${f.expectedVersion})` : 'Log Off-Day'}</h2>
         <button type="button" class="sm" id="odLogClose" aria-label="Close">✕</button>
       </div>
 
@@ -2751,7 +2598,7 @@
 
           ${f.showCalendar ? buildCalendarHtml(f, today) : ''}
 
-          <div class="od-preview-bar ${isAutoCount ? 'ongoing' : ''}" style="${badRange ? 'background:var(--badbg);border-color:rgba(240,106,98,0.45);color:#ffd3d0' : ''}">
+          <div class="od-preview-bar ${isAutoCount ? 'ongoing' : ''}" style="${badRange ? 'background:#fef2f2;border-color:#fecaca;color:#991b1b' : ''}">
             <span>${esc(preview)}</span>
           </div>
         </div>
@@ -4118,10 +3965,7 @@
     const dr = document.getElementById('odDrawer');
     dr.innerHTML = `
       <div class="od-drawer-head">
-        <div>
-          <h2>Weekly Off-Days Report — ${esc(week.label)}</h2>
-          <div class="mut" style="font-size:12px">2 presentation slides ready to download as HD PNG images or print to PDF</div>
-        </div>
+        <h2>Weekly Off-Days Report — ${esc(week.label)}</h2>
         <button type="button" class="sm" id="odRepClose" aria-label="Close">✕</button>
       </div>
       <div class="od-drawer-body">
