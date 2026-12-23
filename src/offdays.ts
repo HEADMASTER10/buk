@@ -518,8 +518,9 @@ function fmtShortDateRange(start: string, end: string): string {
 }
 
 /**
- * Full 7-day Monday–Sunday calendar weeks assigned to `ym` by the ISO Thursday rule
- * (each Mon–Sun week belongs to the single month containing its Thursday, i.e. ≥4 of its 7 days).
+ * Full 7-day Monday–Sunday calendar weeks assigned to `ym` by Sunday (week-ending month):
+ * a Mon–Sun week belongs to the month its Sunday falls in, so a week crossing into next month
+ * (e.g. Mon Dec 28 – Sun Jan 3) rolls cleanly into next month's Week 1.
  */
 export function monthWeekRanges(
   ym: string
@@ -529,9 +530,8 @@ export function monthWeekRanges(
   const out: Array<{ index: number; label: string; startDate: string; endDate: string }> = [];
   let idx = 1;
   for (let ws = weekStartOf(mStart); ws <= mEnd; ws = addDays(ws, 7)) {
-    const thu = addDays(ws, 3);
-    if (thu.slice(0, 7) !== ym) continue;
     const we = addDays(ws, 6);
+    if (we.slice(0, 7) !== ym) continue;
     out.push({
       index: idx,
       label: `Week ${idx} (${fmtShortDateRange(ws, we)})`,
