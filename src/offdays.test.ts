@@ -10,6 +10,7 @@ import {
   calcPeriodCapacity,
   computeOffdaysAnalytics,
   expandIncidentsByDay,
+  monthWeekRanges,
   parseOffdaysWorkbook,
   readXlsxSheets,
   uptimeBand,
@@ -51,21 +52,53 @@ function makeIncident(overrides: Partial<OffdayIncident> & { id: string; unit: s
 }
 
 describe('Off Days — Core Uptime % & Bands', () => {
-  it('matches exact benchmark: 10 trucks, 7 days, 7 non-home lost days = 10% downtime = 90% uptime', () => {
+  it('aligns every week strictly Monday to Sunday (ISO month assignment)', () => {
+    const decWeeks = monthWeekRanges('2026-12');
+    assert.equal(decWeeks.length, 5);
+    assert.deepEqual(
+      decWeeks.map((w) => [w.startDate, w.endDate]),
+      [
+        ['2026-11-30', '2026-12-06'],
+        ['2026-12-07', '2026-12-13'],
+        ['2026-12-14', '2026-12-20'],
+        ['2026-12-21', '2026-12-27'],
+        ['2026-12-28', '2027-01-03'],
+      ]
+    );
+    for (const w of decWeeks) {
+      assert.equal(new Date(w.startDate + 'T00:00:00Z').getUTCDay(), 1); // Monday
+      assert.equal(new Date(w.endDate + 'T00:00:00Z').getUTCDay(), 0);   // Sunday
+    }
+
+    const novWeeks = monthWeekRanges('2026-11');
+    assert.equal(novWeeks.length, 4);
+    assert.deepEqual(
+      novWeeks.map((w) => [w.startDate, w.endDate]),
+      [
+        ['2026-11-02', '2026-11-08'],
+        ['2026-11-09', '2026-11-15'],
+        ['2026-11-16', '2026-11-22'],
+        ['2026-11-23', '2026-11-29'],
+      ]
+    );
+  });
+
+  it('matches exact benchmark: 10 trucks, 7 days (Mon–Sun), 7 non-home lost days = 10% downtime = 90% uptime', () => {
     const fleet = makeFleet(10, '2026-11-01');
+    // Nov 2026 W1 is Mon Nov 2 – Sun Nov 8 (7 days)
     const incidents = [
       makeIncident({
         id: 'inc-1',
         unit: '101',
-        startDate: '2026-11-01',
-        endDate: '2026-11-07',
+        startDate: '2026-11-02',
+        endDate: '2026-11-08',
         party: 'Shop/Truck',
         reasonId: 'shp_engine',
       }),
     ];
     const res = computeOffdaysAnalytics({
       month: '2026-11',
-      today: '2026-11-07',
+      today: '2026-11-08',
       incidents,
       fleet,
       reasons: REASONS,
@@ -73,6 +106,8 @@ describe('Off Days — Core Uptime % & Bands', () => {
     });
 
     const w1 = res.weeks[0];
+    assert.equal(w1.startDate, '2026-11-02');
+    assert.equal(w1.endDate, '2026-11-08');
     assert.equal(w1.capacity, 70);
     assert.equal(w1.adjustedLostDays, 7);
     assert.equal(w1.downtimePct, 10);
@@ -85,10 +120,9 @@ describe('Off Days — Core Uptime % & Bands', () => {
     assert.equal(w1.dailyBreakdown[0].availabilityPct, 90);
     assert.equal(w1.dailyBreakdown[0].offTrucks, 1);
 
-    assert.equal(res.current.totalDays, 70);
-    assert.equal(res.current.downtimePct, 10);
-    assert.equal(res.current.availabilityPct, 90);
-    assert.equal(res.current.band, 'Excellent');
+    // Month total through Nov 8 = 8 elapsed days * 10 trucks = 80 truck-days, 7 lost
+    assert.equal(res.current.totalDays, 80);
+    assert.equal(res.current.offDays, 7);
   });
 
   it('assigns exact uptime bands from percentage availability', () => {
@@ -213,21 +247,21 @@ describe('Off Days — Free Home Time, Splitting & Capacity', () => {
 
   it('computes month uptime from month totals (not average of week uptimes) and ranks completed weeks', () => {
     const fleet = makeFleet(10, '2026-11-01');
-    // Nov has 30 days = 300 truck-days capacity.
-    // W1 (1-7, cap 70): 0 lost -> uptime 100%
-    // W2 (8-14, cap 70): 0 lost -> uptime 100%
-    // W3 (15-21, cap 70): 0 lost -> uptime 100%
-    // W4 (22-30, cap 90): 45 lost -> downtime 50% -> uptime 50%
+    // Nov 2026 has 30 days = 300 truck-days capacity.
+    // W1 (Nov 2–8, cap 70): 0 lost -> uptime 100%
+    // W2 (Nov 9–15, cap 70): 0 lost -> uptime 100%
+    // W3 (Nov 16–22, cap 70): 0 lost -> uptime 100%
+    // W4 (Nov 23–29, cap 70): 35 lost -> downtime 50% -> uptime 50%
+    // Month totals (with 5 trucks off Nov 23–29 = 35 lost / 300 cap) -> 11.67% downtime -> 88.33% uptime
     // Average of week uptimes = (100+100+100+50)/4 = 87.5%
-    // Month totals = 45/300 = 15% downtime -> 85% uptime!
     const incidents: OffdayIncident[] = [];
     for (let u = 0; u < 5; u++) {
       incidents.push(
         makeIncident({
           id: `w4-${u}`,
           unit: String(101 + u),
-          startDate: '2026-11-22',
-          endDate: '2026-11-30', // 9 days * 5 trucks = 45 lost days
+          startDate: '2026-11-23',
+          endDate: '2026-11-29', // 7 days * 5 trucks = 35 lost days
           party: 'Shop/Truck',
           reasonId: 'shp_parts',
         })
@@ -246,8 +280,8 @@ describe('Off Days — Free Home Time, Splitting & Capacity', () => {
     assert.equal(res.weeks[0].availabilityPct, 100);
     assert.equal(res.weeks[3].availabilityPct, 50);
     assert.equal(res.weeks[3].deltaUptimeVsPrior, -50);
-    assert.equal(res.current.downtimePct, 15);
-    assert.equal(res.current.availabilityPct, 85);
+    assert.equal(res.current.downtimePct, 11.67);
+    assert.equal(res.current.availabilityPct, 88.33);
     assert.notEqual(res.current.availabilityPct, 87.5);
 
     // Check completed week ranking
@@ -255,7 +289,7 @@ describe('Off Days — Free Home Time, Splitting & Capacity', () => {
     assert.equal(res.weeks[3].rank, 4);
     assert.equal(res.weeks[3].rankOutOf, 4);
 
-    // Check in-progress marking for current week in December (today = Dec 10 -> W2 is in progress)
+    // Check in-progress marking for current week in December (today = Dec 10 -> W2 Dec 7–13 is in progress)
     const dec = computeOffdaysAnalytics({
       month: '2026-12',
       today: '2026-12-10',

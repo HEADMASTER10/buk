@@ -134,6 +134,14 @@
     });
   };
 
+  const fmtWeekRangeShort = (start, end) => {
+    if (!start || !end) return '';
+    const sameMo = start.slice(0, 7) === end.slice(0, 7);
+    return sameMo
+      ? `${fmtDateShort(start)}–${Number(end.slice(8, 10))}`
+      : `${fmtDateShort(start)}–${fmtDateShort(end)}`;
+  };
+
   const fmtWeekdayDate = (ymd) => {
     if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd || '—';
     const [y, m, d] = ymd.split('-').map(Number);
@@ -466,7 +474,7 @@
               <button type="button" role="tab" aria-selected="${wk.index === w.index ? 'true' : 'false'}"
                 class="od-wk-pick-btn ${wk.index === w.index ? 'on' : ''}" data-ov-pick-wk="${wk.index}">
                 ${wk.status === 'in_progress' ? `<span class="od-wk-live-dot" title="Current week"></span>` : ''}
-                W${wk.index} (${wk.startDate.slice(8).replace(/^0/, '')}–${wk.endDate.slice(8).replace(/^0/, '')})
+                W${wk.index} (${esc(fmtWeekRangeShort(wk.startDate, wk.endDate))})
               </button>`
               )
               .join('')}
@@ -1349,15 +1357,16 @@
     const selWeek = resolveSelectedWeek(d.weeks);
     const mf = state.weekMatrixFilter;
 
-    // Prepare per-truck data clipped to the selected week
+    // Prepare per-truck data clipped to the selected Mon–Sun week
     const allTrucks = (trucksData?.trucks || []).map((t) => {
       const cellByDate = new Map();
       let wkRawLost = 0;
       let wkAdjLost = 0;
       let wkOffCount = 0;
-      const incById = new Map((t.incidents || []).map((inc) => [inc.id, inc]));
+      const wkIncs = t.weekIncidents || t.incidents || [];
+      const incById = new Map(wkIncs.map((inc) => [inc.id, inc]));
 
-      for (const c of t.cells || []) {
+      for (const c of t.weekCells || t.cells || []) {
         if (selWeek && c.date >= selWeek.startDate && c.date <= selWeek.endDate) {
           cellByDate.set(c.date, c);
           if (c.party) {
@@ -1373,6 +1382,7 @@
         ...t,
         cellByDate,
         incById,
+        wkIncs,
         wkRawLost: Math.round(wkRawLost * 100) / 100,
         wkAdjLost: Math.round(wkAdjLost * 100) / 100,
         wkOffCount,
@@ -1398,7 +1408,7 @@
     const weekIncidentsMap = new Map();
     if (selWeek) {
       for (const t of allTrucks) {
-        for (const inc of t.incidents || []) {
+        for (const inc of t.wkIncs || t.incidents || []) {
           const effEnd = inc.effectiveEndDate || inc.endDate || inc.startDate;
           if (inc.startDate <= selWeek.endDate && effEnd >= selWeek.startDate) {
             if (!weekIncidentsMap.has(inc.id)) {

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import { UserError, clean, natCompare, normUnit, todayET } from './domain.js';
+import { UserError, clean, natCompare, normUnit, todayET, weekStartOf } from './domain.js';
 
 // ───────────────────────── Constants & Types ─────────────────────────
 
@@ -117,7 +117,7 @@ export interface WeekDailyItem {
 }
 
 export interface WeekMetrics {
-  index: 1 | 2 | 3 | 4;
+  index: number;
   label: string;
   month: string;
   startDate: string;
@@ -507,14 +507,40 @@ export function calcOlsSlope(values: number[]): number | null {
   return den === 0 ? 0 : num / den;
 }
 
-export function monthWeekRanges(ym: string): Array<{ index: 1 | 2 | 3 | 4; label: string; startDate: string; endDate: string }> {
-  const lastDay = daysInMonth(ym);
-  return [
-    { index: 1, label: 'Week 1 (1–7)', startDate: `${ym}-01`, endDate: `${ym}-07` },
-    { index: 2, label: 'Week 2 (8–14)', startDate: `${ym}-08`, endDate: `${ym}-14` },
-    { index: 3, label: 'Week 3 (15–21)', startDate: `${ym}-15`, endDate: `${ym}-21` },
-    { index: 4, label: `Week 4 (22–${lastDay})`, startDate: `${ym}-22`, endDate: `${ym}-${String(lastDay).padStart(2, '0')}` },
-  ];
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function fmtShortDateRange(start: string, end: string): string {
+  const sm = MONTHS_SHORT[Number(start.slice(5, 7)) - 1] ?? '';
+  const sd = Number(start.slice(8, 10));
+  const em = MONTHS_SHORT[Number(end.slice(5, 7)) - 1] ?? '';
+  const ed = Number(end.slice(8, 10));
+  return sm === em ? `${sm} ${sd}–${ed}` : `${sm} ${sd}–${em} ${ed}`;
+}
+
+/**
+ * Full 7-day Monday–Sunday calendar weeks assigned to `ym` by the ISO Thursday rule
+ * (each Mon–Sun week belongs to the single month containing its Thursday, i.e. ≥4 of its 7 days).
+ */
+export function monthWeekRanges(
+  ym: string
+): Array<{ index: number; label: string; startDate: string; endDate: string }> {
+  const mStart = monthStart(ym);
+  const mEnd = monthEnd(ym);
+  const out: Array<{ index: number; label: string; startDate: string; endDate: string }> = [];
+  let idx = 1;
+  for (let ws = weekStartOf(mStart); ws <= mEnd; ws = addDays(ws, 7)) {
+    const thu = addDays(ws, 3);
+    if (thu.slice(0, 7) !== ym) continue;
+    const we = addDays(ws, 6);
+    out.push({
+      index: idx,
+      label: `Week ${idx} (${fmtShortDateRange(ws, we)})`,
+      startDate: ws,
+      endDate: we,
+    });
+    idx++;
+  }
+  return out;
 }
 
 function emptyByParty(): Record<OffdayParty, number> {
@@ -1038,7 +1064,7 @@ export function computeOffdaysAnalytics(params: {
   // Compute ALL weeks across history so we can rank every completed week against all previous completed weeks
   interface RawWeek {
     month: string;
-    index: 1 | 2 | 3 | 4;
+    index: number;
     label: string;
     startDate: string;
     endDate: string;
@@ -3076,31 +3102,54 @@ export function registerOffdays(app: Express): void {
       const totalDays = daysInMonth(month);
       const mStart = monthStart(month);
       const mEnd = monthEnd(month);
+      const mWeeks = monthWeekRanges(month);
+      const wRangeStart = mWeeks.length && mWeeks[0].startDate < mStart ? mWeeks[0].startDate : mStart;
+      const wRangeEnd = mWeeks.length && mWeeks[mWeeks.length - 1].endDate > mEnd ? mWeeks[mWeeks.length - 1].endDate : mEnd;
       const reasonMap = new Map(odState.reasons.map((r) => [r.id, r.name]));
       const catalog = await buildTruckCatalog();
       const driverByUnit = new Map(catalog.map((t) => [t.unit, t.driver]));
 
       const allLive = [...odState.latest.values()].filter((e) => !e.voided);
       const slices = expandIncidentsByDay(allLive, today, odState.settings.freeHomeDaysPerMonth);
-      const monthSlicesByUnitDate = new Map<string, DaySlice[]>();
+      const slicesByUnitDate = new Map<string, DaySlice[]>();
       for (const s of slices) {
-        if (s.month !== month) continue;
+        if (s.date < wRangeStart || s.date > wRangeEnd) continue;
         const k = `${s.incident.unit}|${s.date}`;
-        const arr = monthSlicesByUnitDate.get(k) ?? [];
+        const arr = slicesByUnitDate.get(k) ?? [];
         arr.push(s);
-        monthSlicesByUnitDate.set(k, arr);
+        slicesByUnitDate.set(k, arr);
       }
 
-      // Collect all units either active in this month OR having incidents in this month
+      // Collect all units active OR having incidents in this month or its Mon–Sun weeks
       const unitSet = new Set<string>();
-      for (let d = 1; d <= totalDays; d++) {
-        const ymd = `${month}-${String(d).padStart(2, '0')}`;
-        for (const u of activeTrucksOnDate(odState.fleet, ymd)) unitSet.add(u);
+      for (let d = wRangeStart; d <= wRangeEnd; d = addDays(d, 1)) {
+        for (const u of activeTrucksOnDate(odState.fleet, d)) unitSet.add(u);
       }
       for (const e of allLive) {
         const end = effectiveEndDate(e, today);
-        if (e.startDate <= mEnd && end >= mStart) unitSet.add(e.unit);
+        if (e.startDate <= wRangeEnd && end >= wRangeStart) unitSet.add(e.unit);
       }
+
+      const buildCell = (unit: string, date: string, dayNum: number) => {
+        const future = date > today;
+        const active = activeTrucksOnDate(odState.fleet, date).has(unit);
+        const hits = slicesByUnitDate.get(`${unit}|${date}`) ?? [];
+        const top = hits[0];
+        return {
+          hits,
+          cell: {
+            day: dayNum,
+            date,
+            active,
+            future,
+            party: top ? top.incident.party : null,
+            freeHome: Boolean(top && top.freeWeight > 0 && top.billableWeight === 0),
+            hoursLost: top ? top.incident.hoursLost : null,
+            incidentId: top ? top.incident.id : null,
+            reasonName: top ? reasonMap.get(top.incident.reasonId) ?? top.incident.reasonId : '',
+          },
+        };
+      };
 
       const trucks = [...unitSet]
         .sort(natCompare)
@@ -3122,29 +3171,27 @@ export function registerOffdays(app: Express): void {
 
           for (let day = 1; day <= totalDays; day++) {
             const date = `${month}-${String(day).padStart(2, '0')}`;
-            const future = date > today;
-            const active = activeTrucksOnDate(odState.fleet, date).has(unit);
-            if (active && !future) activeDays++;
-            const hits = monthSlicesByUnitDate.get(`${unit}|${date}`) ?? [];
-            const top = hits[0];
-            if (top) {
-              for (const x of hits) {
-                totalLost += x.weight;
-                adjustedLost += x.billableWeight;
-              }
+            const { hits, cell } = buildCell(unit, date, day);
+            if (cell.active && !cell.future) activeDays++;
+            for (const x of hits) {
+              totalLost += x.weight;
+              adjustedLost += x.billableWeight;
             }
-            cells.push({
-              day,
-              date,
-              active,
-              future,
-              party: top ? top.incident.party : null,
-              freeHome: Boolean(top && top.freeWeight > 0 && top.billableWeight === 0),
-              hoursLost: top ? top.incident.hoursLost : null,
-              incidentId: top ? top.incident.id : null,
-              reasonName: top ? reasonMap.get(top.incident.reasonId) ?? top.incident.reasonId : '',
-            });
+            cells.push(cell);
           }
+
+          const weekCells: typeof cells = [];
+          for (let d = wRangeStart; d <= wRangeEnd; d = addDays(d, 1)) {
+            const { cell } = buildCell(unit, d, Number(d.slice(8, 10)));
+            weekCells.push(cell);
+          }
+
+          const mapInc = (e: OffdayIncident) => ({
+            ...e,
+            reasonName: reasonMap.get(e.reasonId) ?? e.reasonId,
+            totalDays: r2(incidentTotalDays(e, today)),
+            effectiveEndDate: effectiveEndDate(e, today),
+          });
 
           const unitIncidents = allLive
             .filter((e) => {
@@ -3152,22 +3199,27 @@ export function registerOffdays(app: Express): void {
               return e.unit === unit && e.startDate <= mEnd && end >= mStart;
             })
             .sort((a, b) => b.startDate.localeCompare(a.startDate))
-            .map((e) => ({
-              ...e,
-              reasonName: reasonMap.get(e.reasonId) ?? e.reasonId,
-              totalDays: r2(incidentTotalDays(e, today)),
-              effectiveEndDate: effectiveEndDate(e, today),
-            }));
+            .map(mapInc);
+
+          const weekIncidents = allLive
+            .filter((e) => {
+              const end = effectiveEndDate(e, today);
+              return e.unit === unit && e.startDate <= wRangeEnd && end >= wRangeStart;
+            })
+            .sort((a, b) => b.startDate.localeCompare(a.startDate))
+            .map(mapInc);
 
           return {
             unit,
-            driver: driverByUnit.get(unit) || unitIncidents[0]?.driver || '',
+            driver: driverByUnit.get(unit) || unitIncidents[0]?.driver || weekIncidents[0]?.driver || '',
             activeDays,
             totalLost: r2(totalLost),
             adjustedLost: r2(adjustedLost),
-            ongoing: unitIncidents.some((i) => i.ongoing),
+            ongoing: weekIncidents.some((i) => i.ongoing),
             cells,
+            weekCells,
             incidents: unitIncidents,
+            weekIncidents,
           };
         });
 
