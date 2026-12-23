@@ -379,6 +379,10 @@ export function incidentTotalDays(
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
 const r2 = (n: number) => Math.round(n * 100) / 100;
+const fmtD = (n: number) => {
+  const v = Math.round(n * 10) / 10;
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+};
 
 export function uptimeBand(availabilityPct: number): UptimeBand {
   if (availabilityPct >= 88) return 'Excellent';
@@ -790,7 +794,7 @@ export function calcMonthForecast(
     message:
       daysLeft === 0
         ? 'Final day of the month.'
-        : `On pace for ${projectedLost.toFixed(1)}d lost (${lowLost.toFixed(1)}–${highLost.toFixed(1)}d) with ${daysLeft}d left.`,
+        : `On pace for ${fmtD(projectedLost)}d lost (${fmtD(lowLost)}–${fmtD(highLost)}d) with ${daysLeft}d left.`,
     elapsedDays,
     daysLeft,
     projectedCapacity,
@@ -1212,10 +1216,10 @@ export function computeOffdaysAnalytics(params: {
           ? `, down ${deltaUptimeVsPrior.toFixed(1)}% vs prior week`
           : ', unchanged vs prior week';
       const causeTxt = topCause
-        ? ` Top cause: ${topCause.party} (${topCause.days.toFixed(1)}d).`
+        ? ` Top cause: ${topCause.party} (${fmtD(topCause.days)}d).`
         : ' Zero billable off days.';
       const bigTxt = biggestSingleLoss
-        ? ` Biggest single loss: Unit ${biggestSingleLoss.unit} (${biggestSingleLoss.days.toFixed(1)}d, ${biggestSingleLoss.party}).`
+        ? ` Biggest single loss: Unit ${biggestSingleLoss.unit} (${fmtD(biggestSingleLoss.days)}d, ${biggestSingleLoss.party}).`
         : '';
       summary = `${statusPrefix}${w.availabilityPct.toFixed(1)}% uptime (${w.band}, ${w.downtimePct?.toFixed(1)}% downtime)${deltaTxt}.${causeTxt}${bigTxt}`;
     } else if (w.status !== 'upcoming') {
@@ -1234,10 +1238,10 @@ export function computeOffdaysAnalytics(params: {
       `Uptime: ${w.availabilityPct !== null ? `${w.availabilityPct.toFixed(1)}% (${w.band})` : 'N/A'} | Downtime: ${
         w.downtimePct !== null ? `${w.downtimePct.toFixed(1)}%` : 'N/A'
       } | ${rankLine}`,
-      `Lost Days: ${w.adjustedLostDays.toFixed(1)}d billable (${w.rawLostDays.toFixed(1)}d total, ${w.freeHomeDays.toFixed(1)}d free home time) / ${w.capacity} truck-days`,
-      topCause ? `Top Cause: ${topCause.party} (${topCause.days.toFixed(1)}d)` : 'Top Cause: None',
+      `Lost Days: ${fmtD(w.adjustedLostDays)}d billable (${fmtD(w.rawLostDays)}d total, ${fmtD(w.freeHomeDays)}d free home time) / ${w.capacity} truck-days`,
+      topCause ? `Top Cause: ${topCause.party} (${fmtD(topCause.days)}d)` : 'Top Cause: None',
       biggestSingleLoss
-        ? `Biggest Loss: Unit ${biggestSingleLoss.unit}${biggestSingleLoss.driver ? ` (${biggestSingleLoss.driver})` : ''} — ${biggestSingleLoss.days.toFixed(1)}d (${biggestSingleLoss.party}: ${biggestSingleLoss.reasonName})`
+        ? `Biggest Loss: Unit ${biggestSingleLoss.unit}${biggestSingleLoss.driver ? ` (${biggestSingleLoss.driver})` : ''} — ${fmtD(biggestSingleLoss.days)}d (${biggestSingleLoss.party}: ${biggestSingleLoss.reasonName})`
         : 'Biggest Loss: None',
       `Summary: ${summary}`,
     ].join('\n');

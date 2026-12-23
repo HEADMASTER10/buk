@@ -211,10 +211,21 @@
     return t ? t.split(/\s+/).length : 0;
   };
 
+  const fmtNum = (n) => {
+    if (n === null || n === undefined) return '—';
+    const v = Math.round(Number(n) * 10) / 10;
+    return Number.isInteger(v) ? String(v) : v.toFixed(1);
+  };
+
   const fmtDays = (n) => {
     if (n === null || n === undefined) return '—';
-    const v = Number(n);
-    return Number.isInteger(v) ? `${v}d` : `${v.toFixed(1)}d`;
+    return `${fmtNum(n)}d`;
+  };
+
+  const fmtDaysWord = (n) => {
+    if (n === null || n === undefined) return '—';
+    const v = Math.round(Number(n) * 10) / 10;
+    return `${fmtNum(v)} day${v === 1 ? '' : 's'}`;
   };
 
   const partyPill = (party) => {
@@ -479,7 +490,8 @@
               )
               .join('')}
           </div>
-          <button type="button" class="sm" id="odOvCopyWk">Copy report</button>
+          <button type="button" class="sm" id="odOvCopyWk">Copy text</button>
+          <button type="button" class="sm" id="odOvWkReport">Weekly Report</button>
           <button type="button" class="sm pri" id="odOvOpenWkMatrix">Open Week Matrix →</button>
         </div>
       </div>
@@ -516,21 +528,21 @@
 
         <div class="od-ov-wk-tile">
           <div class="od-ov-wk-k">Lost Days &amp; Fleet Impact</div>
-          <div class="od-ov-wk-v">${w.adjustedLostDays.toFixed(1)}d</div>
+          <div class="od-ov-wk-v">${esc(fmtDays(w.rawLostDays))}</div>
           <div class="od-ov-wk-sub">
-            ${w.trucksAffected} truck${w.trucksAffected === 1 ? '' : 's'} affected · ${w.incidentCount} incident${w.incidentCount === 1 ? '' : 's'} · ${w.capacity} cap${w.freeHomeDays > 0 ? ` (${w.freeHomeDays.toFixed(1)}d free home)` : ''}
+            ${w.trucksAffected} truck${w.trucksAffected === 1 ? '' : 's'} affected · ${fmtDays(w.adjustedLostDays)} billable${w.freeHomeDays > 0 ? ` (${fmtDays(w.freeHomeDays)} free home)` : ''} · ${w.capacity} cap
           </div>
         </div>
 
         <div class="od-ov-wk-tile">
           <div class="od-ov-wk-k">Top Cause &amp; Biggest Loss</div>
           <div style="margin-top:2px">
-            ${w.topCause ? `${partyPill(w.topCause.party)} <strong class="od-num" style="margin-left:4px">${w.topCause.days.toFixed(1)}d</strong>` : '<span class="mut">No billable losses</span>'}
+            ${w.topCause ? `${partyPill(w.topCause.party)} <strong class="od-num" style="margin-left:4px">${esc(fmtDays(w.topCause.days))}</strong>` : '<span class="mut">No billable losses</span>'}
           </div>
           <div class="od-ov-wk-sub">
             ${
               w.biggestSingleLoss
-                ? `Biggest: Unit ${esc(w.biggestSingleLoss.unit)} (${w.biggestSingleLoss.days.toFixed(1)}d · ${esc(w.biggestSingleLoss.party)})`
+                ? `Biggest: Unit ${esc(w.biggestSingleLoss.unit)} (${esc(fmtDays(w.biggestSingleLoss.days))} · ${esc(w.biggestSingleLoss.party)})`
                 : 'Clean week across the fleet.'
             }
           </div>
@@ -547,7 +559,7 @@
                 const col = day.future ? 'var(--mut)' : uptimeColor(day.availabilityPct);
                 const tip = day.future
                   ? `${fmtWeekdayDate(day.date)} — Upcoming`
-                  : `${fmtWeekdayDate(day.date)}: ${day.availabilityPct !== null ? day.availabilityPct.toFixed(1) + '% uptime' : 'No capacity'} · ${day.offTrucks} truck(s) off · ${day.adjustedLost.toFixed(1)}d billable / ${day.activeTrucks} active`;
+                  : `${fmtWeekdayDate(day.date)}: ${day.availabilityPct !== null ? day.availabilityPct.toFixed(1) + '% uptime' : 'No capacity'} · ${day.offTrucks} truck(s) off · ${fmtDays(day.adjustedLost)} billable / ${day.activeTrucks} active`;
                 return `
                 <div class="od-wk-day-chip ${isToday ? 'today' : ''} ${day.future ? 'future' : ''}" data-ov-day-tip="${esc(tip)}">
                   <div class="od-wk-day-name">${esc(fmtWeekdayShort(day.date))} ${day.date.slice(8).replace(/^0/, '')}</div>
@@ -572,7 +584,7 @@
                       <button type="button" class="od-bar-row" style="padding:3px 6px" data-open-party="${esc(party)}">
                         <span class="od-bar-name"><span class="od-party-dot" style="--p-color:${col}"></span>${esc(party)}</span>
                         <span class="od-bar-track"><span class="od-bar-fill" style="width:${pctW.toFixed(1)}%;background:${col}"></span></span>
-                        <span class="od-bar-val">${days.toFixed(1)}d</span>
+                        <span class="od-bar-val">${esc(fmtDays(days))}</span>
                       </button>`;
                     })
                     .join('')}
@@ -604,10 +616,10 @@
         : 'No active fleet capacity recorded for this month yet.';
 
     // KPI 2: Lost Days
-    const lostVal = `${cur.offDays.toFixed(1)}d`;
+    const lostVal = fmtDays(cur.offDays);
     const lostMeaning =
       cur.freeHomeDays > 0
-        ? `${cur.rawOffDays.toFixed(1)}d total minus ${cur.freeHomeDays.toFixed(1)}d free home time (${d.freeHomeDaysPerMonth}d/driver).`
+        ? `${fmtDays(cur.rawOffDays)} total minus ${fmtDays(cur.freeHomeDays)} free home time (${fmtNum(d.freeHomeDaysPerMonth)}d/driver).`
         : `${cur.downtimePct !== null ? cur.downtimePct.toFixed(1) + '% adjusted downtime across active fleet.' : 'No downtime yet.'}`;
 
     // KPI 3: Change vs Last Month (Uptime %)
@@ -644,10 +656,10 @@
     let frcMeaning = d.forecast.message;
     if (d.forecast.status === 'ok' && d.forecast.projectedUptimePct !== null) {
       frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
-      frcMeaning = `Range ${d.forecast.lowUptimePct.toFixed(1)}%–${d.forecast.highUptimePct.toFixed(1)}% · ${d.forecast.projectedLost.toFixed(1)}d lost (${d.forecast.lowLost.toFixed(1)}–${d.forecast.highLost.toFixed(1)}d).`;
+      frcMeaning = `Range ${d.forecast.lowUptimePct.toFixed(1)}%–${d.forecast.highUptimePct.toFixed(1)}% · ${fmtDays(d.forecast.projectedLost)} lost (${fmtNum(d.forecast.lowLost)}–${fmtDays(d.forecast.highLost)}).`;
     } else if (d.forecast.status === 'completed' && d.forecast.projectedUptimePct !== null) {
       frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
-      frcMeaning = `Final uptime · ${d.forecast.projectedLost.toFixed(1)}d billable lost days for completed month.`;
+      frcMeaning = `Final uptime · ${fmtDays(d.forecast.projectedLost)} billable lost days for completed month.`;
     } else if (d.forecast.status === 'insufficient_data') {
       frcVal = 'Not enough data';
     }
@@ -796,7 +808,7 @@
                       ${partyPill(f.party)}
                     </div>
                     <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
-                      <div class="od-fix-days">${f.daysLost.toFixed(1)}d <span class="mut" style="font-size:12px;font-weight:400">lost</span></div>
+                      <div class="od-fix-days">${esc(fmtDays(f.daysLost))} <span class="mut" style="font-size:12px;font-weight:400">lost</span></div>
                       <div class="od-fix-gain">+${f.uptimeGainIfHalved.toFixed(1)}% uptime if halved</div>
                     </div>
                     <div class="od-fix-action">${esc(f.action)}</div>
@@ -867,8 +879,8 @@
                         <div class="mut" style="font-size:12px;margin-top:3px">Most common: ${esc(drv.topParty)}</div>
                       </div>
                       <div style="text-align:right">
-                        <div class="od-num" style="font-weight:700">${drv.incidentCount}× · ${drv.rawDays.toFixed(1)}d</div>
-                        <div class="mut od-num" style="font-size:11.5px">${drv.adjustedDays.toFixed(1)}d billable</div>
+                        <div class="od-num" style="font-weight:700">${drv.incidentCount}× · ${esc(fmtDays(drv.rawDays))}</div>
+                        <div class="mut od-num" style="font-size:11.5px">${esc(fmtDays(drv.adjustedDays))} billable</div>
                       </div>
                     </div>`
                     )
@@ -910,7 +922,7 @@
                   <td><strong>${esc(monthLabel(m.month))}</strong></td>
                   <td class="num">${m.activeTrucks}</td>
                   <td class="num">${m.totalDays}</td>
-                  <td class="num" title="${m.rawOffDays}d total, ${m.freeHomeDays}d free home excluded">${m.offDays.toFixed(1)}</td>
+                  <td class="num" title="${fmtNum(m.rawOffDays)}d total, ${fmtNum(m.freeHomeDays)}d free home excluded">${esc(fmtNum(m.offDays))}</td>
                   <td class="num">${m.downtimePct !== null ? m.downtimePct.toFixed(1) + '%' : '—'}</td>
                   <td class="num"><strong style="color:${uptimeColor(m.availabilityPct)}">${m.availabilityPct !== null ? m.availabilityPct.toFixed(1) + '%' : '—'}</strong></td>
                   <td class="num">${bandBadge(m.band)}</td>
@@ -943,6 +955,15 @@
       });
       card.querySelector('#odOvCopyWk')?.addEventListener('click', (ev) => {
         if (activeWk) copyText(activeWk.copyReportText, ev.currentTarget);
+      });
+      card.querySelector('#odOvWkReport')?.addEventListener('click', async () => {
+        if (!activeWk) return;
+        const trucks =
+          state.trucksData && state.trucksData.month === d.month
+            ? state.trucksData
+            : await api(`/offdays/trucks?month=${encodeURIComponent(d.month)}`);
+        state.trucksData = trucks;
+        openWeeklyReportDrawer(d, activeWk, trucks);
       });
       card.querySelector('#odOvOpenWkMatrix')?.addEventListener('click', () => {
         goTab('weeks');
@@ -1014,13 +1035,13 @@
           const col = PARTY_COLORS[c.party] || '#94a3b8';
           const w = Math.max(2, (c.adjustedDays / maxVal) * 100);
           const sub =
-            c.freeHomeDays > 0 ? ` (${c.rawDays.toFixed(1)}d raw, ${c.freeHomeDays.toFixed(1)}d free)` : '';
+            c.freeHomeDays > 0 ? ` (${fmtDays(c.rawDays)} raw, ${fmtDays(c.freeHomeDays)} free)` : '';
           return `
           <button type="button" class="od-bar-row" data-open-party="${esc(c.party)}"
-            title="${esc(c.party)}: ${c.adjustedDays.toFixed(1)}d billable${sub} · ${c.incidentCount} incident(s) — Click to view">
+            title="${esc(c.party)}: ${fmtDays(c.adjustedDays)} billable${sub} · ${c.incidentCount} incident(s) — Click to view">
             <span class="od-bar-name"><span class="od-party-dot" style="--p-color:${col}"></span>${esc(c.party)}</span>
             <span class="od-bar-track"><span class="od-bar-fill" style="width:${w.toFixed(1)}%;background:${col}"></span></span>
-            <span class="od-bar-val">${c.adjustedDays.toFixed(1)}d</span>
+            <span class="od-bar-val">${esc(fmtDays(c.adjustedDays))}</span>
           </button>`;
         })
         .join('')}
@@ -1111,7 +1132,7 @@
           `<strong>${esc(fmtDateShort(p.date))}</strong> ${p.isForecast ? '<span class="mut">(Forecast)</span>' : ''}<br>` +
             `Downtime: <strong>${p.downtimePct !== null ? p.downtimePct.toFixed(1) + '%' : '—'}</strong><br>` +
             (p.ma7 !== null && !p.isForecast ? `7-day MA: ${p.ma7.toFixed(1)}%<br>` : '') +
-            `Lost: ${p.adjustedLost.toFixed(1)}d / ${p.activeTrucks} trucks`
+            `Lost: ${fmtDays(p.adjustedLost)} / ${p.activeTrucks} trucks`
         );
       });
       c.addEventListener('mouseleave', hideTip);
@@ -1150,7 +1171,7 @@
             const segH = (v / maxOff) * plotH;
             accY -= segH;
             return `<rect x="${(cx - barW / 2).toFixed(1)}" y="${accY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, segH).toFixed(1)}"
-              rx="2" fill="${PARTY_COLORS[party]}" data-st-mo="${esc(m.month)}" data-st-party="${esc(party)}" data-st-val="${v.toFixed(1)}" style="cursor:pointer"/>`;
+              rx="2" fill="${PARTY_COLORS[party]}" data-st-mo="${esc(m.month)}" data-st-party="${esc(party)}" data-st-val="${esc(fmtNum(v))}" style="cursor:pointer"/>`;
           })
           .join('');
         return `${segs}<text x="${cx.toFixed(1)}" y="${H - 8}" fill="${m.month === d.month ? 'var(--ink)' : 'var(--mut)'}" font-weight="${m.month === d.month ? '600' : '400'}" font-size="11" text-anchor="middle">${esc(monthShort(m.month))}</text>`;
@@ -1247,11 +1268,11 @@
             const bh = Math.max(v > 0 ? 2 : 0, padT + plotH - by);
             const valLbl =
               v > 0 && barW >= 15
-                ? `<text x="${(bx + barW / 2).toFixed(1)}" y="${(by - 4).toFixed(1)}" fill="var(--mut)" font-size="9.5" text-anchor="middle">${v >= 10 ? Math.round(v) : v.toFixed(1)}</text>`
+                ? `<text x="${(bx + barW / 2).toFixed(1)}" y="${(by - 4).toFixed(1)}" fill="var(--mut)" font-size="9.5" text-anchor="middle">${esc(fmtNum(v))}</text>`
                 : '';
             return v > 0
               ? `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${PARTY_COLORS[party]}"
-                   data-grp-mo="${esc(m.month)}" data-grp-party="${esc(party)}" data-grp-val="${v.toFixed(1)}" style="cursor:pointer"/>${valLbl}`
+                   data-grp-mo="${esc(m.month)}" data-grp-party="${esc(party)}" data-grp-val="${esc(fmtNum(v))}" style="cursor:pointer"/>${valLbl}`
               : `<rect x="${bx.toFixed(1)}" y="${(padT + plotH - 1).toFixed(1)}" width="${barW.toFixed(1)}" height="1" fill="var(--line-soft)"/>`;
           })
           .join('');
@@ -1339,7 +1360,7 @@
           `<strong>${esc(monthLabel(m.month))}</strong><br>` +
             `Uptime: <strong>${m.availabilityPct !== null ? m.availabilityPct.toFixed(1) + '%' : '—'}</strong>${m.band ? ` (${esc(m.band)})` : ''}<br>` +
             `Downtime: <strong>${m.downtimePct !== null ? m.downtimePct.toFixed(1) + '%' : '—'}</strong><br>` +
-            `Lost: ${m.offDays.toFixed(1)}d / ${m.totalDays} truck-days`
+            `Lost: ${fmtDays(m.offDays)} / ${m.totalDays} truck-days`
         );
       });
       r.addEventListener('mouseleave', hideTip);
@@ -1480,14 +1501,22 @@
               </div>
 
               <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <div class="od-week-score" style="color:${w.band ? BAND_COLOR[w.band] : 'var(--mut)'}">
-                  ${w.availabilityPct !== null ? `${w.availabilityPct.toFixed(1)}%` : '—'}
+                <div style="display:flex;align-items:baseline;gap:8px">
+                  <div class="od-week-score" style="color:${w.band ? BAND_COLOR[w.band] : 'var(--mut)'}">
+                    ${esc(fmtNum(w.rawLostDays))}<span style="font-size:14px;font-weight:600;margin-left:2px">d</span>
+                  </div>
+                  <span class="mut" style="font-size:12px">lost</span>
                 </div>
-                ${bandBadge(w.band)}
+                <div style="display:flex;align-items:center;gap:6px">
+                  <strong class="od-num" style="font-size:13px;color:${w.band ? BAND_COLOR[w.band] : 'var(--mut)'}">
+                    ${w.availabilityPct !== null ? `${w.availabilityPct.toFixed(1)}%` : '—'}
+                  </strong>
+                  ${bandBadge(w.band)}
+                </div>
               </div>
 
               <div class="mut od-num" style="font-size:12px;display:flex;justify-content:space-between;gap:6px">
-                <span>${w.adjustedLostDays.toFixed(1)}d lost · ${w.trucksAffected} trk</span>
+                <span>${w.trucksAffected} truck${w.trucksAffected === 1 ? '' : 's'} off · ${esc(fmtDays(w.adjustedLostDays))} billable</span>
                 <span style="color:${deltaCol};font-weight:600">${esc(deltaText)}</span>
               </div>
 
@@ -1509,12 +1538,13 @@
       <section class="od-card" style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
         <div class="od-card-head" style="margin-bottom:0">
           <div>
-            <h3 class="od-card-title">Weekly Fleet Grid — ${esc(selWeek.label)}</h3>
+            <h3 class="od-card-title">Weekly Fleet Grid — ${esc(selWeek.label)} · ${esc(fmtDaysWord(selWeek.rawLostDays))} off</h3>
             <p class="od-card-sub">
-              ${esc(fmtDateShort(selWeek.startDate))} – ${esc(fmtDateShort(selWeek.endDate))} · Click a truck to view/log, click a blank day to start an incident, or click a colored block to edit/finish
+              ${esc(fmtDateShort(selWeek.startDate))} – ${esc(fmtDateShort(selWeek.endDate))} · Click a colored tag to read its note &amp; days off · Click a truck unit to view/edit logs
             </p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="sm pri" id="odWkOpenReport">Weekly Report (2 Slides)</button>
             <div class="od-seg" role="group" aria-label="Filter trucks in week matrix">
               <button type="button" class="${!mf.onlyAffected ? 'on' : ''}" data-wm-scope="all">All trucks (${allTrucks.length})</button>
               <button type="button" class="${mf.onlyAffected ? 'on' : ''}" data-wm-scope="affected">With off days (${affectedCount})</button>
@@ -1587,10 +1617,10 @@
                             if (!c) return `<td><div class="od-wm-cell inactive"></div></td>`;
                             if (c.party) {
                               const col = PARTY_COLORS[c.party] || '#94a3b8';
-                              const lbl = c.hoursLost ? `${Math.round(c.hoursLost)}h` : PARTY_MEDIUM[c.party] || PARTY_SHORT[c.party] || '';
+                              const lbl = PARTY_MEDIUM[c.party] || PARTY_SHORT[c.party] || '';
                               const inc = c.incidentId ? t.incById.get(c.incidentId) : null;
                               const noteSnap = inc?.note ? `${inc.note.slice(0, 80)}${inc.note.length > 80 ? '…' : ''}` : '';
-                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><strong>${esc(c.party)}</strong> — ${esc(c.reasonName)}${c.hoursLost ? ` (${esc(c.hoursLost)}h)` : ''}${inc?.ongoing ? ' · <strong>Still off</strong>' : ''}${c.freeHome ? ' · Free home day' : ''}${noteSnap ? `<br><span class="mut">${esc(noteSnap)}</span>` : ''}<br><span class="mut">Click to view / edit / finish</span>`;
+                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><strong>${esc(c.party)}</strong> — ${esc(c.reasonName)}${inc?.ongoing ? ' · <strong>Still off</strong>' : ''}${c.freeHome ? ' · Free home day' : ''}${noteSnap ? `<br><span class="mut">${esc(noteSnap)}</span>` : ''}<br><span class="mut">Click to view note &amp; days off</span>`;
                               return `<td><button type="button" class="od-wm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col}"
                                 data-wm-inc-unit="${esc(t.unit)}" data-wm-inc-id="${esc(c.incidentId || '')}" data-wm-tip="${esc(tip)}">${esc(lbl)}</button></td>`;
                             }
@@ -1605,7 +1635,7 @@
                           })
                           .join('')}
                         <td class="num" style="padding:6px 10px;white-space:nowrap;color:${t.wkRawLost > 0 ? 'var(--ink)' : 'var(--mut)'}">
-                          <strong>${t.wkRawLost > 0 ? t.wkRawLost.toFixed(1) + 'd' : '0'}</strong>
+                          <strong>${t.wkRawLost > 0 ? esc(fmtDays(t.wkRawLost)) : '0'}</strong>
                         </td>
                       </tr>`
                       )
@@ -1626,8 +1656,8 @@
                             </td>`
                         )
                         .join('')}
-                      <td class="num" style="padding:9px 10px;white-space:nowrap">
-                        <strong>${selWeek.adjustedLostDays.toFixed(1)}d</strong>
+                      <td class="num" style="padding:9px 10px;white-space:nowrap" title="${fmtDays(selWeek.rawLostDays)} total, ${fmtDays(selWeek.adjustedLostDays)} billable">
+                        <strong>${esc(fmtDays(selWeek.rawLostDays))}</strong>
                       </td>
                     </tr>
                   </tfoot>
@@ -1662,11 +1692,9 @@
                   .map((inc) => {
                     const col = PARTY_COLORS[inc.party] || '#94a3b8';
                     const spanInWk =
-                      inc.hoursLost !== null
-                        ? `${fmtWeekdayDate(inc.clipStart)} · ${inc.hoursLost}h (${inc.daysInWk.toFixed(2)}d)`
-                        : inc.clipStart === inc.clipEnd
-                        ? `${fmtWeekdayDate(inc.clipStart)} (${inc.daysInWk.toFixed(1)}d)`
-                        : `${fmtWeekdayDate(inc.clipStart)} – ${fmtWeekdayDate(inc.clipEnd)} (${inc.daysInWk.toFixed(1)}d in week)`;
+                      inc.clipStart === inc.clipEnd
+                        ? `${fmtWeekdayDate(inc.clipStart)} (${fmtDaysWord(inc.daysInWk)})`
+                        : `${fmtWeekdayDate(inc.clipStart)} – ${fmtWeekdayDate(inc.clipEnd)} (${fmtDaysWord(inc.daysInWk)} in week)`;
                     const crossNote =
                       inc.startDate < selWeek.startDate || (inc.effectiveEndDate || inc.endDate) > selWeek.endDate || inc.ongoing
                         ? ` · Full span: ${fmtDateShort(inc.startDate)} – ${inc.ongoing ? 'Still off' : fmtDateShort(inc.endDate)}`
@@ -1675,7 +1703,7 @@
                     <div class="od-wk-feed-item" style="--p-color:${col}">
                       <div style="min-width:0;flex:1">
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                          <strong>Unit ${esc(inc.unit)}</strong>
+                          <button type="button" class="sm" data-wk-feed-unit-open="${esc(inc.unit)}" style="padding:2px 8px;font-weight:700">Unit ${esc(inc.unit)}</button>
                           ${inc.driver ? `<span class="mut">${esc(inc.driver)}</span>` : ''}
                           ${partyPill(inc.party)}
                           <span style="font-size:13px;font-weight:500">${esc(inc.reasonName)}</span>
@@ -1683,9 +1711,6 @@
                         </div>
                         <div class="mut od-num" style="font-size:12px;margin-top:4px">${esc(spanInWk)}${esc(crossNote)}</div>
                         ${inc.note ? `<div style="font-size:13px;color:var(--ink);margin-top:6px;line-height:1.45;white-space:pre-wrap">${esc(inc.note)}</div>` : ''}
-                      </div>
-                      <div style="display:flex;gap:6px;flex-shrink:0">
-                        <button type="button" class="sm" data-wk-feed-edit="${esc(inc.id)}" data-wk-feed-unit="${esc(inc.unit)}">Edit</button>
                       </div>
                     </div>`;
                   })
@@ -1726,6 +1751,9 @@
 
     document.getElementById('odWkCopySel')?.addEventListener('click', (ev) => {
       if (selWeek) copyText(selWeek.copyReportText, ev.currentTarget);
+    });
+    document.getElementById('odWkOpenReport')?.addEventListener('click', () => {
+      if (selWeek) openWeeklyReportDrawer(d, selWeek, trucksData);
     });
     document.getElementById('odWkLogNew')?.addEventListener('click', () => {
       openLogDrawer(null, selWeek ? { startDate: selWeek.startDate <= d.today && d.today <= selWeek.endDate ? d.today : selWeek.startDate } : null);
@@ -1794,13 +1822,13 @@
       });
     });
 
-    // Click colored cell -> edit/finish incident directly
+    // Click colored cell -> read-only Note & Days Off detail view (editing only via Unit or Incidents log)
     container.querySelectorAll('[data-wm-inc-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         hideTip();
         const t = truckMap.get(btn.dataset.wmIncUnit);
         const inc = t?.incById.get(btn.dataset.wmIncId);
-        if (inc) openLogDrawer(inc);
+        if (inc && t) openTagDetailDrawer(inc, t, { week: selWeek, today: d.today });
       });
     });
 
@@ -1814,12 +1842,11 @@
       });
     });
 
-    // Click edit on Week Feed item
-    container.querySelectorAll('[data-wk-feed-edit]').forEach((btn) => {
+    // Click Unit button on Week Feed item -> open truck timeline drawer
+    container.querySelectorAll('[data-wk-feed-unit-open]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const t = truckMap.get(btn.dataset.wkFeedUnit);
-        const inc = t?.incById.get(btn.dataset.wkFeedEdit);
-        if (inc) openLogDrawer(inc);
+        const t = truckMap.get(btn.dataset.wkFeedUnitOpen);
+        if (t) openTruckTimelineDrawer(t, d.month);
       });
     });
   }
@@ -1919,15 +1946,10 @@
                       .map((inc) => {
                         const dateStr = inc.ongoing
                           ? `${fmtDateShort(inc.startDate)} – <strong style="color:var(--warn)">Still off</strong>`
-                          : inc.hoursLost !== null
-                          ? `${fmtDateShort(inc.startDate)} <span class="mut">(${inc.hoursLost}h)</span>`
                           : inc.startDate === inc.endDate
                           ? fmtDateShort(inc.startDate)
                           : `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)}`;
-                        const durStr =
-                          inc.hoursLost !== null
-                            ? `${inc.hoursLost}h (${inc.totalDays.toFixed(2)}d)`
-                            : `${inc.totalDays.toFixed(1)}d`;
+                        const durStr = fmtDays(inc.totalDays);
                         return `
                         <tr class="${inc.voided ? 'od-voided-row' : ''}">
                           <td>
@@ -2062,7 +2084,7 @@
               <option value="lost" ${f.sortBy === 'lost' ? 'selected' : ''}>Most lost days first</option>
             </select>
           </div>
-          <span class="mut od-num" style="font-size:12.5px">${list.length} trucks · Click any row for full timeline &amp; notes</span>
+          <span class="mut od-num" style="font-size:12.5px">${list.length} trucks · Click a colored tag to read its note · Click a unit to view/edit logs</span>
         </div>
         <div class="od-hm-legend">
           ${Object.entries(PARTY_COLORS)
@@ -2106,16 +2128,17 @@
                         .map((c) => {
                           if (c.party) {
                             const col = PARTY_COLORS[c.party] || '#94a3b8';
-                            const lbl = c.hoursLost ? `${Math.round(c.hoursLost)}h` : PARTY_SHORT[c.party] || '';
-                            return `<td><div class="od-hm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col}"
-                              data-cell-tip="${esc(`Unit ${t.unit} · ${fmtDateShort(c.date)} · ${c.party} (${c.reasonName})${c.hoursLost ? ' · ' + c.hoursLost + 'h' : ''}${c.freeHome ? ' · Free home day' : ''}`)}">${esc(lbl)}</div></td>`;
+                            const lbl = PARTY_SHORT[c.party] || '';
+                            return `<td><button type="button" class="od-hm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col};border:0;padding:0;cursor:pointer"
+                              data-hm-tag-unit="${esc(t.unit)}" data-hm-tag-inc="${esc(c.incidentId || '')}"
+                              data-cell-tip="${esc(`Unit ${t.unit} · ${fmtDateShort(c.date)} · ${c.party} (${c.reasonName})${c.freeHome ? ' · Free home day' : ''} — Click to read note`)}">${esc(lbl)}</button></td>`;
                           }
                           const cls = c.future ? 'future' : c.active ? 'active-ok' : 'inactive';
                           return `<td><div class="od-hm-cell ${cls}"></div></td>`;
                         })
                         .join('')}
                       <td class="num" style="padding:6px 12px;white-space:nowrap">
-                        <strong>${t.totalLost > 0 ? t.totalLost.toFixed(1) + 'd' : '0'}</strong>
+                        <strong>${t.totalLost > 0 ? esc(fmtDays(t.totalLost)) : '0'}</strong>
                       </td>
                     </tr>`
                     )
@@ -2141,6 +2164,16 @@
     });
 
     const truckMap = new Map(data.trucks.map((t) => [t.unit, t]));
+    container.querySelectorAll('[data-hm-tag-inc]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hideTip();
+        const t = truckMap.get(btn.dataset.hmTagUnit);
+        const inc = (t?.incidents || []).find((x) => x.id === btn.dataset.hmTagInc);
+        if (inc && t) openTagDetailDrawer(inc, t, { today: data.today });
+      });
+    });
+
     container.querySelectorAll('[data-hm-quick-log]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2157,7 +2190,7 @@
         if (t) openTruckTimelineDrawer(t, data.month);
       };
       row.addEventListener('click', (e) => {
-        if (e.target.closest('[data-hm-quick-log]')) return;
+        if (e.target.closest('[data-hm-quick-log]') || e.target.closest('[data-hm-tag-inc]')) return;
         openIt();
       });
       row.addEventListener('keydown', (e) => {
@@ -2169,6 +2202,74 @@
     });
   }
 
+  // Read-only Off-Day Tag Detail Drawer (shown when clicking Home / Shop / No Driver tags in Weeks or Trucks)
+  function openTagDetailDrawer(inc, truck, opts = {}) {
+    openDrawer('tag_detail', 440);
+    const dr = document.getElementById('odDrawer');
+    const col = PARTY_COLORS[inc.party] || '#94a3b8';
+    const today = opts.today || state.bootstrap?.today || '';
+    const effEnd = inc.effectiveEndDate || (inc.ongoing ? (today >= inc.startDate ? today : inc.startDate) : inc.endDate || inc.startDate);
+    const totalDays = inc.totalDays !== undefined ? inc.totalDays : daysBetweenInc(inc.startDate, effEnd);
+
+    let weekDaysHtml = '';
+    if (opts.week) {
+      const clipStart = inc.startDate < opts.week.startDate ? opts.week.startDate : inc.startDate;
+      const clipEnd = effEnd > opts.week.endDate ? opts.week.endDate : effEnd;
+      const cappedEnd = today && clipEnd > today ? today : clipEnd;
+      const daysInWk = cappedEnd >= clipStart ? daysBetweenInc(clipStart, cappedEnd) : 0;
+      if (daysInWk !== totalDays) {
+        weekDaysHtml = `<div class="mut" style="font-size:12px;margin-top:4px">${esc(fmtDaysWord(daysInWk))} in ${esc(opts.week.label)}</div>`;
+      }
+    }
+
+    const dateSpan = inc.ongoing
+      ? `${fmtDateShort(inc.startDate)} – Still off`
+      : inc.startDate === effEnd
+      ? fmtDateShort(inc.startDate)
+      : `${fmtDateShort(inc.startDate)} – ${fmtDateShort(effEnd)}`;
+
+    dr.innerHTML = `
+      <div class="od-drawer-head">
+        <div>
+          <h2>Unit ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
+          <div class="mut" style="font-size:12px">Off-day details</div>
+        </div>
+        <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
+      </div>
+      <div class="od-drawer-body">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${partyPill(inc.party)}
+          <span style="font-weight:600;font-size:14px">${esc(inc.reasonName || '')}</span>
+          ${inc.ongoing ? `<span class="pill warn" style="font-size:11px">Still off</span>` : ''}
+        </div>
+
+        <div class="od-tag-summary">
+          <div class="od-tag-stat">
+            <div class="od-tag-stat-k">Days Not Worked</div>
+            <div class="od-tag-stat-v">${esc(fmtDaysWord(totalDays))}</div>
+            ${weekDaysHtml}
+          </div>
+          <div class="od-tag-stat">
+            <div class="od-tag-stat-k">Dates</div>
+            <div class="od-tag-stat-v" style="font-size:16px;margin-top:8px">${esc(dateSpan)}</div>
+            ${inc.loadNo ? `<div class="mut" style="font-size:12px;margin-top:4px">Load <code>${esc(inc.loadNo)}</code></div>` : ''}
+          </div>
+        </div>
+
+        <div>
+          <div class="mut" style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px">Note</div>
+          <div class="od-tag-note-box" style="--p-color:${col}">${esc(inc.note || 'No note added for this entry.')}</div>
+        </div>
+      </div>
+      <div class="od-drawer-foot">
+        <span class="mut" style="font-size:12px">Edit via Incidents log or by clicking Unit ${esc(truck.unit)}</span>
+        <button type="button" class="pri" id="odDrClose2">Close</button>
+      </div>`;
+
+    document.getElementById('odDrClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('odDrClose2')?.addEventListener('click', closeDrawer);
+  }
+
   function openTruckTimelineDrawer(truck, ym) {
     openDrawer('timeline', 520);
     const dr = document.getElementById('odDrawer');
@@ -2176,7 +2277,7 @@
       <div class="od-drawer-head">
         <div>
           <h2>Unit ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
-          <div class="mut" style="font-size:12.5px">${esc(monthLabel(ym))} · ${truck.totalLost.toFixed(1)}d total (${truck.adjustedLost.toFixed(1)}d billable) · ${truck.activeDays} active days</div>
+          <div class="mut" style="font-size:12.5px">${esc(monthLabel(ym))} · ${esc(fmtDays(truck.totalLost))} total (${esc(fmtDays(truck.adjustedLost))} billable) · ${truck.activeDays} active days</div>
         </div>
         <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
       </div>
@@ -2188,12 +2289,10 @@
                   .map((inc) => {
                     const col = PARTY_COLORS[inc.party] || '#94a3b8';
                     const span = inc.ongoing
-                      ? `${fmtDateShort(inc.startDate)} – Still off (${inc.totalDays.toFixed(1)}d)`
-                      : inc.hoursLost !== null
-                      ? `${fmtDateShort(inc.startDate)} · ${inc.hoursLost} hours (${inc.totalDays.toFixed(2)}d)`
+                      ? `${fmtDateShort(inc.startDate)} – Still off (${fmtDays(inc.totalDays)})`
                       : inc.startDate === inc.endDate
                       ? `${fmtDateShort(inc.startDate)} (1d)`
-                      : `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)} (${inc.totalDays.toFixed(1)}d)`;
+                      : `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)} (${fmtDays(inc.totalDays)})`;
                     return `
                     <div class="od-tl-item" style="--p-color:${col}">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -2473,7 +2572,7 @@
     });
   }
 
-  // ───────────────────────── SLIDE-OVER LOGGER (Clean 4-Section Form) ─────────────────────────
+  // ───────────────────────── SLIDE-OVER LOGGER (Clean 4-Section Form, Full-Day Tracking) ─────────────────────────
   async function openLogDrawer(existingInc = null, preset = null) {
     await loadBootstrap();
     const today = state.bootstrap.today;
@@ -2483,8 +2582,7 @@
         ? ''
         : existingInc.endDate || existingInc.startDate
       : preset?.endDate || '';
-    const initLessThanDay = existingInc ? existingInc.hoursLost !== null : false;
-    const initOngoing = existingInc ? Boolean(existingInc.ongoing) : !initLessThanDay && !initEnd;
+    const initOngoing = existingInc ? Boolean(existingInc.ongoing) : !initEnd;
 
     state.logForm = {
       id: existingInc?.id || null,
@@ -2494,8 +2592,6 @@
       startDate: initStart,
       endDate: initEnd,
       ongoing: initOngoing,
-      lessThanDay: initLessThanDay,
-      hoursLost: existingInc?.hoursLost != null ? String(existingInc.hoursLost) : '4',
       party: existingInc?.party || '',
       reasonId: existingInc?.reasonId || '',
       loadNo: existingInc?.loadNo || '',
@@ -2521,11 +2617,6 @@
 
   function computePreviewText(f, today) {
     if (!f.startDate) return 'Pick start date';
-    if (f.lessThanDay) {
-      const h = Number(f.hoursLost);
-      if (!Number.isFinite(h) || h <= 0 || h >= 24) return 'Enter hours between 0.5 and 23.5';
-      return `${h} hour${h === 1 ? '' : 's'} off (${(h / 24).toFixed(2)} days) · ${fmtDateShort(f.startDate)}`;
-    }
     if (!f.endDate || f.ongoing) {
       if (f.startDate > today) {
         return `Starts ${fmtDateShort(f.startDate)} · Will auto-count days until finished`;
@@ -2547,16 +2638,16 @@
     const cells = [];
     for (let i = 0; i < firstDow; i++) cells.push(`<span></span>`);
 
-    const isAutoCount = !f.lessThanDay && (!f.endDate || f.ongoing);
-    const effEnd = isAutoCount ? (today >= f.startDate ? today : f.startDate) : f.lessThanDay ? f.startDate : f.endDate || f.startDate;
+    const isAutoCount = !f.endDate || f.ongoing;
+    const effEnd = isAutoCount ? (today >= f.startDate ? today : f.startDate) : f.endDate || f.startDate;
 
     for (let day = 1; day <= total; day++) {
       const ymd = `${f.calMonth}-${String(day).padStart(2, '0')}`;
       const cls = ['od-cal-day'];
       if (ymd === today) cls.push('today');
       if (ymd === f.startDate) cls.push('start');
-      if (!f.lessThanDay && ymd === effEnd && effEnd >= f.startDate) cls.push('end');
-      if (!f.lessThanDay && f.startDate && effEnd > f.startDate && ymd > f.startDate && ymd < effEnd) {
+      if (ymd === effEnd && effEnd >= f.startDate) cls.push('end');
+      if (f.startDate && effEnd > f.startDate && ymd > f.startDate && ymd < effEnd) {
         cls.push('in-range');
       }
       cells.push(`<button type="button" class="${cls.join(' ')}" data-cal-day="${ymd}">${day}</button>`);
@@ -2577,7 +2668,7 @@
           ${cells.join('')}
         </div>
         <div class="mut" style="font-size:11px;margin-top:8px;text-align:center">
-          ${f.lessThanDay ? 'Tap a date for this partial-day entry' : 'Tap 1 date to auto-count until finished · Tap a 2nd date to set End date'}
+          Tap 1 date to auto-count until finished · Tap a 2nd date to set End date
         </div>
       </div>`;
   }
@@ -2589,20 +2680,18 @@
     if (!dr || !f || !bs) return;
 
     const today = bs.today;
-    const yesterday = shiftDateYmd(today, -1);
     const partyReasons = f.party
       ? bs.reasons.filter((r) => r.party === f.party && (r.active || r.id === f.reasonId))
       : [];
     const wc = wordCount(f.note);
-    const isAutoCount = !f.lessThanDay && (!f.endDate || f.ongoing);
+    const isAutoCount = !f.endDate || f.ongoing;
     const preview = computePreviewText(f, today);
-    const badRange = !isAutoCount && !f.lessThanDay && f.endDate && f.endDate < f.startDate;
-    const mode = f.lessThanDay ? 'partial' : 'days';
+    const badRange = !isAutoCount && f.endDate && f.endDate < f.startDate;
 
     dr.innerHTML = `
       <div class="od-drawer-head">
         <div>
-          <h2>${f.id ? `Edit Incident (v${f.expectedVersion})` : 'Log Off-Day Incident'}</h2>
+          <h2>${f.id ? `Edit Off-Day Log (v${f.expectedVersion})` : 'Log Off-Day'}</h2>
           <div class="mut" style="font-size:12px">Pick a start date to auto-count days until finished, or set an end date</div>
         </div>
         <button type="button" class="sm" id="odLogClose" aria-label="Close">✕</button>
@@ -2628,59 +2717,36 @@
           </div>
         </div>
 
-        <!-- Section 2: Duration & Dates -->
+        <!-- Section 2: Dates (Full Days Only) -->
         <div class="od-form-section">
           <div class="od-form-sec-head">
-            <span class="od-form-sec-title">2 · Duration &amp; Dates</span>
+            <span class="od-form-sec-title">2 · Dates (Full Days)</span>
             <button type="button" class="od-quick-btn ${f.showCalendar ? 'on' : ''}" id="odToggleCal">
               ${f.showCalendar ? 'Hide calendar' : 'Calendar picker'}
             </button>
           </div>
 
-          <div class="od-seg full" role="tablist" aria-label="Duration type">
-            <button type="button" class="${mode === 'days' ? 'on' : ''}" data-log-mode="days">Days (Auto-count / Range)</button>
-            <button type="button" class="${mode === 'partial' ? 'on' : ''}" data-log-mode="partial">Partial Day (Hours)</button>
-          </div>
-
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <label>${mode === 'partial' ? 'Date *' : 'Start date *'}
+            <label>Start date *
               <input type="date" id="odStartDate" value="${esc(f.startDate)}">
             </label>
-            ${
-              mode === 'partial'
-                ? `<label>Hours lost (0.5–23.5) *
-                    <input type="number" id="odHoursLost" min="0.25" max="23.75" step="0.25" value="${esc(f.hoursLost)}">
-                  </label>`
-                : `<label>End date <span class="mut" style="font-weight:400">(blank = still off)</span>
-                    <input type="date" id="odEndDate" value="${esc(f.endDate)}">
-                  </label>`
-            }
+            <label>End date <span class="mut" style="font-weight:400">(blank = still off)</span>
+              <input type="date" id="odEndDate" value="${esc(f.endDate)}">
+            </label>
           </div>
 
           <div class="od-quick-row">
+            <button type="button" class="od-quick-btn ${isAutoCount ? 'on' : ''}" id="odBtnAutoCount">Still off (auto-count)</button>
             ${
-              mode === 'days'
-                ? `
-                  <button type="button" class="od-quick-btn ${isAutoCount ? 'on' : ''}" id="odBtnAutoCount">Still off (auto-count)</button>
-                  ${
-                    isAutoCount && f.startDate && f.startDate <= today
-                      ? `<button type="button" class="od-quick-btn" id="odBtnFinishToday" style="border-color:rgba(56,193,130,0.45);color:var(--ok)">✓ Finish today</button>`
-                      : ''
-                  }
-                  <button type="button" class="od-quick-btn ${!isAutoCount && f.endDate === f.startDate ? 'on' : ''}" data-quick-span="1">1 day only</button>
-                  <button type="button" class="od-quick-btn" data-quick-span="2">2d</button>
-                  <button type="button" class="od-quick-btn" data-quick-span="3">3d</button>
-                  <button type="button" class="od-quick-btn" data-quick-date="today">Start: Today</button>
-                  <button type="button" class="od-quick-btn" data-quick-date="yesterday">Start: Yesterday</button>
-                `
-                : `
-                  <button type="button" class="od-quick-btn ${f.startDate === today ? 'on' : ''}" data-quick-date="today">Today</button>
-                  <button type="button" class="od-quick-btn ${f.startDate === yesterday ? 'on' : ''}" data-quick-date="yesterday">Yesterday</button>
-                  ${[2, 4, 6, 8, 12]
-                    .map((h) => `<button type="button" class="od-quick-btn ${Number(f.hoursLost) === h ? 'on' : ''}" data-hrs-quick="${h}">${h}h</button>`)
-                    .join('')}
-                `
+              isAutoCount && f.startDate && f.startDate <= today
+                ? `<button type="button" class="od-quick-btn" id="odBtnFinishToday" style="border-color:rgba(56,193,130,0.45);color:var(--ok)">✓ Finish today</button>`
+                : ''
             }
+            <button type="button" class="od-quick-btn ${!isAutoCount && f.endDate === f.startDate ? 'on' : ''}" data-quick-span="1">1 day</button>
+            <button type="button" class="od-quick-btn" data-quick-span="2">2d</button>
+            <button type="button" class="od-quick-btn" data-quick-span="3">3d</button>
+            <button type="button" class="od-quick-btn" data-quick-date="today">Start: Today</button>
+            <button type="button" class="od-quick-btn" data-quick-date="yesterday">Start: Yesterday</button>
           </div>
 
           ${f.showCalendar ? buildCalendarHtml(f, today) : ''}
@@ -2871,25 +2937,7 @@
       f.driver = e.target.value;
     });
 
-    document.querySelectorAll('[data-log-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const m = btn.dataset.logMode;
-        if (m === 'partial') {
-          f.ongoing = false;
-          f.lessThanDay = true;
-          f.endDate = f.startDate;
-          if (!f.hoursLost) f.hoursLost = '4';
-        } else {
-          f.lessThanDay = false;
-          f.ongoing = !f.endDate;
-        }
-        f.calPickStep = f.endDate ? 0 : 1;
-        paintLogDrawer();
-      });
-    });
-
     document.getElementById('odBtnAutoCount')?.addEventListener('click', () => {
-      f.lessThanDay = false;
       f.endDate = '';
       f.ongoing = true;
       f.calPickStep = 1;
@@ -2897,7 +2945,6 @@
     });
 
     document.getElementById('odBtnFinishToday')?.addEventListener('click', () => {
-      f.lessThanDay = false;
       f.endDate = today >= f.startDate ? today : f.startDate;
       f.ongoing = false;
       f.calPickStep = 0;
@@ -2914,9 +2961,7 @@
       btn.addEventListener('click', () => {
         const target = btn.dataset.quickDate === 'yesterday' ? shiftDateYmd(today, -1) : today;
         f.startDate = target;
-        if (f.lessThanDay) {
-          f.endDate = target;
-        } else if (f.endDate && f.endDate < target) {
+        if (f.endDate && f.endDate < target) {
           f.endDate = '';
           f.ongoing = true;
         }
@@ -2948,12 +2993,8 @@
     document.getElementById('odCalToday')?.addEventListener('click', () => {
       f.calMonth = today.slice(0, 7);
       f.startDate = today;
-      if (f.lessThanDay) {
-        f.endDate = today;
-      } else {
-        f.endDate = '';
-        f.ongoing = true;
-      }
+      f.endDate = '';
+      f.ongoing = true;
       f.calPickStep = 1;
       paintLogDrawer();
     });
@@ -2961,10 +3002,7 @@
     document.querySelectorAll('[data-cal-day]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const picked = btn.dataset.calDay;
-        if (f.lessThanDay) {
-          f.startDate = picked;
-          f.endDate = picked;
-        } else if (f.calPickStep === 0 || !f.startDate || picked < f.startDate) {
+        if (f.calPickStep === 0 || !f.startDate || picked < f.startDate) {
           f.startDate = picked;
           f.endDate = '';
           f.ongoing = true;
@@ -2981,11 +3019,7 @@
     document.getElementById('odStartDate')?.addEventListener('change', (e) => {
       f.startDate = e.target.value;
       if (f.startDate) f.calMonth = f.startDate.slice(0, 7);
-      if (f.lessThanDay) {
-        f.endDate = f.startDate;
-      } else if (!f.endDate) {
-        f.ongoing = true;
-      }
+      if (!f.endDate) f.ongoing = true;
       paintLogDrawer();
     });
     document.getElementById('odEndDate')?.addEventListener('change', (e) => {
@@ -2993,17 +3027,6 @@
       f.ongoing = !f.endDate;
       f.calPickStep = f.endDate ? 0 : 1;
       paintLogDrawer();
-    });
-    document.getElementById('odHoursLost')?.addEventListener('input', (e) => {
-      f.hoursLost = e.target.value;
-      const bar = document.querySelector('.od-preview-bar span');
-      if (bar) bar.textContent = computePreviewText(f, today);
-    });
-    document.querySelectorAll('[data-hrs-quick]').forEach((b) => {
-      b.addEventListener('click', () => {
-        f.hoursLost = b.dataset.hrsQuick;
-        paintLogDrawer();
-      });
     });
 
     document.querySelectorAll('[data-pick-party]').forEach((b) => {
@@ -3086,9 +3109,9 @@
       f.error = 'Please select a start date.';
       return paintLogDrawer();
     }
-    const isOngoing = !f.lessThanDay && (!f.endDate || f.ongoing);
+    const isOngoing = !f.endDate || f.ongoing;
 
-    if (!isOngoing && !f.lessThanDay && f.endDate && f.endDate < f.startDate) {
+    if (!isOngoing && f.endDate && f.endDate < f.startDate) {
       f.error = 'End date cannot be before start date.';
       return paintLogDrawer();
     }
@@ -3108,9 +3131,9 @@
       unit: f.unit.trim(),
       driver: f.driver.trim(),
       startDate: f.startDate,
-      endDate: isOngoing ? '' : f.lessThanDay ? f.startDate : f.endDate,
+      endDate: isOngoing ? '' : f.endDate,
       ongoing: isOngoing,
-      hoursLost: f.lessThanDay ? Number(f.hoursLost) : null,
+      hoursLost: null,
       party: f.party,
       reasonId: f.reasonId,
       loadNo: f.loadNo.trim(),
@@ -3556,6 +3579,613 @@
         await renderCurrentTabContent();
       } catch (err) {
         paintImportDrawer({ error: err.message });
+      }
+    });
+  }
+
+  // ───────────────────────── 2-SLIDE BUK WEEKLY REPORT GENERATOR ─────────────────────────
+  const svgEsc = (s) =>
+    String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+
+  const REPORT_CAUSE_META = {
+    'Home time': { label: 'Home time', phrase: 'home time', shortNoun: 'at home', color: '#0ca688' },
+    'Shop/Truck': { label: 'Shop or truck issues', phrase: 'shop work', shortNoun: 'in the shop', color: '#2253e6' },
+    'HR/No driver': { label: 'No driver available', phrase: 'no driver', shortNoun: 'without a driver', color: '#9346e8' },
+    Dispatch: { label: 'Dispatch', phrase: 'dispatch', shortNoun: 'for dispatch', color: '#e5356b' },
+    Broker: { label: 'Broker', phrase: 'broker delays', shortNoun: 'for broker', color: '#ec4899' },
+    'Weather/ELD/Transit': { label: 'Transit issues', phrase: 'transit issues', shortNoun: 'for transit', color: '#f97316' },
+    Driver: { label: 'Driver issues', phrase: 'driver issues', shortNoun: 'for driver issue', color: '#0284c7' },
+    Accident: { label: 'Accident', phrase: 'accidents', shortNoun: 'for accident', color: '#dc2626' },
+  };
+
+  const SMALL_NUM_WORDS = [
+    'Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten',
+    'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen', 'Twenty',
+  ];
+
+  function capNumberWord(n) {
+    return Number.isInteger(n) && n >= 0 && n < SMALL_NUM_WORDS.length ? SMALL_NUM_WORDS[n] : String(n);
+  }
+
+  function lowNumberWord(n) {
+    return capNumberWord(n).toLowerCase();
+  }
+
+  function joinOxford(arr) {
+    if (!arr.length) return '';
+    if (arr.length === 1) return arr[0];
+    if (arr.length === 2) return `${arr[0]} and ${arr[1]}`;
+    return `${arr.slice(0, -1).join(', ')} and ${arr[arr.length - 1]}`;
+  }
+
+  function wrapSvgText(text, maxChars, maxLines = 4) {
+    const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+    if (!words.length) return [''];
+    const lines = [];
+    let cur = '';
+    for (const w of words) {
+      const next = cur ? `${cur} ${w}` : w;
+      if (next.length <= maxChars || !cur) {
+        cur = next;
+      } else {
+        lines.push(cur);
+        cur = w;
+        if (lines.length === maxLines - 1) {
+          // Put remaining words on the last line and clamp
+          const restIdx = words.indexOf(w);
+          const rest = words.slice(restIdx).join(' ');
+          lines.push(rest.length > maxChars ? rest.slice(0, maxChars - 1).trimEnd() + '…' : rest);
+          return lines;
+        }
+      }
+    }
+    if (cur) lines.push(cur.length > maxChars ? cur.slice(0, maxChars - 1).trimEnd() + '…' : cur);
+    return lines.slice(0, maxLines);
+  }
+
+  function fmtFullWeekTitle(startYmd, endYmd, withYear = false) {
+    const [sy, sm, sd] = startYmd.split('-').map(Number);
+    const [ey, em, ed] = endYmd.split('-').map(Number);
+    const sMo = new Date(Date.UTC(sy, sm - 1, 1)).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' });
+    const eMo = new Date(Date.UTC(ey, em - 1, 1)).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' });
+    const range = sy === ey && sm === em ? `${sMo} ${sd}–${ed}` : `${sMo} ${sd}–${eMo} ${ed}`;
+    return withYear ? `${range}, ${ey}` : range;
+  }
+
+  function formatCompactDates(sortedYmds) {
+    if (!sortedYmds.length) return '—';
+    const runs = [];
+    for (const d of sortedYmds) {
+      const last = runs[runs.length - 1];
+      if (last && shiftDateYmd(last.end, 1) === d) {
+        last.end = d;
+      } else {
+        runs.push({ start: d, end: d });
+      }
+    }
+    let prevMo = '';
+    return runs
+      .map((r) => {
+        const sMo = r.start.slice(0, 7);
+        const eMo = r.end.slice(0, 7);
+        const sd = Number(r.start.slice(8, 10));
+        const ed = Number(r.end.slice(8, 10));
+        const sLabel = sMo === prevMo ? String(sd) : fmtDateShort(r.start);
+        prevMo = eMo;
+        if (r.start === r.end) return sLabel;
+        return sMo === eMo ? `${sLabel}–${ed}` : `${fmtDateShort(r.start)}–${fmtDateShort(r.end)}`;
+      })
+      .join(', ');
+  }
+
+  function buildTruckReasonText(offCells, incById) {
+    const byInc = new Map();
+    for (const c of offCells) {
+      const key = c.incidentId || `${c.party}|${c.reasonName}`;
+      const cur = byInc.get(key) || { inc: c.incidentId ? incById.get(c.incidentId) : null, party: c.party, reasonName: c.reasonName, days: 0 };
+      cur.days += c.hoursLost ? c.hoursLost / 24 : 1;
+      byInc.set(key, cur);
+    }
+    const entries = [...byInc.values()].sort((a, b) => b.days - a.days);
+    if (entries.length === 1) {
+      const e = entries[0];
+      const cleanNote = (e.inc?.note || '').replace(/\[Sheet:[^\]]*\]/gi, '').replace(/\s+/g, ' ').trim();
+      if (cleanNote) return cleanNote.length > 74 ? cleanNote.slice(0, 73).trimEnd() + '…' : cleanNote;
+      if (e.party === 'Home time') return 'Home time';
+      return e.reasonName || e.party;
+    }
+    const parts = entries.slice(0, 3).map((e) => {
+      const noun = REPORT_CAUSE_META[e.party]?.shortNoun || `for ${e.party.toLowerCase()}`;
+      return `${fmtDaysWord(e.days)} ${noun}`;
+    });
+    return parts.join(' and ');
+  }
+
+  function buildWeeklyReportModel(analytics, week, trucksData) {
+    const elapsedDays = Math.max(1, week.elapsedDays || 7);
+    const assignedTrucks = [];
+    const inactiveWithOff = [];
+
+    for (const t of trucksData?.trucks || []) {
+      const wkCells = (t.weekCells || t.cells || []).filter(
+        (c) => c.date >= week.startDate && c.date <= week.endDate
+      );
+      const elapsedCells = wkCells.filter((c) => !c.future);
+      const activeElapsedDays = elapsedCells.filter((c) => c.active).length;
+      const offCells = elapsedCells.filter((c) => Boolean(c.party)).sort((a, b) => a.date.localeCompare(b.date));
+      const daysOff = Math.round(offCells.reduce((a, c) => a + (c.hoursLost ? c.hoursLost / 24 : 1), 0) * 10) / 10;
+      const incById = new Map((t.weekIncidents || t.incidents || []).map((i) => [i.id, i]));
+      const needsUpdate = offCells.some((c) => c.incidentId && incById.get(c.incidentId)?.ongoing);
+
+      const entry = {
+        unit: t.unit,
+        driver: t.driver || '',
+        activeElapsedDays,
+        daysOff,
+        offDates: offCells.map((c) => c.date),
+        datesLabel: formatCompactDates(offCells.map((c) => c.date)),
+        reasonText: buildTruckReasonText(offCells, incById),
+        needsUpdate,
+        offCells,
+      };
+
+      if (activeElapsedDays > 0) {
+        assignedTrucks.push(entry);
+      } else if (daysOff > 0) {
+        inactiveWithOff.push(entry);
+      }
+    }
+
+    const assignedCount = assignedTrucks.length;
+    const possibleTruckDays = assignedTrucks.reduce((a, t) => a + t.activeElapsedDays, 0);
+    const assignedDaysOff = Math.round(assignedTrucks.reduce((a, t) => a + t.daysOff, 0) * 10) / 10;
+    const workedTruckDays = Math.max(0, Math.round((possibleTruckDays - assignedDaysOff) * 10) / 10);
+    const affectedAssigned = assignedTrucks
+      .filter((t) => t.daysOff > 0)
+      .sort((a, b) => b.daysOff - a.daysOff || a.unit.localeCompare(b.unit, undefined, { numeric: true }));
+    const cleanAssignedCount = assignedCount - affectedAssigned.length;
+
+    // Causes breakdown across assigned trucks (raw days off)
+    const causeTotals = new Map();
+    for (const t of affectedAssigned) {
+      for (const c of t.offCells) {
+        const wgt = c.hoursLost ? c.hoursLost / 24 : 1;
+        causeTotals.set(c.party, (causeTotals.get(c.party) || 0) + wgt);
+      }
+    }
+    const causes = [...causeTotals.entries()]
+      .map(([party, days]) => ({
+        party,
+        label: REPORT_CAUSE_META[party]?.label || party,
+        phrase: REPORT_CAUSE_META[party]?.phrase || party.toLowerCase(),
+        color: REPORT_CAUSE_META[party]?.color || PARTY_COLORS[party] || '#64748b',
+        days: Math.round(days * 10) / 10,
+      }))
+      .sort((a, b) => b.days - a.days);
+
+    const inactiveDays = Math.round(inactiveWithOff.reduce((a, t) => a + t.daysOff, 0) * 10) / 10;
+    const allDaysOff = Math.round((assignedDaysOff + inactiveDays) * 10) / 10;
+    const allTrucksCount = assignedCount + inactiveWithOff.length;
+
+    // Slide 2: Top 6 heavy-loss trucks in table, remaining in prose block
+    const tableRows = affectedAssigned.slice(0, 6);
+    const otherTrucks = affectedAssigned.slice(6);
+    const otherDaysTotal = Math.round(otherTrucks.reduce((a, t) => a + t.daysOff, 0) * 10) / 10;
+
+    return {
+      week,
+      today: analytics.today,
+      elapsedDays,
+      assignedCount,
+      affectedCount: affectedAssigned.length,
+      cleanAssignedCount,
+      possibleTruckDays,
+      workedTruckDays,
+      assignedDaysOff,
+      causes,
+      inactiveWithOff,
+      inactiveDays,
+      allDaysOff,
+      allTrucksCount,
+      tableRows,
+      otherTrucks,
+      otherDaysTotal,
+      rawUptimePct: possibleTruckDays > 0 ? Math.max(0, Math.round(((possibleTruckDays - assignedDaysOff) / possibleTruckDays) * 1000) / 10) : 100,
+    };
+  }
+
+  function bukLogoSvg(rightX = 1224) {
+    return `
+      <text x="${rightX}" y="70" fill="#ffffff" font-family="Inter, Arial, Helvetica, sans-serif" font-size="42" font-weight="900" font-style="italic" text-anchor="end" letter-spacing="1">BUK</text>
+      <text x="${rightX}" y="89" fill="#e2e8f0" font-family="Inter, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" text-anchor="end" letter-spacing="2.2">TRANSPORTATION</text>
+    `;
+  }
+
+  function buildSlide1Svg(m) {
+    const FONT = 'Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Arial, sans-serif';
+    const titleRange = fmtFullWeekTitle(m.week.startDate, m.week.endDate, false);
+    const footerRange = fmtFullWeekTitle(m.week.startDate, m.week.endDate, true);
+    const dayWord = m.elapsedDays === 7 ? 'seven days' : `${m.elapsedDays} day${m.elapsedDays === 1 ? '' : 's'}`;
+    const subtitle =
+      m.assignedCount > 0
+        ? `${m.affectedCount} of the ${m.assignedCount} assigned trucks - ${fmtDaysWord(m.assignedDaysOff)} off, and the other ${m.cleanAssignedCount} worked all ${dayWord}`
+        : 'No active fleet trucks recorded for this week';
+
+    // Horizontal bar chart
+    const bars = m.causes.slice(0, 6);
+    const maxBarVal = Math.max(1, ...bars.map((b) => b.days));
+    const chartLeft = 278;
+    const chartWidth = 365;
+    const chartTop = 264;
+    const barH = bars.length > 5 ? 40 : 48;
+    const barGap = bars.length > 5 ? 14 : 18;
+    const chartBottom = chartTop + Math.max(1, bars.length) * (barH + barGap) + 8;
+
+    const gridLines = [0, 0.25, 0.5, 0.75, 1]
+      .map((frac) => {
+        const gx = chartLeft + frac * chartWidth;
+        return `<line x1="${gx.toFixed(1)}" y1="${chartTop - 10}" x2="${gx.toFixed(1)}" y2="${chartBottom}" stroke="${frac === 0 ? '#cbd5e1' : '#f1f5f9'}" stroke-width="${frac === 0 ? 1.5 : 1}"/>`;
+      })
+      .join('');
+
+    const barsSvg = bars.length
+      ? bars
+          .map((b, i) => {
+            const y = chartTop + i * (barH + barGap);
+            const bw = Math.max(10, (b.days / maxBarVal) * chartWidth);
+            return `
+              <text x="${chartLeft - 14}" y="${(y + barH / 2 + 6).toFixed(1)}" fill="#0f2342" font-family="${FONT}" font-size="18.5" font-weight="700" text-anchor="end">${svgEsc(b.label)}</text>
+              <rect x="${chartLeft}" y="${y}" width="${bw.toFixed(1)}" height="${barH}" rx="4" fill="${b.color}"/>
+              <text x="${(chartLeft + bw + 10).toFixed(1)}" y="${(y + barH / 2 + 7).toFixed(1)}" fill="#0f2342" font-family="${FONT}" font-size="21" font-weight="800">${svgEsc(fmtNum(b.days))}</text>`;
+          })
+          .join('')
+      : `<text x="${chartLeft}" y="${chartTop + 36}" fill="#64748b" font-family="${FONT}" font-size="20">Zero days off for assigned trucks this week.</text>`;
+
+    // Right column top headline (Top 2 causes % share)
+    const top1 = m.causes[0];
+    const top2 = m.causes[1];
+    let bigPctText = '100%';
+    let bigDesc = 'All assigned trucks worked with zero off days this week.';
+    if (m.assignedDaysOff > 0 && top1 && top2) {
+      const comb = Math.round((top1.days + top2.days) * 10) / 10;
+      const share = Math.round((comb / m.assignedDaysOff) * 100);
+      bigPctText = `${share}%`;
+      const cap1 = top1.phrase.charAt(0).toUpperCase() + top1.phrase.slice(1);
+      bigDesc = `${cap1} and ${top2.phrase} accounted for ${fmtNum(comb)} of the ${fmtNum(m.assignedDaysOff)} days off.`;
+    } else if (m.assignedDaysOff > 0 && top1) {
+      const share = Math.round((top1.days / m.assignedDaysOff) * 100);
+      bigPctText = `${share}%`;
+      const cap1 = top1.phrase.charAt(0).toUpperCase() + top1.phrase.slice(1);
+      bigDesc = `${cap1} accounted for ${fmtNum(top1.days)} of the ${fmtNum(m.assignedDaysOff)} days off.`;
+    }
+    const bigDescLines = wrapSvgText(bigDesc, 34, 3);
+
+    // Right column secondary callout (Inactive trucks OR Fleet Uptime)
+    let secHeading = '';
+    let secBody = '';
+    if (m.inactiveWithOff.length > 0) {
+      secHeading = `Inactive trucks - ${fmtDaysWord(m.inactiveDays)}`;
+      const parts = m.inactiveWithOff.slice(0, 4).map((t) => {
+        const topP = t.offCells[0]?.party || '';
+        const noun = REPORT_CAUSE_META[topP]?.shortNoun || 'off';
+        return `truck ${t.unit} had ${fmtDaysWord(t.daysOff)} ${noun}`;
+      });
+      const listTxt = joinOxford(parts);
+      secBody = `${listTxt.charAt(0).toUpperCase() + listTxt.slice(1)}. That brings the weekly total to ${fmtDaysWord(m.allDaysOff)} across all ${m.allTrucksCount} trucks.`;
+    } else {
+      secHeading = `Fleet uptime - ${m.week.availabilityPct !== null ? m.week.availabilityPct.toFixed(1) : m.rawUptimePct.toFixed(1)}%`;
+      secBody = `${m.cleanAssignedCount} of ${m.assignedCount} assigned trucks ran all ${m.elapsedDays} day${m.elapsedDays === 1 ? '' : 's'} with zero off days (${fmtNum(m.workedTruckDays)} of ${fmtNum(m.possibleTruckDays)} truck-days).`;
+    }
+    const secBodyLines = wrapSvgText(secBody, 38, 4);
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+      <rect width="1280" height="720" fill="#ffffff"/>
+      <rect width="1280" height="162" fill="#2347d1"/>
+      <text x="56" y="70" fill="#ffffff" font-family="${FONT}" font-size="42" font-weight="800">Off days  -  ${svgEsc(titleRange)}</text>
+      <text x="56" y="120" fill="#dbe7ff" font-family="${FONT}" font-size="22" font-weight="400">${svgEsc(subtitle)}</text>
+      ${bukLogoSvg(1224)}
+
+      <text x="56" y="226" fill="#0f2342" font-family="${FONT}" font-size="24" font-weight="800">Days off for assigned trucks</text>
+      ${gridLines}
+      ${barsSvg}
+
+      <text x="760" y="282" fill="#2347d1" font-family="${FONT}" font-size="76" font-weight="800">${svgEsc(bigPctText)}</text>
+      ${bigDescLines
+        .map(
+          (ln, i) =>
+            `<text x="760" y="${334 + i * 31}" fill="#1f2937" font-family="${FONT}" font-size="22" font-weight="400">${svgEsc(ln)}</text>`
+        )
+        .join('')}
+
+      <text x="760" y="458" fill="#15803d" font-family="${FONT}" font-size="24" font-weight="800">${svgEsc(secHeading)}</text>
+      ${secBodyLines
+        .map(
+          (ln, i) =>
+            `<text x="760" y="${498 + i * 28}" fill="#1f2937" font-family="${FONT}" font-size="20" font-weight="400">${svgEsc(ln)}</text>`
+        )
+        .join('')}
+
+      <text x="56" y="662" fill="#475569" font-family="${FONT}" font-size="14.5">The ${m.assignedCount} assigned trucks worked ${svgEsc(fmtNum(m.workedTruckDays))} of ${svgEsc(fmtNum(m.possibleTruckDays))} possible truck-days.</text>
+      <text x="56" y="694" fill="#64748b" font-family="${FONT}" font-size="14">BUK Transportation   /   Weekly off-days report   /   ${svgEsc(footerRange)}</text>
+    </svg>`;
+  }
+
+  function buildSlide2Svg(m) {
+    const FONT = 'Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Arial, sans-serif';
+    const footerRange = fmtFullWeekTitle(m.week.startDate, m.week.endDate, true);
+
+    // Build dynamic Slide 2 subtitle
+    const fullWeek = m.tableRows.filter((t) => t.daysOff >= m.elapsedDays);
+    const highOther = m.tableRows.filter((t) => t.daysOff < m.elapsedDays && t.daysOff >= 4);
+    let subtitle = '';
+    if (!m.tableRows.length) {
+      subtitle = 'All assigned trucks worked the full week with zero off days';
+    } else if (fullWeek.length && highOther.length) {
+      const fUnits = joinOxford(fullWeek.map((t) => t.unit));
+      const minD = Math.min(...highOther.map((t) => t.daysOff));
+      const maxD = Math.max(...highOther.map((t) => t.daysOff));
+      const rangeStr = minD === maxD ? `${fmtNum(minD)} days` : `${fmtNum(minD)} or ${fmtNum(maxD)} days`;
+      subtitle = `${fullWeek.length === 1 ? 'Truck' : 'Trucks'} ${fUnits} spent the full week off, and ${lowNumberWord(highOther.length)} other truck${highOther.length === 1 ? '' : 's'} missed ${rangeStr}`;
+    } else if (fullWeek.length) {
+      const fUnits = joinOxford(fullWeek.map((t) => t.unit));
+      subtitle = `${fullWeek.length === 1 ? 'Truck' : 'Trucks'} ${fUnits} spent the full week off`;
+    } else {
+      const top = m.tableRows[0];
+      subtitle = `Truck ${top.unit} led the week with ${fmtDaysWord(top.daysOff)} off across ${m.affectedCount} affected truck${m.affectedCount === 1 ? '' : 's'}`;
+    }
+
+    // Table geometry
+    const tx = 56;
+    const ty = 186;
+    const cols = [
+      { key: 'truck', label: 'Truck', w: 102, align: 'left' },
+      { key: 'days', label: 'Days off', w: 126, align: 'right' },
+      { key: 'dates', label: 'Dates off', w: 174, align: 'left' },
+      { key: 'reason', label: 'Reason for time off', w: 562, align: 'left' },
+      { key: 'update', label: 'Update needed', w: 204, align: 'center' },
+    ];
+    const totalW = cols.reduce((a, c) => a + c.w, 0);
+    const headH = 44;
+    const rowH = 46;
+
+    let colX = tx;
+    const colXs = cols.map((c) => {
+      const x = colX;
+      colX += c.w;
+      return x;
+    });
+
+    const headerCells = cols
+      .map((c, i) => {
+        const x = colXs[i];
+        const anchor = c.align === 'right' ? 'end' : c.align === 'center' ? 'middle' : 'start';
+        const textX = c.align === 'right' ? x + c.w - 14 : c.align === 'center' ? x + c.w / 2 : x + 14;
+        return `
+          <rect x="${x}" y="${ty}" width="${c.w}" height="${headH}" fill="#133466" stroke="#0f274d" stroke-width="1"/>
+          <text x="${textX}" y="${ty + 28}" fill="#ffffff" font-family="${FONT}" font-size="16.5" font-weight="700" text-anchor="${anchor}">${svgEsc(c.label)}</text>`;
+      })
+      .join('');
+
+    const bodyRows = m.tableRows
+      .map((row, rIdx) => {
+        const y = ty + headH + rIdx * rowH;
+        const baseFill = rIdx % 2 === 0 ? '#f8fafc' : '#ffffff';
+        const daysFill = '#f2ecff';
+        const updFill = row.needsUpdate ? '#fef0d7' : baseFill;
+        const reasonTrim = row.reasonText.length > 56 ? row.reasonText.slice(0, 55).trimEnd() + '…' : row.reasonText;
+        return `
+          <rect x="${colXs[0]}" y="${y}" width="${cols[0].w}" height="${rowH}" fill="${baseFill}" stroke="#dbe3ef" stroke-width="1"/>
+          <text x="${colXs[0] + 14}" y="${y + 29}" fill="#133466" font-family="${FONT}" font-size="17" font-weight="800">${svgEsc(row.unit)}</text>
+
+          <rect x="${colXs[1]}" y="${y}" width="${cols[1].w}" height="${rowH}" fill="${daysFill}" stroke="#dbe3ef" stroke-width="1"/>
+          <text x="${colXs[1] + cols[1].w - 16}" y="${y + 29}" fill="#6d28d9" font-family="${FONT}" font-size="18" font-weight="800" text-anchor="end">${svgEsc(fmtNum(row.daysOff))}</text>
+
+          <rect x="${colXs[2]}" y="${y}" width="${cols[2].w}" height="${rowH}" fill="${baseFill}" stroke="#dbe3ef" stroke-width="1"/>
+          <text x="${colXs[2] + 14}" y="${y + 29}" fill="#1e293b" font-family="${FONT}" font-size="16.5">${svgEsc(row.datesLabel)}</text>
+
+          <rect x="${colXs[3]}" y="${y}" width="${cols[3].w}" height="${rowH}" fill="${baseFill}" stroke="#dbe3ef" stroke-width="1"/>
+          <text x="${colXs[3] + 14}" y="${y + 29}" fill="#1e293b" font-family="${FONT}" font-size="16.5">${svgEsc(reasonTrim)}</text>
+
+          <rect x="${colXs[4]}" y="${y}" width="${cols[4].w}" height="${rowH}" fill="${updFill}" stroke="#dbe3ef" stroke-width="1"/>
+          <text x="${colXs[4] + cols[4].w / 2}" y="${y + 29}" fill="${row.needsUpdate ? '#9a5200' : '#475569'}" font-family="${FONT}" font-size="16.5" font-weight="${row.needsUpdate ? '800' : '500'}" text-anchor="middle">${row.needsUpdate ? 'Yes' : '—'}</text>
+        `;
+      })
+      .join('');
+
+    const afterTableY = ty + headH + Math.max(1, m.tableRows.length) * rowH + 42;
+    let othersSvg = '';
+    if (m.otherTrucks.length > 0) {
+      const heading = `${capNumberWord(m.otherTrucks.length)} other truck${m.otherTrucks.length === 1 ? '' : 's'} missed ${fmtDaysWord(m.otherDaysTotal)}`;
+      const groups = new Map();
+      for (const t of m.otherTrucks) {
+        const k = fmtNum(t.daysOff);
+        const list = groups.get(k) || [];
+        list.push(t.unit);
+        groups.set(k, list);
+      }
+      const sentences = [...groups.entries()].map(([dStr, units]) => {
+        const dNum = Number(dStr);
+        const uList = joinOxford(units);
+        if (units.length === 1) {
+          return `Truck ${uList} missed ${dNum === 1 ? 'one day' : `${lowNumberWord(dNum)} days`}.`;
+        }
+        return dNum === 1
+          ? `Trucks ${uList} each missed one day.`
+          : `Trucks ${uList} missed ${lowNumberWord(dNum)} each.`;
+      });
+      const bodyLines = wrapSvgText(sentences.join(' '), 92, 3);
+      othersSvg = `
+        <text x="56" y="${afterTableY}" fill="#6d28d9" font-family="${FONT}" font-size="23" font-weight="800">${svgEsc(heading)}</text>
+        ${bodyLines
+          .map(
+            (ln, i) =>
+              `<text x="56" y="${afterTableY + 34 + i * 28}" fill="#1e293b" font-family="${FONT}" font-size="18.5">${svgEsc(ln)}</text>`
+          )
+          .join('')}
+      `;
+    } else if (!m.tableRows.length) {
+      othersSvg = `<text x="56" y="${ty + headH + 46}" fill="#475569" font-family="${FONT}" font-size="19">No trucks missed work during this week.</text>`;
+    }
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+      <rect width="1280" height="720" fill="#ffffff"/>
+      <rect width="1280" height="162" fill="#742bd6"/>
+      <text x="56" y="70" fill="#ffffff" font-family="${FONT}" font-size="42" font-weight="800">${m.assignedCount} trucks  -  ${svgEsc(fmtDaysWord(m.assignedDaysOff))} off</text>
+      <text x="56" y="120" fill="#ede9fe" font-family="${FONT}" font-size="22" font-weight="400">${svgEsc(subtitle)}</text>
+      ${bukLogoSvg(1224)}
+
+      <rect x="${tx}" y="${ty}" width="${totalW}" height="${headH + m.tableRows.length * rowH}" fill="none" stroke="#133466" stroke-width="1.2"/>
+      ${headerCells}
+      ${bodyRows}
+      ${othersSvg}
+
+      <text x="56" y="694" fill="#64748b" font-family="${FONT}" font-size="14">BUK Transportation   /   Weekly off-days report   /   ${svgEsc(footerRange)}</text>
+    </svg>`;
+  }
+
+  function downloadSvgAsPng(svgString, filename) {
+    return new Promise((resolve, reject) => {
+      const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = 1600;
+          canvas.height = 900;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          URL.revokeObjectURL(url);
+          canvas.toBlob((pngBlob) => {
+            if (!pngBlob) return reject(new Error('Could not generate PNG'));
+            const a = document.createElement('a');
+            const pngUrl = URL.createObjectURL(pngBlob);
+            a.href = pngUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(pngUrl), 2000);
+            resolve();
+          }, 'image/png');
+        } catch (err) {
+          URL.revokeObjectURL(url);
+          reject(err);
+        }
+      };
+      img.onerror = (err) => {
+        URL.revokeObjectURL(url);
+        reject(err);
+      };
+      img.src = url;
+    });
+  }
+
+  function printWeeklyReportSlides(slide1Svg, slide2Svg, title) {
+    const win = window.open('', '_blank', 'width=1100,height=800');
+    if (!win) {
+      toast('Allow pop-ups to print or save as PDF', 'bad');
+      return;
+    }
+    win.document.write(`<!doctype html><html><head><title>${esc(title)}</title><style>
+      @page { size: landscape; margin: 8mm; }
+      body { margin: 0; background: #fff; font-family: Inter, Arial, sans-serif; }
+      .slide { width: 100%; page-break-after: always; display: flex; justify-content: center; align-items: center; }
+      .slide:last-child { page-break-after: auto; }
+      svg { width: 100%; height: auto; max-height: 96vh; display: block; }
+    </style></head><body>
+      <div class="slide">${slide1Svg}</div>
+      <div class="slide">${slide2Svg}</div>
+      <script>window.onload = function(){ setTimeout(function(){ window.print(); }, 250); };</script>
+    </body></html>`);
+    win.document.close();
+  }
+
+  function openWeeklyReportDrawer(analytics, week, trucksData) {
+    const model = buildWeeklyReportModel(analytics, week, trucksData);
+    const slide1Svg = buildSlide1Svg(model);
+    const slide2Svg = buildSlide2Svg(model);
+    const slug = `${week.startDate}_to_${week.endDate}`;
+
+    openDrawer('weekly_report', 980);
+    const dr = document.getElementById('odDrawer');
+    dr.innerHTML = `
+      <div class="od-drawer-head">
+        <div>
+          <h2>Weekly Off-Days Report — ${esc(week.label)}</h2>
+          <div class="mut" style="font-size:12px">2 presentation slides ready to download as HD PNG images or print to PDF</div>
+        </div>
+        <button type="button" class="sm" id="odRepClose" aria-label="Close">✕</button>
+      </div>
+      <div class="od-drawer-body">
+        <div class="od-report-stack">
+          <div>
+            <div class="od-slide-bar">
+              <strong>Slide 1 · Causes Breakdown &amp; Summary</strong>
+              <button type="button" class="sm pri" id="odRepDl1">Download Slide 1 (PNG)</button>
+            </div>
+            <div class="od-slide-frame">${slide1Svg}</div>
+          </div>
+
+          <div>
+            <div class="od-slide-bar">
+              <strong>Slide 2 · Truck-by-Truck Off Days Table</strong>
+              <button type="button" class="sm pri" id="odRepDl2">Download Slide 2 (PNG)</button>
+            </div>
+            <div class="od-slide-frame">${slide2Svg}</div>
+          </div>
+        </div>
+      </div>
+      <div class="od-drawer-foot">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" id="odRepCopy">Copy text</button>
+          <button type="button" id="odRepPrint">Print / Save PDF</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" id="odRepClose2">Close</button>
+          <button type="button" class="pri" id="odRepDlBoth">Download Both PNGs</button>
+        </div>
+      </div>`;
+
+    document.getElementById('odRepClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('odRepClose2')?.addEventListener('click', closeDrawer);
+    document.getElementById('odRepCopy')?.addEventListener('click', (ev) => {
+      copyText(week.copyReportText, ev.currentTarget);
+    });
+    document.getElementById('odRepPrint')?.addEventListener('click', () => {
+      printWeeklyReportSlides(slide1Svg, slide2Svg, `Off Days Report ${week.startDate} to ${week.endDate}`);
+    });
+    document.getElementById('odRepDl1')?.addEventListener('click', async () => {
+      try {
+        await downloadSvgAsPng(slide1Svg, `offdays-report-slide1-${slug}.png`);
+        toast('Downloaded Slide 1 PNG');
+      } catch (err) {
+        toast(err.message || 'Download failed', 'bad');
+      }
+    });
+    document.getElementById('odRepDl2')?.addEventListener('click', async () => {
+      try {
+        await downloadSvgAsPng(slide2Svg, `offdays-report-slide2-${slug}.png`);
+        toast('Downloaded Slide 2 PNG');
+      } catch (err) {
+        toast(err.message || 'Download failed', 'bad');
+      }
+    });
+    document.getElementById('odRepDlBoth')?.addEventListener('click', async () => {
+      try {
+        await downloadSvgAsPng(slide1Svg, `offdays-report-slide1-${slug}.png`);
+        await new Promise((r) => setTimeout(r, 250));
+        await downloadSvgAsPng(slide2Svg, `offdays-report-slide2-${slug}.png`);
+        toast('Downloaded both report slides');
+      } catch (err) {
+        toast(err.message || 'Download failed', 'bad');
       }
     });
   }
