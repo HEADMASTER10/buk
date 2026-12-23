@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FleetOps · Corporate Operations Hub</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%232347d1%27/%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%277%27 fill=%27%23ffffff%27/%3E%3C/svg%3E">
+<script>try{var _t=localStorage.getItem('fleetops_theme');if(_t==='dark'||_t==='light')document.documentElement.dataset.theme=_t;}catch(e){}</script>
 <link rel="stylesheet" href="/offdays.css">
 <style>
 :root {
@@ -31,6 +32,43 @@
   --shadow: 0 8px 28px rgba(15, 35, 66, 0.08);
   color-scheme: light;
 }
+
+html[data-theme="dark"] {
+  --bg: #090d12;
+  --s1: #10161f;
+  --s2: #161f2c;
+  --s3: #1d2838;
+  --line: #233042;
+  --line-soft: #1b2534;
+  --ink: #eef2f7;
+  --mut: #8b9bb0;
+  --acc: #5b9cf5;
+  --acc-hover: #76aef8;
+  --accbg: rgba(91, 156, 245, 0.14);
+  --ok: #38c182;
+  --okbg: rgba(56, 193, 130, 0.14);
+  --warn: #e5a93b;
+  --warnbg: rgba(229, 169, 59, 0.14);
+  --bad: #f06a62;
+  --badbg: rgba(240, 106, 98, 0.14);
+  --pur: #b69af7;
+  --purbg: rgba(182, 154, 247, 0.14);
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
+  color-scheme: dark;
+}
+
+html[data-theme="dark"] .app-sidebar { background: #0c1118; }
+html[data-theme="dark"] .topbar { background: rgba(9, 13, 18, 0.88); }
+html[data-theme="dark"] #login { background: radial-gradient(circle at 50% 0%, #141e2c 0%, var(--bg) 65%); }
+html[data-theme="dark"] button, html[data-theme="dark"] a.btn { background: var(--s2); }
+html[data-theme="dark"] button:hover, html[data-theme="dark"] a.btn:hover { background: var(--s3); border-color: #32435b; }
+html[data-theme="dark"] button.pri, html[data-theme="dark"] a.btn.pri,
+html[data-theme="dark"] .subpage-btn.active, html[data-theme="dark"] .view-toggle button.active { color: #06101d; }
+html[data-theme="dark"] .diff-line.removed, html[data-theme="dark"] .pt-diff-mini.removed { background: rgba(240, 106, 98, 0.12); color: #f69b95; }
+html[data-theme="dark"] .diff-line.added, html[data-theme="dark"] .pt-diff-mini.added { background: rgba(56, 193, 130, 0.12); color: #7ee2b0; }
+html[data-theme="dark"] .tg-pill:hover { border-color: #32435b; }
+html[data-theme="dark"] .card { box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22); }
+html[data-theme="dark"] .tglog-panel { box-shadow: 0 16px 44px rgba(0, 0, 0, 0.55); }
 
 * { box-sizing: border-box; }
 body {
@@ -1958,6 +1996,7 @@ dialog.wide { width: min(680px, 94vw); max-height: 92vh; overflow: auto; }
           <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
         </div>
         <div class="topbar-right">
+          <button type="button" class="sm" id="btnThemeToggle" title="Switch between light and dark theme" style="display:inline-flex;align-items:center;gap:5px"></button>
           <span id="tgBadge" class="tg-pill" title="Telegram Connection Status">● TG</span>
           <div class="tglog-wrap">
             <button type="button" class="sm tglog-btn" id="btnTgLog" title="View bot ingestion log (added entries & mistakes)">
@@ -2501,6 +2540,21 @@ const setDesktopSidebarCollapsed = collapsed => {
 try {
   if (localStorage.getItem('fleetops_sb_collapsed') === '1') setDesktopSidebarCollapsed(true);
 } catch {}
+
+// ───────── Light / Dark Theme Toggle ─────────
+function syncThemeButton() {
+  const btn = $('#btnThemeToggle');
+  if (!btn) return;
+  const isDark = document.documentElement.dataset.theme === 'dark';
+  btn.textContent = isDark ? '☀️ Light' : '🌙 Dark';
+}
+syncThemeButton();
+$('#btnThemeToggle')?.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('fleetops_theme', next); } catch {}
+  syncThemeButton();
+});
 
 $('#sbCollapse')?.addEventListener('click', () => setDesktopSidebarCollapsed(true));
 $('#sbExpandBtn')?.addEventListener('click', () => setDesktopSidebarCollapsed(false));
@@ -5060,6 +5114,12 @@ async function terminateDialog(u) {
       <h3 style="margin:0">Terminate Unit ${esc(u)} · ${esc(p.driver)}</h3>
       <p class="mut">Money is settled first, then the unit moves to the Archive. Everything below lands in <b>${range(p.settlementWeek, plus6(p.settlementWeek))}</b> (next week).</p>
       <label>Termination reason<input id="tr" placeholder="e.g. Driver resigned" autocomplete="off"></label>
+      <label>Off Days Truck Status
+        <select id="tOdAction">
+          <option value="hr_standing">Company truck — keep standing with HR / No driver tag</option>
+          <option value="deactivate">Owner-Operator / truck leaving fleet — stop tracking in Off Days</option>
+        </select>
+      </label>
       <div class="tbox">
         <h4>Escrow</h4>
         ${p.plan ? kv('Total escrow', p.plan.totalCents) + kv('Already paid to driver', p.plan.paid) + kv('Already charged from escrow', p.plan.charged) + kv('Held now', p.heldCents, 'big') : '<span class="mut">No escrow plan for this unit.</span>'}
@@ -5128,7 +5188,8 @@ async function terminateDialog(u) {
       }
       ev.target.disabled = true;
       try {
-        const r = await api(`/units/${encodeURIComponent(u)}/archive`, 'POST', { reason, damages });
+        const offdaysAction = $('#tOdAction')?.value || 'deactivate';
+        const r = await api(`/units/${encodeURIComponent(u)}/archive`, 'POST', { reason, damages, offdaysAction });
         d.close();
         resolve(r);
       } catch (e) {

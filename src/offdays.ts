@@ -2638,6 +2638,182 @@ async function saveSettings(next: OffdaySettings): Promise<void> {
   await refreshOffdays();
 }
 
+/**
+ * Marks a truck as standing open with an ongoing HR/No driver entry (e.g. after a driver is terminated/resigns).
+ * Automatically finishes any earlier ongoing entry on the day prior and ensures the truck stays active in offday_fleet.
+ */
+export async function markTruckStandingHR(params: {
+  unit: string;
+  startDate?: string;
+  reasonId?: string;
+  note?: string;
+  driverName?: string;
+  actor: string;
+}): Promise<OffdayIncident> {
+  const unit = normUnit(params.unit);
+  if (!unit) throw new UserError('Invalid unit number');
+  const today = todayET();
+  const startDate = params.startDate && isYmd(params.startDate) ? params.startDate : today;
+  const sheets = await getSheets();
+
+  return sheets.runSerial(async () => {
+    const now = new Date().toISOString();
+
+    // Ensure truck is active in offday_fleet (activeTo = '')
+    const nextFleet = odState.fleet.map((f) => ({ ...f }));
+    const existingFleet = nextFleet.filter((f) => f.unit === unit);
+    if (!existingFleet.length) {
+      nextFleet.push({ unit, activeFrom: startDate, activeTo: '' });
+      await saveFleet(nextFleet);
+    } else {
+      let changed = false;
+      const latest = existingFleet[existingFleet.length - 1];
+      if (latest.activeTo) {
+        latest.activeTo = '';
+        changed = true;
+      }
+      if (latest.activeFrom > startDate) {
+        latest.activeFrom = startDate;
+        changed = true;
+      }
+      if (changed) await saveFleet(nextFleet);
+    }
+
+    // Pick valid active HR/No driver reason
+    const hrReasons = odState.reasons.filter((r) => r.party === 'HR/No driver' && r.active);
+    const reasonId =
+      (params.reasonId && hrReasons.some((r) => r.id === params.reasonId) ? params.reasonId : null) ||
+      hrReasons.find((r) => r.id === 'hr_left')?.id ||
+      hrReasons.find((r) => r.id === 'hr_open_truck')?.id ||
+      hrReasons[0]?.id;
+    if (!reasonId) throw new UserError('No active HR/No driver reason configured');
+
+    // Close any overlapping ongoing incident on this unit before startDate, or update if already HR ongoing
+    const overlaps = findOverlappingIncidents(
+      { unit, startDate, endDate: '', ongoing: true, hoursLost: null },
+      odState.latest.values(),
+      today
+    );
+
+    const toAppend: OffdayIncident[] = [];
+    for (const o of overlaps) {
+      if (o.party === 'HR/No driver' && o.ongoing) {
+        // Already standing under HR/No driver — just return it cleanly
+        return o;
+      }
+      if (o.startDate < startDate) {
+        toAppend.push({
+          ...o,
+          endDate: addDays(startDate, -1),
+          ongoing: false,
+          version: o.version + 1,
+          savedAt: now,
+        });
+      } else {
+        throw new UserError(
+          `Truck ${unit} already has an off-day entry starting ${o.startDate} (${o.party}). Void or adjust it first.`,
+          409
+        );
+      }
+    }
+
+    const noteText =
+      clean(params.note, 500) ||
+      (params.driverName ? `Driver ${clean(params.driverName, 80)} terminated — truck standing open (HR)` : 'Driver terminated — truck standing open (HR)');
+
+    const hrInc: OffdayIncident = {
+      id: randomUUID(),
+      version: 1,
+      unit,
+      driver: '',
+      startDate,
+      endDate: '',
+      ongoing: true,
+      hoursLost: null,
+      party: 'HR/No driver',
+      reasonId,
+      loadNo: '',
+      note: noteText,
+      source: 'terminate',
+      createdAt: now,
+      createdBy: params.actor,
+      savedAt: now,
+      voided: false,
+      voidReason: '',
+    };
+
+    toAppend.push(hrInc);
+    await appendIncidents(toAppend);
+    return hrInc;
+  });
+}
+
+/**
+ * Deactivates (sets activeTo for OO/leaving trucks, preserving past history) or deletes a truck from Off Days.
+ */
+export async function removeOrDeactivateOffdayTruck(params: {
+  unit: string;
+  mode: 'deactivate' | 'delete';
+  endDate?: string;
+  reason?: string;
+  voidIncidents?: boolean;
+  actor: string;
+}): Promise<{ removedFleetRows: number; closedIncidents: number; voidedIncidents: number }> {
+  const unit = normUnit(params.unit);
+  if (!unit) throw new UserError('Invalid unit number');
+  const today = todayET();
+  const endDate = params.endDate && isYmd(params.endDate) ? params.endDate : today;
+  const sheets = await getSheets();
+
+  return sheets.runSerial(async () => {
+    const now = new Date().toISOString();
+    let removedFleetRows = 0;
+    let closedIncidents = 0;
+    let voidedIncidents = 0;
+
+    if (params.mode === 'delete') {
+      const nextFleet = odState.fleet.filter((f) => f.unit !== unit);
+      removedFleetRows = odState.fleet.length - nextFleet.length;
+      if (removedFleetRows > 0) await saveFleet(nextFleet);
+    } else {
+      const nextFleet = odState.fleet.map((f) => {
+        if (f.unit !== unit) return f;
+        if (f.activeTo && f.activeTo <= endDate) return f;
+        return { ...f, activeTo: endDate >= f.activeFrom ? endDate : f.activeFrom };
+      });
+      await saveFleet(nextFleet);
+    }
+
+    const toAppend: OffdayIncident[] = [];
+    for (const inc of odState.latest.values()) {
+      if (inc.voided || inc.unit !== unit) continue;
+      if (params.mode === 'delete' && params.voidIncidents) {
+        toAppend.push({
+          ...inc,
+          version: inc.version + 1,
+          savedAt: now,
+          voided: true,
+          voidReason: clean(params.reason, 200) || 'Truck deleted from Off Days',
+        });
+        voidedIncidents++;
+      } else if (inc.ongoing) {
+        const closeAt = endDate >= inc.startDate ? endDate : inc.startDate;
+        toAppend.push({
+          ...inc,
+          endDate: closeAt,
+          ongoing: false,
+          version: inc.version + 1,
+          savedAt: now,
+        });
+        closedIncidents++;
+      }
+    }
+
+    if (toAppend.length) await appendIncidents(toAppend);
+    return { removedFleetRows, closedIncidents, voidedIncidents };
+  });
+}
+
 // ───────────────────────── Express Routes ─────────────────────────
 
 type Handler = (req: Request, res: Response) => Promise<unknown> | unknown;
@@ -3074,6 +3250,65 @@ export function registerOffdays(app: Express): void {
         return extra.length;
       });
       res.json({ ok: true, added, fleet: odState.fleet });
+    })
+  );
+
+  // Terminate driver & keep truck standing open with ongoing HR/No driver tag
+  app.post(
+    '/api/offdays/fleet/:unit/terminate-driver',
+    h(async (req, res) => {
+      const unit = normUnit(req.params.unit);
+      if (!unit) throw new UserError('Invalid unit number');
+      const startDate = typeof req.body.startDate === 'string' && req.body.startDate.trim() ? req.body.startDate.trim() : todayET();
+      const reasonId = typeof req.body.reasonId === 'string' ? req.body.reasonId.trim() : 'hr_left';
+      const note = typeof req.body.note === 'string' ? req.body.note : '';
+      const driverName = typeof req.body.driverName === 'string' ? req.body.driverName : '';
+      const clearMainDriver = Boolean(req.body.clearDriver);
+
+      const incident = await markTruckStandingHR({
+        unit,
+        startDate,
+        reasonId,
+        note,
+        driverName,
+        actor: actorOf(res),
+      });
+
+      if (clearMainDriver) {
+        const sheets = await getSheets();
+        const existsInUnits = sheets.snapshot().units.some((u) => u.unit === unit);
+        if (existsInUnits) {
+          await sheets.changeUnits((units) => ({
+            units: units.map((u) => (u.unit === unit ? { ...u, driver: 'No Driver (HR)' } : u)),
+          }));
+        }
+      }
+
+      res.status(201).json({ ok: true, incident });
+    })
+  );
+
+  // Deactivate (OO leaving, keeps history) or delete truck from Off Days fleet
+  app.post(
+    '/api/offdays/fleet/:unit/remove',
+    h(async (req, res) => {
+      const unit = normUnit(req.params.unit);
+      if (!unit) throw new UserError('Invalid unit number');
+      const mode = req.body.mode === 'delete' ? 'delete' : 'deactivate';
+      const endDate = typeof req.body.endDate === 'string' && req.body.endDate.trim() ? req.body.endDate.trim() : todayET();
+      const reason = typeof req.body.reason === 'string' ? req.body.reason : '';
+      const voidIncidents = Boolean(req.body.voidIncidents);
+
+      const out = await removeOrDeactivateOffdayTruck({
+        unit,
+        mode,
+        endDate,
+        reason,
+        voidIncidents,
+        actor: actorOf(res),
+      });
+
+      res.json({ ok: true, ...out });
     })
   );
 

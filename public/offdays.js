@@ -55,10 +55,10 @@
   };
 
   const BAND_COLOR = {
-    Excellent: '#15803d',
-    Good: '#0d9488',
-    Weak: '#b45309',
-    Critical: '#dc2626',
+    Excellent: 'var(--od-excellent)',
+    Good: 'var(--od-good)',
+    Weak: 'var(--od-weak)',
+    Critical: 'var(--od-critical)',
   };
 
   const TABS = [
@@ -189,10 +189,10 @@
 
   const uptimeColor = (pct) => {
     if (pct === null || pct === undefined) return 'var(--mut)';
-    if (pct >= 88) return '#15803d';
-    if (pct >= 82) return '#0d9488';
-    if (pct >= 76) return '#b45309';
-    return '#dc2626';
+    if (pct >= 88) return 'var(--od-excellent)';
+    if (pct >= 82) return 'var(--od-good)';
+    if (pct >= 76) return 'var(--od-weak)';
+    return 'var(--od-critical)';
   };
 
   const shiftMonth = (ym, delta) => {
@@ -730,10 +730,10 @@
             <h3 class="od-card-title">Daily Downtime % — ${esc(monthLabel(d.month))}</h3>
           </div>
           <div class="od-hm-legend">
-            <span><span style="display:inline-block;width:14px;height:2px;background:#2347d1;vertical-align:middle;margin-right:4px"></span>Daily %</span>
-            <span><span style="display:inline-block;width:14px;height:2px;background:#0f2342;vertical-align:middle;margin-right:4px"></span>7d MA</span>
-            <span><span style="display:inline-block;width:14px;border-top:2px dashed #15803d;vertical-align:middle;margin-right:4px"></span>8% Target</span>
-            <span><span style="display:inline-block;width:14px;border-top:2px dashed #742bd6;vertical-align:middle;margin-right:4px"></span>Forecast</span>
+            <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Daily %</span>
+            <span><span style="display:inline-block;width:14px;height:2px;background:var(--ink);vertical-align:middle;margin-right:4px"></span>7d MA</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--ok);vertical-align:middle;margin-right:4px"></span>8% Target</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--pur);vertical-align:middle;margin-right:4px"></span>Forecast</span>
           </div>
         </div>
         <div class="od-chart-box" id="odDailyChart"></div>
@@ -1062,12 +1062,12 @@
           <text x="${padL - 8}" y="${(yOf(t) + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}%</text>`
           )
           .join('')}
-        <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="#15803d" stroke-width="1.5" stroke-dasharray="5 4"/>
-        <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="#15803d" font-size="10.5" text-anchor="end">8% target</text>
+        <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="5 4"/>
+        <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="var(--ok)" font-size="10.5" text-anchor="end">8% target</text>
 
-        ${actualPts.length ? `<path d="${linePath(actualPts, 'downtimePct')}" fill="none" stroke="#2347d1" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
-        ${maPts.length ? `<path d="${linePath(maPts, 'ma7')}" fill="none" stroke="#0f2342" stroke-opacity="0.7" stroke-width="1.8" stroke-linejoin="round"/>` : ''}
-        ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="#742bd6" stroke-width="2" stroke-dasharray="6 4"/>` : ''}
+        ${actualPts.length ? `<path d="${linePath(actualPts, 'downtimePct')}" fill="none" stroke="var(--acc)" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
+        ${maPts.length ? `<path d="${linePath(maPts, 'ma7')}" fill="none" stroke="var(--ink)" stroke-opacity="0.72" stroke-width="1.8" stroke-linejoin="round"/>` : ''}
+        ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="var(--pur)" stroke-width="2" stroke-dasharray="6 4"/>` : ''}
 
         ${pts
           .filter((p) => p.day === 1 || p.day % 5 === 0 || p.day === maxDay)
@@ -1082,7 +1082,7 @@
               `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct ?? 0).toFixed(1)}" r="10" fill="transparent" data-pt-idx="${idx}" style="cursor:pointer"/>
                ${
                  !p.isForecast && p.downtimePct !== null
-                   ? `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct).toFixed(1)}" r="2.8" fill="#2347d1" pointer-events="none"/>`
+                   ? `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct).toFixed(1)}" r="2.8" fill="var(--acc)" pointer-events="none"/>`
                    : ''
                }`
           )
@@ -1310,7 +1310,7 @@
             const avY = yOf(av);
             const dtY = yOf(dt);
             return `
-              <rect x="${(cx - bw - 2).toFixed(1)}" y="${avY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - avY).toFixed(1)}" rx="3" fill="#2347d1" data-mad="${i}" style="cursor:pointer"/>
+              <rect x="${(cx - bw - 2).toFixed(1)}" y="${avY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - avY).toFixed(1)}" rx="3" fill="var(--acc)" data-mad="${i}" style="cursor:pointer"/>
               <rect x="${(cx + 2).toFixed(1)}" y="${dtY.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, padT + plotH - dtY).toFixed(1)}" rx="3" fill="#f97316" data-mad="${i}" style="cursor:pointer"/>
               <text x="${cx.toFixed(1)}" y="${H - 7}" fill="var(--mut)" font-size="11" text-anchor="middle">${esc(monthShort(m.month))}</text>`;
           })
@@ -1713,6 +1713,40 @@
     });
   }
 
+  async function confirmAndDeleteIncident(inc, { closeAfter = false } = {}) {
+    if (!inc) return false;
+    const span = inc.ongoing
+      ? `${fmtDateShort(inc.startDate)} – Still off`
+      : inc.endDate && inc.endDate !== inc.startDate
+      ? `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)}`
+      : fmtDateShort(inc.startDate);
+    const ok = await ask({
+      title: `Delete ${inc.party} tag for Unit ${inc.unit}?`,
+      body: `${span}${inc.reasonName ? ' · ' + inc.reasonName : ''}. This removes the tag from weeks, trucks, and stats.`,
+      confirm: 'Delete',
+      danger: true,
+    });
+    if (!ok) return false;
+    try {
+      await api(`/offdays/incidents/${encodeURIComponent(inc.id)}/void`, 'POST', {
+        reason: 'Deleted by user',
+        expectedVersion: inc.version,
+      });
+      toast(`Deleted ${inc.party} tag for Unit ${inc.unit}`);
+      if (closeAfter) {
+        state.logForm = null;
+        closeDrawer();
+      }
+      await loadBootstrap(true);
+      host().refreshBadges();
+      await renderCurrentTabContent();
+      return true;
+    } catch (err) {
+      toast(err.message, 'bad');
+      return false;
+    }
+  }
+
   // ───────────────────────── TAB 3: INCIDENTS ─────────────────────────
   async function renderIncidents(container) {
     const f = state.incFilter;
@@ -1831,7 +1865,7 @@
                           </td>
                           <td class="act">
                             ${!inc.voided ? `<button type="button" class="sm" data-inc-edit="${esc(inc.id)}">Edit</button>` : ''}
-                            ${!inc.voided ? `<button type="button" class="sm danger" data-inc-void="${esc(inc.id)}">Void</button>` : ''}
+                            ${!inc.voided ? `<button type="button" class="sm danger" data-inc-void="${esc(inc.id)}">Delete</button>` : ''}
                             <button type="button" class="sm" data-inc-hist="${esc(inc.id)}">History${inc.version > 1 ? ` (v${inc.version})` : ''}</button>
                           </td>
                         </tr>`;
@@ -1895,29 +1929,9 @@
       b.addEventListener('click', () => openLogDrawer(byId.get(b.dataset.incEdit)));
     });
     container.querySelectorAll('[data-inc-void]').forEach((b) => {
-      b.addEventListener('click', async () => {
+      b.addEventListener('click', () => {
         const inc = byId.get(b.dataset.incVoid);
-        if (!inc) return;
-        const reason = await ask({
-          title: `Void incident for Unit ${inc.unit}?`,
-          body: `${inc.party} (${inc.startDate}${inc.ongoing ? ' – Still off' : inc.endDate !== inc.startDate ? ' – ' + inc.endDate : ''}). The audit history stays preserved.`,
-          label: 'Reason for voiding',
-          confirm: 'Void incident',
-          danger: true,
-        });
-        if (!reason) return;
-        try {
-          await api(`/offdays/incidents/${encodeURIComponent(inc.id)}/void`, 'POST', {
-            reason,
-            expectedVersion: inc.version,
-          });
-          toast('Incident voided');
-          await loadBootstrap(true);
-          host().refreshBadges();
-          renderCurrentTabContent();
-        } catch (err) {
-          toast(err.message, 'bad');
-        }
+        if (inc) confirmAndDeleteIncident(inc);
       });
     });
     container.querySelectorAll('[data-inc-hist]').forEach((b) => {
@@ -2131,9 +2145,78 @@
     document.getElementById('odDrClose2')?.addEventListener('click', closeDrawer);
   }
 
-  function openTruckTimelineDrawer(truck, ym) {
-    openDrawer('timeline', 520);
+  function openTruckTimelineDrawer(truck, ym, panelMode = null) {
+    openDrawer('timeline', 540);
     const dr = document.getElementById('odDrawer');
+    const today = state.bootstrap?.today || '';
+    const hrReasons = (state.bootstrap?.reasons || []).filter((r) => r.party === 'HR/No driver' && r.active);
+    const defaultHrReason = hrReasons.find((r) => r.id === 'hr_left')?.id || hrReasons[0]?.id || '';
+
+    const terminatePanelHtml =
+      panelMode === 'terminate'
+        ? `
+        <div class="od-action-panel" style="border-color:var(--pur)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong>Terminate Driver — Stand w/ HR Tag</strong>
+            <button type="button" class="sm" id="odTlPanelCancel">Cancel</button>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <label>Date standing starts
+              <input type="date" id="odTermDate" value="${esc(today)}">
+            </label>
+            <label>HR Reason
+              <select id="odTermReason">
+                ${hrReasons
+                  .map((r) => `<option value="${esc(r.id)}" ${r.id === defaultHrReason ? 'selected' : ''}>${esc(r.name)}</option>`)
+                  .join('')}
+              </select>
+            </label>
+          </div>
+          <label>Note
+            <input type="text" id="odTermNote" value="${esc(truck.driver ? `Driver ${truck.driver} left — truck standing open` : 'Truck standing open (no driver)')}">
+          </label>
+          <label class="od-switch">
+            <input type="checkbox" id="odTermClearDrv" checked>
+            <span>Set driver to "No Driver (HR)" in Units</span>
+          </label>
+          <div style="display:flex;justify-content:flex-end;gap:8px">
+            <button type="button" class="pri" id="odTermSubmit" style="background:var(--pur);border-color:var(--pur);color:#ffffff">Mark Standing w/ HR Tag</button>
+          </div>
+        </div>`
+        : '';
+
+    const removePanelHtml =
+      panelMode === 'remove'
+        ? `
+        <div class="od-action-panel" style="border-color:var(--bad)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong>Remove / Delete Truck (OO / Leaving)</strong>
+            <button type="button" class="sm" id="odTlPanelCancel">Cancel</button>
+          </div>
+          <label>Action
+            <select id="odRemMode">
+              <option value="deactivate">End OO / Leaving truck (stops future tracking, keeps past history)</option>
+              <option value="delete">Delete truck permanently from Off Days fleet</option>
+            </select>
+          </label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <label>Last active date
+              <input type="date" id="odRemDate" value="${esc(today)}">
+            </label>
+            <label>Reason (optional)
+              <input type="text" id="odRemReason" placeholder="e.g. OO left company">
+            </label>
+          </div>
+          <label class="od-switch" id="odRemVoidWrap" hidden>
+            <input type="checkbox" id="odRemVoidIncs">
+            <span>Also void all off-day logs for Unit ${esc(truck.unit)}</span>
+          </label>
+          <div style="display:flex;justify-content:flex-end;gap:8px">
+            <button type="button" class="danger" id="odRemSubmit">Confirm Remove</button>
+          </div>
+        </div>`
+        : '';
+
     dr.innerHTML = `
       <div class="od-drawer-head">
         <div>
@@ -2143,6 +2226,15 @@
         <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
       </div>
       <div class="od-drawer-body">
+        <div class="od-trk-actions-bar">
+          <span class="mut" style="font-size:12px;font-weight:600">Driver / Truck Status</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="sm" id="odTlBtnTerm" style="border-color:var(--pur);color:var(--pur)">Terminate Driver (HR)</button>
+            <button type="button" class="sm danger" id="odTlBtnRemove">Delete / Remove Truck</button>
+          </div>
+        </div>
+        ${terminatePanelHtml}
+        ${removePanelHtml}
         ${
           truck.incidents.length
             ? `<div class="od-timeline">
@@ -2164,6 +2256,7 @@
                       <div style="font-size:13px;color:var(--mut);white-space:pre-wrap">${esc(inc.note || 'No note added.')}</div>
                       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
                         <button type="button" class="sm" data-tl-edit="${esc(inc.id)}">Edit</button>
+                        <button type="button" class="sm danger" data-tl-del="${esc(inc.id)}">Delete</button>
                         <button type="button" class="sm" data-tl-hist="${esc(inc.id)}">History</button>
                       </div>
                     </div>`;
@@ -2183,9 +2276,77 @@
     document.getElementById('odTlLogUnit')?.addEventListener('click', () => {
       openLogDrawer(null, { unit: truck.unit, driver: truck.driver });
     });
+    document.getElementById('odTlBtnTerm')?.addEventListener('click', () => {
+      openTruckTimelineDrawer(truck, ym, panelMode === 'terminate' ? null : 'terminate');
+    });
+    document.getElementById('odTlBtnRemove')?.addEventListener('click', () => {
+      openTruckTimelineDrawer(truck, ym, panelMode === 'remove' ? null : 'remove');
+    });
+    document.getElementById('odTlPanelCancel')?.addEventListener('click', () => {
+      openTruckTimelineDrawer(truck, ym, null);
+    });
+
+    document.getElementById('odTermSubmit')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/terminate-driver`, 'POST', {
+          startDate: document.getElementById('odTermDate')?.value || today,
+          reasonId: document.getElementById('odTermReason')?.value || defaultHrReason,
+          note: document.getElementById('odTermNote')?.value || '',
+          driverName: truck.driver || '',
+          clearDriver: Boolean(document.getElementById('odTermClearDrv')?.checked),
+        });
+        toast(`Unit ${truck.unit} marked standing with HR / No driver tag`);
+        closeDrawer();
+        await loadBootstrap(true);
+        host().refreshBadges();
+        await renderCurrentTabContent();
+      } catch (err) {
+        toast(err.message, 'bad');
+        btn.disabled = false;
+      }
+    });
+
+    const remModeSel = document.getElementById('odRemMode');
+    if (remModeSel) {
+      remModeSel.addEventListener('change', () => {
+        const vw = document.getElementById('odRemVoidWrap');
+        if (vw) vw.hidden = remModeSel.value !== 'delete';
+      });
+    }
+
+    document.getElementById('odRemSubmit')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const mode = document.getElementById('odRemMode')?.value === 'delete' ? 'delete' : 'deactivate';
+      btn.disabled = true;
+      try {
+        await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/remove`, 'POST', {
+          mode,
+          endDate: document.getElementById('odRemDate')?.value || today,
+          reason: document.getElementById('odRemReason')?.value || '',
+          voidIncidents: Boolean(document.getElementById('odRemVoidIncs')?.checked),
+        });
+        toast(mode === 'delete' ? `Unit ${truck.unit} deleted from Off Days` : `Unit ${truck.unit} ended in Off Days`);
+        closeDrawer();
+        await loadBootstrap(true);
+        host().refreshBadges();
+        await renderCurrentTabContent();
+      } catch (err) {
+        toast(err.message, 'bad');
+        btn.disabled = false;
+      }
+    });
+
     const incMap = new Map(truck.incidents.map((x) => [x.id, x]));
     dr.querySelectorAll('[data-tl-edit]').forEach((b) => {
       b.addEventListener('click', () => openLogDrawer(incMap.get(b.dataset.tlEdit)));
+    });
+    dr.querySelectorAll('[data-tl-del]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const inc = incMap.get(b.dataset.tlDel);
+        if (inc) await confirmAndDeleteIncident(inc, { closeAfter: true });
+      });
     });
     dr.querySelectorAll('[data-tl-hist]').forEach((b) => {
       b.addEventListener('click', () => openHistoryDrawer(b.dataset.tlHist));
@@ -2672,7 +2833,10 @@
       </div>
 
       <div class="od-drawer-foot">
-        <button type="button" id="odLogCancel" ${f.saving ? 'disabled' : ''}>Cancel</button>
+        <div style="display:flex;gap:8px">
+          <button type="button" id="odLogCancel" ${f.saving ? 'disabled' : ''}>Cancel</button>
+          ${f.id ? `<button type="button" class="danger" id="odLogDelete" ${f.saving ? 'disabled' : ''}>Delete</button>` : ''}
+        </div>
         <button type="button" class="pri" id="odLogSubmit" ${f.saving || badRange || wc > 400 ? 'disabled' : ''}>
           ${f.saving ? 'Saving...' : f.id ? 'Save changes' : 'Save incident'}
         </button>
@@ -2727,6 +2891,22 @@
 
     document.getElementById('odLogClose')?.addEventListener('click', closeDrawer);
     document.getElementById('odLogCancel')?.addEventListener('click', closeDrawer);
+    document.getElementById('odLogDelete')?.addEventListener('click', async () => {
+      if (!f.id) return;
+      await confirmAndDeleteIncident(
+        {
+          id: f.id,
+          version: f.expectedVersion,
+          unit: f.unit,
+          party: f.party,
+          startDate: f.startDate,
+          endDate: f.endDate,
+          ongoing: f.ongoing,
+          reasonName: state.bootstrap?.reasons.find((r) => r.id === f.reasonId)?.name || '',
+        },
+        { closeAfter: true }
+      );
+    });
 
     const truckInp = document.getElementById('odTruckInput');
     if (truckInp) {

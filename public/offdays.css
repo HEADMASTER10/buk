@@ -1745,3 +1745,102 @@
     box-shadow: 0 8px 24px rgba(15, 35, 66, 0.22);
   }
 }
+
+/* ───────── Dark Theme Overrides for Off Days ───────── */
+html[data-theme="dark"] {
+  --od-excellent: #38c182;
+  --od-good: #52d198;
+  --od-weak: #e5a93b;
+  --od-critical: #f06a62;
+}
+
+html[data-theme="dark"] .od-card {
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+}
+
+html[data-theme="dark"] .od-log-cta,
+html[data-theme="dark"] .od-seg button.on,
+html[data-theme="dark"] .od-cal-day.start,
+html[data-theme="dark"] .od-cal-day.end,
+html[data-theme="dark"] .od-choice-btns button.on,
+html[data-theme="dark"] .od-trk-log-mini:hover {
+  color: #06101d;
+}
+
+html[data-theme="dark"] .od-band.excellent { background: rgba(56, 193, 130, 0.16); color: #38c182; border-color: rgba(56, 193, 130, 0.35); }
+html[data-theme="dark"] .od-band.good      { background: rgba(82, 209, 152, 0.14); color: #52d198; border-color: rgba(82, 209, 152, 0.3); }
+html[data-theme="dark"] .od-band.weak      { background: rgba(229, 169, 59, 0.16); color: #e5a93b; border-color: rgba(229, 169, 59, 0.35); }
+html[data-theme="dark"] .od-band.critical  { background: rgba(240, 106, 98, 0.16); color: #f06a62; border-color: rgba(240, 106, 98, 0.35); }
+
+html[data-theme="dark"] .od-party-pill {
+  background: color-mix(in srgb, var(--p-color, #94a3b8) 18%, transparent);
+  color: color-mix(in srgb, var(--p-color, #94a3b8) 72%, #ffffff);
+  border-color: color-mix(in srgb, var(--p-color, #94a3b8) 42%, transparent);
+}
+
+html[data-theme="dark"] .od-error-box {
+  background: rgba(240, 106, 98, 0.14);
+  border-color: rgba(240, 106, 98, 0.38);
+  color: #ffd3d0;
+}
+
+html[data-theme="dark"] .od-preview-bar.ongoing {
+  background: rgba(229, 169, 59, 0.16);
+  border-color: rgba(229, 169, 59, 0.45);
+  color: #ffe7b8;
+}
+
+html[data-theme="dark"] .od-tooltip,
+html[data-theme="dark"] .od-picker-list {
+  background: #0d141e;
+  border-color: var(--line);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+html[data-theme="dark"] .od-wm-cell.active-ok,
+html[data-theme="dark"] .od-hm-cell.active-ok {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+html[data-theme="dark"] .od-wm-cell.inactive,
+html[data-theme="dark"] .od-hm-cell.inactive {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.025),
+    rgba(255, 255, 255, 0.025) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  opacity: 0.5;
+}
+
+html[data-theme="dark"] .od-drawer-backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+html[data-theme="dark"] .od-drawer {
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.5);
+}
+
+/* Truck Status Actions inside Truck Timeline Drawer */
+.od-trk-actions-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.od-action-panel {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}

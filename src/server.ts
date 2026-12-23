@@ -53,7 +53,7 @@ import {
   clearTelegramActivity,
 } from './telegram.js';
 import { getPinnedState, getPinnedSnapshots, markPinnedRead, deletePinnedEdit, initPinnedStore, flushPinnedStore } from './pinned.js';
-import { initOffdays, refreshOffdays, registerOffdays } from './offdays.js';
+import { initOffdays, markTruckStandingHR, refreshOffdays, registerOffdays, removeOrDeactivateOffdayTruck } from './offdays.js';
 
 // ───────── Auth: embedded login form + signed HttpOnly session cookie ─────────
 const users = (process.env.APP_USERS ?? '')
@@ -403,8 +403,37 @@ app.post(
   '/api/units/:unit/archive',
   h(async (req, res) => {
     const reason = clean(req.body.reason, 200);
-    const out = await terminateUnit(req.params.unit, reason, req.body.damages, me(res));
-    res.json({ ok: true, ...out });
+    const unit = req.params.unit;
+    const actor = me(res);
+    const priorDriver = snapshot().units.find((x) => x.unit === unit)?.driver ?? '';
+    const out = await terminateUnit(unit, reason, req.body.damages, actor);
+
+    // Sync Off Days fleet status: keep truck standing with HR/No driver tag OR deactivate leaving OO truck
+    const offdaysAction = req.body.offdaysAction === 'hr_standing' ? 'hr_standing' : 'deactivate';
+    try {
+      if (offdaysAction === 'hr_standing') {
+        await markTruckStandingHR({
+          unit,
+          startDate: todayET(),
+          reasonId: 'hr_left',
+          note: reason ? `Driver ${priorDriver} terminated (${reason}) — truck standing open` : undefined,
+          driverName: priorDriver,
+          actor,
+        });
+      } else {
+        await removeOrDeactivateOffdayTruck({
+          unit,
+          mode: 'deactivate',
+          endDate: todayET(),
+          reason,
+          actor,
+        });
+      }
+    } catch (odErr) {
+      console.warn('[OffDays] Could not auto-update offdays status after unit termination:', odErr);
+    }
+
+    res.json({ ok: true, ...out, offdaysAction });
   })
 );
 
