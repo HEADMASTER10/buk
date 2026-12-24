@@ -1928,6 +1928,10 @@ dialog.wide { width: min(680px, 94vw); max-height: 92vh; overflow: auto; }
           <span class="sb-ico">🏠</span>
           <span class="sb-lbl">Dashboard</span>
         </a>
+        <a href="#/access" class="sb-item" data-nav="access">
+          <span class="sb-ico">🛡️</span>
+          <span class="sb-lbl">Access Log</span>
+        </a>
 
         <div class="sb-section" style="margin-top:14px">Departments</div>
         <div class="sb-group" id="sbAcctGroup">
@@ -2638,6 +2642,8 @@ function renderBreadcrumbs(a, b, c) {
   const crumbs = [];
   if (!a) {
     crumbs.push({ label: 'Dashboard' });
+  } else if (a === 'access') {
+    crumbs.push({ label: 'Access Log' });
   } else if (a === 'accounting') {
     crumbs.push({ label: 'Accounting & Data Entry' });
   } else if (a === 'pinned') {
@@ -2698,7 +2704,9 @@ function route() {
   if (isRecon) $('#sbReconGroup')?.classList.remove('collapsed');
 
   const activeNav =
-    a === 'accounting'
+    a === 'access'
+      ? 'access'
+      : a === 'accounting'
       ? 'accounting'
       : a === 'pinned'
       ? 'pinned'
@@ -2726,7 +2734,9 @@ function route() {
   renderBreadcrumbs(a, b, c);
 
   const view =
-    a === 'accounting'
+    a === 'access'
+      ? accessLogView
+      : a === 'accounting'
       ? accountingView
       : a === 'pinned'
       ? () => pinnedView(b && decodeURIComponent(b))
@@ -5376,6 +5386,254 @@ async function archiveView(unit) {
         </tbody>
       </table>
     </div>`;
+}
+
+// ───────── Access Log View (Who & When Entered — Browser, API & IP) ─────────
+const accessUI = {
+  search: '',
+  channel: 'all', // 'all' | 'browser' | 'api'
+  event: 'all',
+  user: '',
+  data: null,
+};
+
+async function accessLogView() {
+  $('#app').innerHTML = `
+    <div class="head" style="margin-bottom:18px">
+      <div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <h1>Access Log</h1>
+          <span class="et-pill" title="All dates and times are displayed in America/New_York">🕐 US Eastern Time (ET)</span>
+        </div>
+        <p class="mut">Track who entered the site or called the API, when they accessed it, their IP address, and browser or API client.</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="btnAccessRefresh" class="pri">↻ Refresh</button>
+      </div>
+    </div>
+
+    <div id="acKpis" class="hub-kpis"></div>
+    <div id="acUsers" style="margin-bottom:16px"></div>
+
+    <div class="pt-toolbar">
+      <div class="pt-controls">
+        <div class="pt-search-wrap">
+          <span class="pt-search-ico">🔍</span>
+          <input id="acSearch" type="text" placeholder="Search user, IP address, browser, API client, path..." value="${esc(accessUI.search)}" autocomplete="off">
+          <button type="button" id="acSearchClear" class="pt-search-clear" title="Clear search" ${accessUI.search ? '' : 'hidden'}>✕</button>
+        </div>
+        <select id="acChannel" aria-label="Filter by source">
+          <option value="all" ${accessUI.channel === 'all' ? 'selected' : ''}>All Sources (Browser &amp; API)</option>
+          <option value="browser" ${accessUI.channel === 'browser' ? 'selected' : ''}>🌐 Browser Only</option>
+          <option value="api" ${accessUI.channel === 'api' ? 'selected' : ''}>⚡ API / Script Only</option>
+        </select>
+        <select id="acEvent" aria-label="Filter by event">
+          <option value="all" ${accessUI.event === 'all' ? 'selected' : ''}>All Events</option>
+          <option value="login" ${accessUI.event === 'login' ? 'selected' : ''}>Sign Ins</option>
+          <option value="visit" ${accessUI.event === 'visit' ? 'selected' : ''}>Site Visits (Active Session)</option>
+          <option value="api_ingest" ${accessUI.event === 'api_ingest' ? 'selected' : ''}>API Ingest</option>
+          <option value="api_call" ${accessUI.event === 'api_call' ? 'selected' : ''}>API Calls</option>
+          <option value="failed" ${accessUI.event === 'failed' ? 'selected' : ''}>Failed / Blocked</option>
+          <option value="logout" ${accessUI.event === 'logout' ? 'selected' : ''}>Sign Outs</option>
+        </select>
+        <select id="acUser" aria-label="Filter by user">
+          <option value="">All Users</option>
+        </select>
+      </div>
+      <div id="acMeta" class="pt-filter-meta"></div>
+    </div>
+
+    <div id="acTable" class="card flush">
+      <div class="mut" style="text-align:center;padding:36px 20px">Loading access log...</div>
+    </div>
+  `;
+
+  const eventMeta = ev => {
+    switch (ev) {
+      case 'login': return { label: 'Sign In', cls: 'ok' };
+      case 'visit': return { label: 'Site Visit', cls: 'reimbursement' };
+      case 'logout': return { label: 'Sign Out', cls: '' };
+      case 'failed_login': return { label: 'Failed Login', cls: 'bad' };
+      case 'api_ingest': return { label: 'API Ingest', cls: 'chargeback' };
+      case 'api_call': return { label: 'API Call', cls: 'warn' };
+      case 'api_unauthorized': return { label: 'Blocked API', cls: 'bad' };
+      default: return { label: ev || 'Event', cls: '' };
+    }
+  };
+
+  const render = () => {
+    const data = accessUI.data;
+    if (!data) return;
+    const { items = [], summary = {} } = data;
+
+    // Populate user dropdown while keeping selection
+    const userSel = $('#acUser');
+    if (userSel) {
+      const uniqueUsers = [...new Set(items.map(x => x.user).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+      const cur = accessUI.user;
+      userSel.innerHTML =
+        '<option value="">All Users</option>' +
+        uniqueUsers.map(u => `<option value="${esc(u)}" ${u === cur ? 'selected' : ''}>${esc(u)}</option>`).join('');
+    }
+
+    // KPIs
+    $('#acKpis').innerHTML = `
+      <div class="hub-kpi">
+        <div class="mut" style="font-size:12px">Browser Entries (24h)</div>
+        <div class="val" style="color:var(--acc)">${summary.last24hBrowser ?? 0}</div>
+        <div class="mut" style="font-size:11.5px;margin-top:4px">${summary.totalStored ?? items.length} total stored</div>
+      </div>
+      <div class="hub-kpi">
+        <div class="mut" style="font-size:12px">API / Script Hits (24h)</div>
+        <div class="val" style="color:var(--pur)">${summary.last24hApi ?? 0}</div>
+        <div class="mut" style="font-size:11.5px;margin-top:4px">API key, curl, scripts &amp; bots</div>
+      </div>
+      <div class="hub-kpi">
+        <div class="mut" style="font-size:12px">Unique IPs (24h)</div>
+        <div class="val">${summary.uniqueIps24h ?? 0}</div>
+        <div class="mut" style="font-size:11.5px;margin-top:4px">${(summary.users || []).length} known user(s)</div>
+      </div>
+      <div class="hub-kpi">
+        <div class="mut" style="font-size:12px">Failed / Blocked (24h)</div>
+        <div class="val" style="color:${(summary.last24hFailed || 0) > 0 ? 'var(--bad)' : 'var(--ok)'}">${summary.last24hFailed ?? 0}</div>
+        <div class="mut" style="font-size:11.5px;margin-top:4px">Bad logins &amp; 401 API hits</div>
+      </div>
+    `;
+
+    // Last seen per user cards
+    const usersList = summary.users || [];
+    $('#acUsers').innerHTML = usersList.length
+      ? `<div class="card" style="padding:14px 16px">
+          <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin-bottom:10px">Last Seen By User</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px">
+            ${usersList.map(u => `
+              <div style="background:var(--s2);border:1px solid var(--line-soft);border-radius:8px;padding:10px 12px;display:grid;gap:4px">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <b style="font-size:13.5px">👤 ${esc(u.user)}</b>
+                  <span class="pill ${u.lastChannel === 'api' ? 'chargeback' : 'reimbursement'}" style="font-size:10.5px;padding:1px 7px">${u.lastChannel === 'api' ? '⚡ API' : '🌐 Browser'}</span>
+                </div>
+                <div class="mut" style="font-size:12px">${esc(fmtDateTime(u.lastSeenAt))} (${esc(fmtRelTime(u.lastSeenAt))})</div>
+                <div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <span>${esc(u.lastClient)}</span>
+                  <code style="font-size:11.5px;color:var(--acc)">${esc(u.lastIp)}</code>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>`
+      : '';
+
+    // Filter rows
+    const q = accessUI.search.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const shown = items.filter(x => {
+      if (accessUI.channel !== 'all' && x.channel !== accessUI.channel) return false;
+      if (accessUI.user && x.user !== accessUI.user) return false;
+      if (accessUI.event === 'failed') {
+        if (x.event !== 'failed_login' && x.event !== 'api_unauthorized') return false;
+      } else if (accessUI.event !== 'all' && x.event !== accessUI.event) {
+        return false;
+      }
+      if (tokens.length) {
+        const hay = [x.user, x.ip, x.client, x.channel, x.event, x.path, x.details, x.userAgent, fmtDateTime(x.at)]
+          .join(' ')
+          .toLowerCase();
+        if (!tokens.every(t => hay.includes(t))) return false;
+      }
+      return true;
+    });
+
+    $('#acMeta').textContent = `Showing ${shown.length} of ${items.length} access event(s)`;
+
+    $('#acTable').innerHTML = `
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (ET)</th>
+              <th>User</th>
+              <th>Event</th>
+              <th>Source</th>
+              <th>Browser / Client</th>
+              <th>IP Address</th>
+              <th>Endpoint &amp; Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${shown.length ? shown.map(x => {
+              const em = eventMeta(x.event);
+              return `
+                <tr>
+                  <td style="white-space:nowrap">
+                    <div style="font-size:12.5px;font-weight:500">${esc(fmtDateTime(x.at))}</div>
+                    <div class="mut" style="font-size:11px">${esc(fmtRelTime(x.at))}</div>
+                  </td>
+                  <td><b>${esc(x.user)}</b></td>
+                  <td><span class="pill ${em.cls}" style="font-size:11px;padding:2px 8px">${esc(em.label)}</span></td>
+                  <td>
+                    <span class="pill ${x.channel === 'api' ? 'chargeback' : 'reimbursement'}" style="font-size:11px;padding:2px 8px">
+                      ${x.channel === 'api' ? '⚡ API' : '🌐 Browser'}
+                    </span>
+                  </td>
+                  <td title="${esc(x.userAgent || x.client)}">
+                    <div style="font-size:12.5px;font-weight:500">${esc(x.client)}</div>
+                    ${x.userAgent ? `<div class="mut" style="font-size:10.5px;max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(x.userAgent)}</div>` : ''}
+                  </td>
+                  <td style="white-space:nowrap">
+                    <button type="button" class="sm ac-copy-ip" data-ip="${esc(x.ip)}" title="Click to copy IP" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:2px 8px">
+                      ${esc(x.ip)}
+                    </button>
+                  </td>
+                  <td>
+                    <div style="font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink)">${esc(x.path || '—')}</div>
+                    ${x.details ? `<div class="mut" style="font-size:11.5px">${esc(x.details)}</div>` : ''}
+                  </td>
+                </tr>`;
+            }).join('') : '<tr><td colspan="7" class="mut" style="text-align:center;padding:28px">No matching access events recorded yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    `;
+  };
+
+  const load = async () => {
+    accessUI.data = await api('/access-log?limit=400');
+    render();
+  };
+
+  $('#btnAccessRefresh').onclick = async () => {
+    const btn = $('#btnAccessRefresh');
+    btn.disabled = true;
+    try {
+      await load();
+      toast('Access log refreshed');
+    } catch (e) {
+      toast('Failed to refresh: ' + e.message, 'bad');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $('#acSearch').oninput = e => {
+    accessUI.search = e.target.value;
+    $('#acSearchClear').hidden = !accessUI.search;
+    render();
+  };
+  $('#acSearchClear').onclick = () => {
+    accessUI.search = '';
+    $('#acSearch').value = '';
+    $('#acSearchClear').hidden = true;
+    render();
+  };
+  $('#acChannel').onchange = e => { accessUI.channel = e.target.value; render(); };
+  $('#acEvent').onchange = e => { accessUI.event = e.target.value; render(); };
+  $('#acUser').onchange = e => { accessUI.user = e.target.value; render(); };
+  $('#acTable').onclick = ev => {
+    const btn = ev.target.closest('.ac-copy-ip');
+    if (btn) copyText(btn.dataset.ip || '', btn);
+  };
+
+  await load();
+  poll(load);
 }
 
 // Keyboard Shortcuts

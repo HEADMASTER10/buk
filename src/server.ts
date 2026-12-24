@@ -56,6 +56,14 @@ import {
 } from './telegram.js';
 import { getPinnedState, getPinnedSnapshots, markPinnedRead, deletePinnedEdit, initPinnedStore, flushPinnedStore } from './pinned.js';
 import {
+  ACCESS_LOG_TAB,
+  classifyClient,
+  flushAccessLog,
+  getAccessLog,
+  initAccessLog,
+  recordAccess,
+} from './access.js';
+import {
   OFFDAY_TABS,
   initOffdays,
   markTruckStandingHR,
@@ -133,24 +141,52 @@ app.post(
   '/api/login',
   h((req, res) => {
     const ip = req.ip ?? '';
+    const attemptedUser = String(req.body.user ?? '').trim();
     const t = tries.get(ip);
     const live = t && t.until > Date.now() ? t : undefined;
     if (live && live.n >= 8) {
+      recordAccess({
+        event: 'failed_login',
+        user: attemptedUser || 'anonymous',
+        req,
+        details: 'Rate limited (too many attempts)',
+      });
       throw new UserError('Too many login attempts. Please wait a few minutes.', 429);
     }
     const hit = users.find(
-      (x) => eq(x.u, String(req.body.user ?? '').trim()) && eq(x.p, String(req.body.password ?? ''))
+      (x) => eq(x.u, attemptedUser) && eq(x.p, String(req.body.password ?? ''))
     );
     if (!hit) {
       tries.set(ip, { n: (live?.n ?? 0) + 1, until: Date.now() + 5 * 60_000 });
+      recordAccess({
+        event: 'failed_login',
+        user: attemptedUser || 'anonymous',
+        req,
+        details: 'Invalid username or password',
+      });
       throw new UserError('Invalid username or password', 401);
     }
     tries.delete(ip);
+    recordAccess({
+      event: 'login',
+      user: hit.u,
+      req,
+      details: 'Signed in',
+    });
     res.setHeader('Set-Cookie', cookie(makeToken(hit.u), 12 * 3600)).json({ user: hit.u });
   })
 );
 
-app.post('/api/logout', (_q, res) => {
+app.post('/api/logout', (req, res) => {
+  const user = readToken(req.headers.cookie);
+  if (user) {
+    recordAccess({
+      event: 'logout',
+      user,
+      req,
+      details: 'Signed out',
+    });
+  }
   res.setHeader('Set-Cookie', cookie('', 0)).json({ ok: true });
 });
 
@@ -165,6 +201,13 @@ app.post(
 
     if (!sessionUser) {
       if (!AI_INGEST_KEY || !apiKey || !eq(apiKey, AI_INGEST_KEY)) {
+        recordAccess({
+          event: 'api_unauthorized',
+          user: 'anonymous',
+          req,
+          channel: 'api',
+          details: 'Unauthorized ingestion request (invalid/missing x-api-key)',
+        });
         throw new UserError('Unauthorized ingestion request', 401);
       }
     }
@@ -198,6 +241,13 @@ app.post(
 
     if (errors.length) throw new UserError('Some entries failed validation', 400, errors);
     await createEntries(rows);
+    recordAccess({
+      event: 'api_ingest',
+      user: actor,
+      req,
+      channel: 'api',
+      details: `Saved ${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}`,
+    });
     res.json({ saved: rows.length, ids: rows.map((r) => r.id) });
   })
 );
@@ -213,15 +263,53 @@ app.get(['/api/health', '/health'], (_req, res) => {
 });
 
 app.get('/api/me', (req, res) => {
-  res.json({ user: readToken(req.headers.cookie) });
+  const user = readToken(req.headers.cookie);
+  if (user) {
+    recordAccess({
+      event: 'visit',
+      user,
+      req,
+      details: 'Entered site (active session)',
+    });
+  }
+  res.json({ user });
 });
 
 // Session auth middleware for all other /api routes
 app.use('/api', (req, res, next) => {
   const user = readToken(req.headers.cookie);
-  if (!user) return void res.status(401).json({ error: 'Sign in required' });
+  if (!user) {
+    recordAccess({
+      event: 'api_unauthorized',
+      user: 'anonymous',
+      req,
+      details: 'Sign in required (unauthenticated API request)',
+    });
+    return void res.status(401).json({ error: 'Sign in required' });
+  }
+  // Log non-browser/programmatic API clients even when authenticated via cookie
+  const ua = String(req.headers['user-agent'] ?? '');
+  const classified = classifyClient(ua, {
+    hasApiKey: Boolean(req.headers['x-api-key']),
+    secFetchMode: String(req.headers['sec-fetch-mode'] ?? ''),
+    secFetchSite: String(req.headers['sec-fetch-site'] ?? ''),
+  });
+  if (classified.channel === 'api') {
+    recordAccess({
+      event: 'api_call',
+      user,
+      req,
+      channel: 'api',
+      details: 'Programmatic API request',
+    });
+  }
   res.locals.user = user;
   next();
+});
+
+app.get('/api/access-log', (req, res) => {
+  const limit = Number(req.query.limit) || 300;
+  res.json(getAccessLog(limit));
 });
 
 const me = (res: Response) => res.locals.user as string;
@@ -944,12 +1032,14 @@ app.get(
 );
 
 const ALL_POLL_TABS = [...CORE_TABS, ...OFFDAY_TABS] as const;
+const STARTUP_TABS = [...ALL_POLL_TABS, ACCESS_LOG_TAB] as const;
 
 await ensureHeaders();
 await initPinnedStore(); // load pinned-message history from Google Sheets (must finish before the Telegram listener starts)
-const initialTabs = await readTabs(ALL_POLL_TABS);
+const initialTabs = await readTabs(STARTUP_TABS);
 await refresh(initialTabs);
 await initOffdays(initialTabs);
+await initAccessLog(initialTabs);
 await rollEscrow().catch((e) => console.error('escrow roll failed (next poll retries)', e));
 
 // Every 30s (configurable via SHEET_POLL_MS, min 10s): fetch all 8 tabs in ONE batchGet (2 reads/min instead of 32/min),
@@ -991,6 +1081,11 @@ const shutdown = async (signal: string) => {
     await flushPinnedStore(); // save any pinned-tracker changes still waiting to be written to the sheet
   } catch (e) {
     console.error('[PinnedTracker] Error saving during shutdown:', e);
+  }
+  try {
+    await flushAccessLog(); // save any queued access log events to Google Sheets
+  } catch (e) {
+    console.error('[AccessLog] Error saving during shutdown:', e);
   }
   try {
     await disconnectTelegram();

@@ -148,6 +148,8 @@ const HEADERS = {
   offday_reasons: ['id', 'party', 'name', 'active'],
   offday_fleet: ['unit', 'active_from', 'active_to'],
   offday_settings: ['key', 'value'],
+  // Site & API access audit log (see access.ts)
+  access_log: ['id', 'at', 'event', 'user', 'channel', 'ip', 'client', 'path', 'details', 'user_agent'],
 };
 
 if (!process.env.GOOGLE_SERVICE_ACCOUNT_JSON) {
