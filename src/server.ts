@@ -22,7 +22,9 @@ import {
   toCents,
 } from './domain.js';
 import {
+  CORE_TABS,
   ensureHeaders,
+  readTabs,
   refresh,
   snapshot,
   createEntries,
@@ -53,7 +55,14 @@ import {
   clearTelegramActivity,
 } from './telegram.js';
 import { getPinnedState, getPinnedSnapshots, markPinnedRead, deletePinnedEdit, initPinnedStore, flushPinnedStore } from './pinned.js';
-import { initOffdays, markTruckStandingHR, refreshOffdays, registerOffdays, removeOrDeactivateOffdayTruck } from './offdays.js';
+import {
+  OFFDAY_TABS,
+  initOffdays,
+  markTruckStandingHR,
+  refreshOffdays,
+  registerOffdays,
+  removeOrDeactivateOffdayTruck,
+} from './offdays.js';
 
 // ───────── Auth: embedded login form + signed HttpOnly session cookie ─────────
 const users = (process.env.APP_USERS ?? '')
@@ -934,21 +943,33 @@ app.get(
   })
 );
 
+const ALL_POLL_TABS = [...CORE_TABS, ...OFFDAY_TABS] as const;
+
 await ensureHeaders();
 await initPinnedStore(); // load pinned-message history from Google Sheets (must finish before the Telegram listener starts)
-await refresh();
-await initOffdays();
+const initialTabs = await readTabs(ALL_POLL_TABS);
+await refresh(initialTabs);
+await initOffdays(initialTabs);
 await rollEscrow().catch((e) => console.error('escrow roll failed (next poll retries)', e));
-// every 15s: refresh from the sheet, then create any escrow rows that became due (a new Monday arrives -> its rows appear)
+
+// Every 30s (configurable via SHEET_POLL_MS, min 10s): fetch all 8 tabs in ONE batchGet (2 reads/min instead of 32/min),
+// then create any escrow rows that became due (a new Monday arrives -> its rows appear).
+const POLL_MS = Math.max(10_000, Number(process.env.SHEET_POLL_MS) || 30_000);
+let pollRunning = false;
 setInterval(async () => {
+  if (pollRunning) return;
+  pollRunning = true;
   try {
-    await refresh();
-    await refreshOffdays();
+    const tabs = await readTabs(ALL_POLL_TABS, { retry: false });
+    await refresh(tabs);
+    await refreshOffdays(tabs);
     await rollEscrow();
   } catch (e) {
-    console.error('poll failed', e);
+    console.error('poll failed (will retry on next tick):', (e as Error)?.message || e);
+  } finally {
+    pollRunning = false;
   }
-}, 15_000);
+}, POLL_MS);
 
 const PORT = Number(process.env.PORT ?? 3000);
 

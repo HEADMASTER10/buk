@@ -3318,14 +3318,14 @@ async function getSheets() {
   return import('./sheets.js');
 }
 
-export async function refreshOffdays(): Promise<void> {
-  const sheets = await getSheets();
-  const [incRows, reasonRows, fleetRows, settingRows] = await Promise.all([
-    sheets.readTab('offdays'),
-    sheets.readTab('offday_reasons'),
-    sheets.readTab('offday_fleet'),
-    sheets.readTab('offday_settings'),
-  ]);
+export const OFFDAY_TABS = ['offdays', 'offday_reasons', 'offday_fleet', 'offday_settings'] as const;
+
+export async function refreshOffdays(prefetched?: Record<string, unknown[][]>): Promise<void> {
+  const data = prefetched ?? (await (await getSheets()).readTabs(OFFDAY_TABS));
+  const incRows = data.offdays ?? [];
+  const reasonRows = data.offday_reasons ?? [];
+  const fleetRows = data.offday_fleet ?? [];
+  const settingRows = data.offday_settings ?? [];
 
   const versions = new Map<string, OffdayIncident[]>();
   for (const r of incRows) {
@@ -3393,8 +3393,8 @@ export async function refreshOffdays(): Promise<void> {
 }
 
 /** Seeds default reasons, settings, and initial fleet rows on first startup if tabs are empty. */
-export async function initOffdays(): Promise<void> {
-  await refreshOffdays();
+export async function initOffdays(prefetched?: Record<string, unknown[][]>): Promise<void> {
+  await refreshOffdays(prefetched);
   const sheets = await getSheets();
 
   await sheets.runSerial(async () => {

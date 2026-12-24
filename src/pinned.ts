@@ -57,6 +57,7 @@ type TabName = (typeof TABS)[keyof typeof TABS];
 /** Minimal storage surface so the tracker can be tested without Google. Default = the recon Google Sheet. */
 export interface PinnedBackend {
   read(tab: string): Promise<unknown[][]>;
+  readMany?(tabs: readonly string[]): Promise<Record<string, unknown[][]>>;
   replace(tab: string, rows: unknown[][], prevCount: number): Promise<void>;
 }
 
@@ -210,7 +211,7 @@ function readLegacyFile(): PinnedStore | null {
 
 async function defaultBackend(): Promise<PinnedBackend> {
   const sheets = await import('./sheets.js'); // lazy: keeps this module importable without Google credentials
-  return { read: sheets.readTab, replace: sheets.replaceRows };
+  return { read: sheets.readTab, readMany: sheets.readTabs, replace: sheets.replaceRows };
 }
 
 // ── batched write-behind to the sheet ──
@@ -286,9 +287,18 @@ export async function initPinnedStore(be?: PinnedBackend): Promise<void> {
   for (const t of Object.values(TABS)) delete lastWritten[t];
 
   const rows = {} as Record<TabName, unknown[][]>;
-  for (const t of Object.values(TABS)) {
-    rows[t] = (await backend.read(t)).filter((r) => r && str(r[0]) !== '');
-    rowCounts[t] = rows[t].length;
+  const tabList = Object.values(TABS);
+  if (backend.readMany) {
+    const batch = await backend.readMany(tabList);
+    for (const t of tabList) {
+      rows[t] = (batch[t] ?? []).filter((r) => r && str(r[0]) !== '');
+      rowCounts[t] = rows[t].length;
+    }
+  } else {
+    for (const t of tabList) {
+      rows[t] = (await backend.read(t)).filter((r) => r && str(r[0]) !== '');
+      rowCounts[t] = rows[t].length;
+    }
   }
   store = parseRows(rows);
   loaded = true;

@@ -163,19 +163,88 @@ const api = google.sheets({
     credentials: JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON),
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   }),
+  retry: false,
 });
 
 const spreadsheetId = process.env.SHEET_ID;
 const str = (v: unknown) => String(v ?? '');
 
-const read = async (tab: string) =>
-  (
-    await api.spreadsheets.values.get({
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const DEFAULT_RETRY_DELAYS_MS = [4_000, 8_000, 15_000, 22_000, 25_000];
+
+function isRetryableSheetsError(err: unknown): { retryable: boolean; status?: number } {
+  const e = err as {
+    status?: number;
+    code?: number | string;
+    response?: { status?: number };
+    errors?: Array<{ reason?: string }>;
+  };
+  const status = Number(e?.status ?? e?.response?.status ?? (typeof e?.code === 'number' ? e.code : NaN));
+  if (status === 429 || status === 408 || (status >= 500 && status <= 599)) {
+    return { retryable: true, status };
+  }
+  const reasons = (e?.errors ?? []).map((x) => x?.reason);
+  if (reasons.includes('rateLimitExceeded') || reasons.includes('userRateLimitExceeded')) {
+    return { retryable: true, status: 429 };
+  }
+  const code = String(e?.code ?? '');
+  if (['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED'].includes(code)) {
+    return { retryable: true };
+  }
+  return { retryable: false, status: Number.isFinite(status) ? status : undefined };
+}
+
+async function withSheetsRetry<T>(
+  label: string,
+  fn: () => Promise<T>,
+  delays: readonly number[] = DEFAULT_RETRY_DELAYS_MS
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      const { retryable, status } = isRetryableSheetsError(err);
+      if (!retryable || attempt >= delays.length) throw err;
+      const waitMs = delays[attempt] + Math.floor(Math.random() * 1_500);
+      attempt += 1;
+      console.warn(
+        `[Sheets] ${label} hit ${status ?? 'transient error'} (attempt ${attempt}/${delays.length}); retrying in ${(waitMs / 1000).toFixed(1)}s...`
+      );
+      await sleep(waitMs);
+    }
+  }
+}
+
+/**
+ * Fetches multiple tabs in a SINGLE Google Sheets values.batchGet request (counts as 1 read request
+ * against Google's 60 reads/min/user quota instead of N separate requests).
+ */
+export async function readTabs(
+  tabs: readonly string[],
+  opts: { retry?: boolean } = {}
+): Promise<Record<string, unknown[][]>> {
+  const out: Record<string, unknown[][]> = {};
+  if (!tabs.length) return out;
+  const doCall = async () =>
+    api.spreadsheets.values.batchGet({
       spreadsheetId,
-      range: `${tab}!A2:Z`,
+      ranges: tabs.map((t) => `${t}!A2:Z`),
       valueRenderOption: 'UNFORMATTED_VALUE',
-    })
-  ).data.values ?? [];
+    });
+  const res =
+    opts.retry === false
+      ? await doCall()
+      : await withSheetsRetry(`batchGet(${tabs.join(',')})`, doCall);
+  const valueRanges = res.data.valueRanges ?? [];
+  tabs.forEach((tab, i) => {
+    out[tab] = valueRanges[i]?.values ?? [];
+  });
+  return out;
+}
+
+const read = async (tab: string) => (await readTabs([tab]))[tab] ?? [];
 
 /** Raw rows of a tab (header row excluded). Used by the pinned-message tracker. */
 export const readTab = read;
@@ -187,18 +256,22 @@ export const readTab = read;
  */
 export async function replaceRows(tab: string, rows: unknown[][], prevCount: number) {
   if (rows.length) {
-    await api.spreadsheets.values.update({
-      spreadsheetId,
-      range: `${tab}!A2`,
-      valueInputOption: 'RAW',
-      requestBody: { values: rows },
-    });
+    await withSheetsRetry(`update(${tab})`, () =>
+      api.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${tab}!A2`,
+        valueInputOption: 'RAW',
+        requestBody: { values: rows },
+      })
+    );
   }
   if (prevCount > rows.length) {
-    await api.spreadsheets.values.clear({
-      spreadsheetId,
-      range: `${tab}!A${rows.length + 2}:Z${prevCount + 1}`,
-    });
+    await withSheetsRetry(`clear(${tab})`, () =>
+      api.spreadsheets.values.clear({
+        spreadsheetId,
+        range: `${tab}!A${rows.length + 2}:Z${prevCount + 1}`,
+      })
+    );
   }
 }
 
@@ -212,13 +285,14 @@ let state = {
 
 export const snapshot = () => state;
 
-export async function refresh() {
-  const [u, a, e, p] = await Promise.all([
-    read('units'),
-    read('archive_units'),
-    read('entries'),
-    read('escrow_plans'),
-  ]);
+export const CORE_TABS = ['units', 'archive_units', 'entries', 'escrow_plans'] as const;
+
+export async function refresh(prefetched?: Record<string, unknown[][]>) {
+  const data = prefetched ?? (await readTabs(CORE_TABS));
+  const u = data.units ?? [];
+  const a = data.archive_units ?? [];
+  const e = data.entries ?? [];
+  const p = data.escrow_plans ?? [];
 
   const plans = new Map<string, Plan>();
   for (const r of p.filter((r) => str(r[0]) !== '')) {
@@ -321,13 +395,15 @@ const serial = <T>(fn: () => Promise<T>): Promise<T> => {
 export const runSerial = serial;
 
 const append = (tab: string, values: unknown[][]) =>
-  api.spreadsheets.values.append({
-    spreadsheetId,
-    range: `${tab}!A1`,
-    valueInputOption: 'RAW',
-    insertDataOption: 'INSERT_ROWS',
-    requestBody: { values },
-  });
+  withSheetsRetry(`append(${tab})`, () =>
+    api.spreadsheets.values.append({
+      spreadsheetId,
+      range: `${tab}!A1`,
+      valueInputOption: 'RAW',
+      insertDataOption: 'INSERT_ROWS',
+      requestBody: { values },
+    })
+  );
 
 export const appendRows = append;
 
@@ -385,14 +461,18 @@ const applyUnits = async (r: { units: Unit[]; archived?: Archived }) => {
   const rows = [...r.units]
     .sort((a, b) => natCompare(a.unit, b.unit))
     .map((u) => [u.unit, u.driver, u.createdAt, u.owner || '']);
-  await api.spreadsheets.values.clear({ spreadsheetId, range: 'units!A2:D' });
+  await withSheetsRetry('clear(units)', () =>
+    api.spreadsheets.values.clear({ spreadsheetId, range: 'units!A2:D' })
+  );
   if (rows.length) {
-    await api.spreadsheets.values.update({
-      spreadsheetId,
-      range: 'units!A2',
-      valueInputOption: 'RAW',
-      requestBody: { values: rows },
-    });
+    await withSheetsRetry('update(units)', () =>
+      api.spreadsheets.values.update({
+        spreadsheetId,
+        range: 'units!A2',
+        valueInputOption: 'RAW',
+        requestBody: { values: rows },
+      })
+    );
   }
 };
 
@@ -466,53 +546,70 @@ export const locked = <T>(
 
 /** Creates any missing tab (e.g. escrow_plans) so the owner does not have to add it by hand. */
 async function ensureTabs() {
-  const meta = await api.spreadsheets.get({ spreadsheetId, fields: 'sheets.properties.title' });
+  const meta = await withSheetsRetry('spreadsheets.get(tabs)', () =>
+    api.spreadsheets.get({ spreadsheetId, fields: 'sheets.properties.title' })
+  );
   const have = new Set((meta.data.sheets ?? []).map((x) => x.properties?.title));
   const missing = Object.keys(HEADERS).filter((t) => !have.has(t));
   if (missing.length) {
-    await api.spreadsheets.batchUpdate({
-      spreadsheetId,
-      requestBody: { requests: missing.map((title) => ({ addSheet: { properties: { title } } })) },
-    });
+    await withSheetsRetry('batchUpdate(addSheet)', () =>
+      api.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: { requests: missing.map((title) => ({ addSheet: { properties: { title } } })) },
+      })
+    );
     console.log(`Created missing sheet tab(s): ${missing.join(', ')}`);
   }
 }
 
 export async function ensureHeaders() {
   await ensureTabs();
-  for (const [tab, cols] of Object.entries(HEADERS)) {
-    const got = (
-      await api.spreadsheets.values.get({ spreadsheetId, range: `${tab}!A1:Z1` })
-    ).data.values?.[0] ?? [];
+  const entries = Object.entries(HEADERS);
+  // Fetch all tab header rows in ONE batchGet call (1 read request instead of 11)
+  const res = await withSheetsRetry('batchGet(headers)', () =>
+    api.spreadsheets.values.batchGet({
+      spreadsheetId,
+      ranges: entries.map(([tab]) => `${tab}!A1:Z1`),
+    })
+  );
+  const valueRanges = res.data.valueRanges ?? [];
+
+  for (let idx = 0; idx < entries.length; idx++) {
+    const [tab, cols] = entries[idx];
+    const got = valueRanges[idx]?.values?.[0] ?? [];
     if (!got.length) {
-      await api.spreadsheets.values.update({
-        spreadsheetId,
-        range: `${tab}!A1`,
-        valueInputOption: 'RAW',
-        requestBody: { values: [cols] },
-      });
-    } else {
-      // Check if existing headers match canonical headers
-      const mismatch = cols.some((c, i) => got[i] !== c);
-      if (mismatch) {
-        // Self-heal: clear row 1 and write canonical headers, keeping all data rows 2+ safe
-        await api.spreadsheets.values.clear({ spreadsheetId, range: `${tab}!1:1` });
-        await api.spreadsheets.values.update({
+      await withSheetsRetry(`updateHeader(${tab})`, () =>
+        api.spreadsheets.values.update({
           spreadsheetId,
           range: `${tab}!A1`,
           valueInputOption: 'RAW',
           requestBody: { values: [cols] },
-        });
-        console.log(`Self-healed header row for tab "${tab}" to canonical schema.`);
-      } else if (got.length < cols.length) {
-        await api.spreadsheets.values.update({
+        })
+      );
+    } else if (got.length < cols.length && got.every((v, i) => v === cols[i])) {
+      await withSheetsRetry(`updateHeader(${tab})`, () =>
+        api.spreadsheets.values.update({
           spreadsheetId,
           range: `${tab}!A1`,
           valueInputOption: 'RAW',
           requestBody: { values: [cols] },
-        });
-        console.log(`Updated header row for tab "${tab}" with new columns: ${cols.slice(got.length).join(', ')}`);
-      }
+        })
+      );
+      console.log(`Updated header row for tab "${tab}" with new columns: ${cols.slice(got.length).join(', ')}`);
+    } else if (cols.some((c, i) => got[i] !== c)) {
+      // Self-heal: clear row 1 and write canonical headers, keeping all data rows 2+ safe
+      await withSheetsRetry(`clearHeader(${tab})`, () =>
+        api.spreadsheets.values.clear({ spreadsheetId, range: `${tab}!1:1` })
+      );
+      await withSheetsRetry(`updateHeader(${tab})`, () =>
+        api.spreadsheets.values.update({
+          spreadsheetId,
+          range: `${tab}!A1`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [cols] },
+        })
+      );
+      console.log(`Self-healed header row for tab "${tab}" to canonical schema.`);
     }
   }
 }
