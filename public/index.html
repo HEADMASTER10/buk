@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FleetOps · Corporate Operations Hub</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%232347d1%27/%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%277%27 fill=%27%23ffffff%27/%3E%3C/svg%3E">
+<title>BUK</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%232347d1%27/%3E%3Ctext x=%2716%27 y=%2723%27 text-anchor=%27middle%27 fill=%27%23ffffff%27 font-family=%27Arial,sans-serif%27 font-size=%2720%27 font-weight=%27900%27 font-style=%27italic%27%3EB%3C/text%3E%3C/svg%3E">
 <script>try{var _t=localStorage.getItem('fleetops_theme');if(_t==='dark'||_t==='light')document.documentElement.dataset.theme=_t;}catch(e){}</script>
 <link rel="stylesheet" href="/offdays.css">
 <style>
@@ -28,6 +28,9 @@
   --badbg: rgba(220, 38, 38, 0.1);
   --pur: #742bd6;
   --purbg: #f2ecff;
+  --btn-bg: #ffffff;
+  --btn-hover-border: #b8c6dc;
+  --pri-ink: #ffffff;
   --radius: 12px;
   --shadow: 0 8px 28px rgba(15, 35, 66, 0.08);
   color-scheme: light;
@@ -53,6 +56,9 @@ html[data-theme="dark"] {
   --badbg: rgba(240, 106, 98, 0.14);
   --pur: #b69af7;
   --purbg: rgba(182, 154, 247, 0.14);
+  --btn-bg: #161f2c;
+  --btn-hover-border: #3a4f6b;
+  --pri-ink: #06101d;
   --shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
   color-scheme: dark;
 }
@@ -60,15 +66,16 @@ html[data-theme="dark"] {
 html[data-theme="dark"] .app-sidebar { background: #0c1118; }
 html[data-theme="dark"] .topbar { background: rgba(9, 13, 18, 0.88); }
 html[data-theme="dark"] #login { background: radial-gradient(circle at 50% 0%, #141e2c 0%, var(--bg) 65%); }
-html[data-theme="dark"] button, html[data-theme="dark"] a.btn { background: var(--s2); }
-html[data-theme="dark"] button:hover, html[data-theme="dark"] a.btn:hover { background: var(--s3); border-color: #32435b; }
-html[data-theme="dark"] button.pri, html[data-theme="dark"] a.btn.pri,
-html[data-theme="dark"] .subpage-btn.active, html[data-theme="dark"] .view-toggle button.active { color: #06101d; }
+html[data-theme="dark"] .subpage-btn.active,
+html[data-theme="dark"] .view-toggle button.active { color: #06101d; }
 html[data-theme="dark"] .diff-line.removed, html[data-theme="dark"] .pt-diff-mini.removed { background: rgba(240, 106, 98, 0.12); color: #f69b95; }
 html[data-theme="dark"] .diff-line.added, html[data-theme="dark"] .pt-diff-mini.added { background: rgba(56, 193, 130, 0.12); color: #7ee2b0; }
 html[data-theme="dark"] .tg-pill:hover { border-color: #32435b; }
 html[data-theme="dark"] .card { box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22); }
 html[data-theme="dark"] .tglog-panel { box-shadow: 0 16px 44px rgba(0, 0, 0, 0.55); }
+.buk-logo { display: block; height: 26px; width: auto; fill: #2347d1; }
+.buk-logo.lg { height: 34px; }
+html[data-theme="dark"] .buk-logo { fill: #ffffff; }
 
 * { box-sizing: border-box; }
 body {
@@ -522,21 +529,21 @@ button, a.btn {
   gap: 6px;
   text-decoration: none;
   color: var(--ink);
-  background: var(--s1);
+  background: var(--btn-bg);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 8px 12px;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
-button:hover, a.btn:hover { background: var(--s3); border-color: #b8c6dc; }
+button:hover, a.btn:hover { background: var(--s3); border-color: var(--btn-hover-border); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 button.pri, a.btn.pri {
   background: var(--acc);
   border-color: var(--acc);
-  color: #ffffff;
+  color: var(--pri-ink);
   font-weight: 600;
 }
-button.pri:hover, a.btn.pri:hover { background: var(--acc-hover); border-color: var(--acc-hover); }
+button.pri:hover, a.btn.pri:hover { background: var(--acc-hover); border-color: var(--acc-hover); color: var(--pri-ink); }
 button.danger, a.btn.danger {
   background: var(--badbg);
   border-color: rgba(240, 106, 98, 0.35);
@@ -1878,8 +1885,15 @@ dialog.wide { width: min(680px, 94vw); max-height: 92vh; overflow: auto; }
 <div id="login" hidden>
   <form id="lf" class="login-card">
     <div class="login-header">
-      <div class="brand"><span class="brand-dot"></span><span>FleetOps Hub</span></div>
-      <p class="mut" style="margin:4px 0 0">Sign in to manage dispatch ledger &amp; driver payouts</p>
+      <div class="brand">
+        <svg class="buk-logo lg" viewBox="0 0 130 36" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="BUK Transportation">
+          <g transform="translate(4,0) skewX(-11)">
+            <text x="65" y="24" text-anchor="middle" textLength="104" lengthAdjust="spacingAndGlyphs" font-family="Inter, 'Arial Black', Arial, sans-serif" font-size="27" font-weight="900">BUK</text>
+            <text x="65" y="34" text-anchor="middle" textLength="104" lengthAdjust="spacingAndGlyphs" font-family="Inter, Arial, sans-serif" font-size="8.2" font-weight="800">TRANSPORTATION</text>
+          </g>
+        </svg>
+      </div>
+      <p class="mut" style="margin:6px 0 0">Sign in to BUK workspace</p>
     </div>
     <label>Username
       <input name="user" autocomplete="username" placeholder="Enter your username" required autofocus>
@@ -1897,9 +1911,13 @@ dialog.wide { width: min(680px, 94vw); max-height: 92vh; overflow: auto; }
     <div id="sbBackdrop" class="sb-backdrop"></div>
     <nav id="sidebar" class="app-sidebar" aria-label="Sidebar navigation">
       <div class="sb-top">
-        <a href="#/" class="sb-brand">
-          <span class="brand-dot"></span>
-          <span>FleetOps</span>
+        <a href="#/" class="sb-brand" title="BUK Transportation">
+          <svg class="buk-logo" viewBox="0 0 130 36" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="BUK Transportation">
+            <g transform="translate(4,0) skewX(-11)">
+              <text x="65" y="24" text-anchor="middle" textLength="104" lengthAdjust="spacingAndGlyphs" font-family="Inter, 'Arial Black', Arial, sans-serif" font-size="27" font-weight="900">BUK</text>
+              <text x="65" y="34" text-anchor="middle" textLength="104" lengthAdjust="spacingAndGlyphs" font-family="Inter, Arial, sans-serif" font-size="8.2" font-weight="800">TRANSPORTATION</text>
+            </g>
+          </svg>
         </a>
         <button type="button" id="sbCollapse" class="sb-icon-btn" title="Collapse sidebar">«</button>
       </div>

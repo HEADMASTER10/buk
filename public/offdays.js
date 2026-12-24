@@ -1953,7 +1953,12 @@
   function renderTrucks(container, data) {
     const f = state.trucksFilter;
     const q = f.q.trim().toLowerCase();
-    let list = data.trucks.filter((t) => !q || `${t.unit} ${t.driver}`.toLowerCase().includes(q));
+    // Only show trucks that were active or had a record inside this calendar month (excludes cross-month week overlap bleed)
+    let list = (data.trucks || []).filter(
+      (t) =>
+        (t.cells || []).some((c) => c.active || Boolean(c.party)) &&
+        (!q || `${t.unit} ${t.driver}`.toLowerCase().includes(q))
+    );
     if (f.sortBy === 'lost') {
       list = [...list].sort((a, b) => b.totalLost - a.totalLost || a.unit.localeCompare(b.unit, undefined, { numeric: true }));
     }
@@ -2239,9 +2244,10 @@
             <input type="text" id="odRemReason" placeholder="e.g. Added by mistake">
           </label>
           <label class="od-switch">
-            <input type="checkbox" id="odRemVoidIncs">
+            <input type="checkbox" id="odRemVoidIncs" checked>
             <span>Also void all off-day logs for Unit ${esc(truck.unit)}</span>
           </label>
+          <div class="mut" style="font-size:12px">Use <strong>Terminate Driver</strong> instead if you want to keep previous weeks/months &amp; records.</div>
           <div style="display:flex;justify-content:flex-end;gap:8px">
             <button type="button" class="danger" id="odRemSubmit">Delete Permanently</button>
           </div>

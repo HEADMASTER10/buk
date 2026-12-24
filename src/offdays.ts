@@ -2864,15 +2864,26 @@ export async function removeOrDeactivateOffdayTruck(params: {
         });
         voidedIncidents++;
       } else if (inc.ongoing) {
-        const closeAt = lastActiveDate >= inc.startDate ? lastActiveDate : inc.startDate;
-        toAppend.push({
-          ...inc,
-          endDate: closeAt,
-          ongoing: false,
-          version: inc.version + 1,
-          savedAt: now,
-        });
-        closedIncidents++;
+        if (lastActiveDate >= inc.startDate) {
+          toAppend.push({
+            ...inc,
+            endDate: lastActiveDate,
+            ongoing: false,
+            version: inc.version + 1,
+            savedAt: now,
+          });
+          closedIncidents++;
+        } else {
+          // Ongoing entry started on or after leaveDate: void so the truck doesn't stay visible after leaving
+          toAppend.push({
+            ...inc,
+            version: inc.version + 1,
+            savedAt: now,
+            voided: true,
+            voidReason: clean(params.reason, 200) || `Truck removed on ${addDays(lastActiveDate, 1)}`,
+          });
+          voidedIncidents++;
+        }
       }
     }
 

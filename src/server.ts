@@ -383,8 +383,10 @@ app.patch(
 app.delete(
   '/api/units/:unit',
   h(async (req, res) => {
+    const unit = req.params.unit;
+    const actor = me(res);
     await changeUnits((units) => {
-      const u = units.find((x) => x.unit === req.params.unit);
+      const u = units.find((x) => x.unit === unit);
       if (!u) throw new UserError('Unit not found', 404);
       if (hasHistory(u.unit)) {
         throw new UserError(
@@ -394,6 +396,18 @@ app.delete(
       }
       return { units: units.filter((x) => x !== u) };
     });
+    // Also remove from Off Days starting today while preserving any previous active days & records
+    try {
+      await removeOrDeactivateOffdayTruck({
+        unit,
+        mode: 'deactivate',
+        leaveDate: todayET(),
+        reason: 'Unit deleted from Units & Drivers',
+        actor,
+      });
+    } catch (odErr) {
+      console.warn('[OffDays] Could not update offdays status after unit delete:', odErr);
+    }
     res.json({ ok: true });
   })
 );

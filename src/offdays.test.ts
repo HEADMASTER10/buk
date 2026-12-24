@@ -234,6 +234,13 @@ describe('Off Days — Free Home Time, Splitting & Capacity', () => {
     assert.equal(res.weeks[3].capacity, 7);
     // Month total preserves Unit 102's 2 lost days
     assert.equal(res.current.offDays, 2);
+
+    // Cross-month boundary: driver leaves on Dec 1 -> active Nov 30, ZERO active days in Dec 1..31
+    const dec1Leave = applyTruckLeaveDate(fleet, '102', '2026-12-01');
+    assert.equal(activeTrucksOnDate(dec1Leave, '2026-11-30').has('102'), true);
+    assert.equal(activeTrucksOnDate(dec1Leave, '2026-12-01').has('102'), false);
+    const decCap = calcPeriodCapacity(dec1Leave, '2026-12-01', '2026-12-31', '2026-12-31');
+    assert.equal(decCap.activeUnits.has('102'), false);
   });
 
   it('computes capacity for elapsed days only and respects active_from / active_to dates', () => {
