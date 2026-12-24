@@ -1343,37 +1343,42 @@
     const selWeek = resolveSelectedWeek(d.weeks);
     const mf = state.weekMatrixFilter;
 
-    // Prepare per-truck data clipped to the selected Mon–Sun week
-    const allTrucks = (trucksData?.trucks || []).map((t) => {
-      const cellByDate = new Map();
-      let wkRawLost = 0;
-      let wkAdjLost = 0;
-      let wkOffCount = 0;
-      const wkIncs = t.weekIncidents || t.incidents || [];
-      const incById = new Map(wkIncs.map((inc) => [inc.id, inc]));
+    // Prepare per-truck data clipped to the selected Mon–Sun week (only trucks active or having records in this week)
+    const allTrucks = (trucksData?.trucks || [])
+      .map((t) => {
+        const cellByDate = new Map();
+        let wkRawLost = 0;
+        let wkAdjLost = 0;
+        let wkOffCount = 0;
+        let wkActiveDays = 0;
+        const wkIncs = t.weekIncidents || t.incidents || [];
+        const incById = new Map(wkIncs.map((inc) => [inc.id, inc]));
 
-      for (const c of t.weekCells || t.cells || []) {
-        if (selWeek && c.date >= selWeek.startDate && c.date <= selWeek.endDate) {
-          cellByDate.set(c.date, c);
-          if (c.party) {
-            const wgt = c.hoursLost ? c.hoursLost / 24 : 1;
-            wkRawLost += wgt;
-            if (!c.freeHome) wkAdjLost += wgt;
-            wkOffCount++;
+        for (const c of t.weekCells || t.cells || []) {
+          if (selWeek && c.date >= selWeek.startDate && c.date <= selWeek.endDate) {
+            cellByDate.set(c.date, c);
+            if (c.active) wkActiveDays++;
+            if (c.party) {
+              const wgt = c.hoursLost ? c.hoursLost / 24 : 1;
+              wkRawLost += wgt;
+              if (!c.freeHome) wkAdjLost += wgt;
+              wkOffCount++;
+            }
           }
         }
-      }
 
-      return {
-        ...t,
-        cellByDate,
-        incById,
-        wkIncs,
-        wkRawLost: Math.round(wkRawLost * 100) / 100,
-        wkAdjLost: Math.round(wkAdjLost * 100) / 100,
-        wkOffCount,
-      };
-    });
+        return {
+          ...t,
+          cellByDate,
+          incById,
+          wkIncs,
+          wkRawLost: Math.round(wkRawLost * 100) / 100,
+          wkAdjLost: Math.round(wkAdjLost * 100) / 100,
+          wkOffCount,
+          wkActiveDays,
+        };
+      })
+      .filter((t) => t.wkActiveDays > 0 || t.wkOffCount > 0);
 
     const affectedCount = allTrucks.filter((t) => t.wkOffCount > 0).length;
     const q = mf.q.trim().toLowerCase();
@@ -1529,9 +1534,10 @@
                       <tr class="od-wm-trk-row">
                         <td class="od-wm-sticky od-wm-trk-cell" tabindex="0" data-wm-open-trk="${esc(t.unit)}" title="Click to open Unit ${esc(t.unit)} timeline &amp; log">
                           <div class="od-trk-head-row">
-                            <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                            <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap">
                               <strong>Unit ${esc(t.unit)}</strong>
                               ${t.ongoing ? `<span class="pill warn" style="font-size:10px;padding:1px 6px">OFF</span>` : ''}
+                              ${t.leftDate ? `<span class="pill" style="font-size:10px;padding:1px 6px" title="Driver left ${esc(fmtDateShort(t.leftDate))} — removed from this date">Left ${esc(fmtDateShort(t.leftDate))}</span>` : ''}
                             </div>
                             <button type="button" class="od-trk-log-mini" data-wm-quick-log="${esc(t.unit)}" title="Log incident for Unit ${esc(t.unit)}">+ Log</button>
                           </div>
@@ -1550,14 +1556,18 @@
                               return `<td><button type="button" class="od-wm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col}"
                                 data-wm-inc-unit="${esc(t.unit)}" data-wm-inc-id="${esc(c.incidentId || '')}" data-wm-tip="${esc(tip)}">${esc(lbl)}</button></td>`;
                             }
+                            if (!c.active) {
+                              const inactiveTip =
+                                t.leftDate && day.date >= t.leftDate
+                                  ? `Unit ${esc(t.unit)} · ${esc(fmtWeekdayDate(day.date))}<br><span class="mut">Removed from ${esc(fmtDateShort(t.leftDate))} (driver left)</span>`
+                                  : `Unit ${esc(t.unit)} · ${esc(fmtWeekdayDate(day.date))}<br><span class="mut">Not in fleet on this date</span>`;
+                              return `<td><div class="od-wm-cell inactive" data-wm-tip="${esc(inactiveTip)}"></div></td>`;
+                            }
                             if (c.future) {
                               return `<td><div class="od-wm-cell future" title="Upcoming"></div></td>`;
                             }
-                            if (c.active) {
-                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><span class="mut">Running — click to log off-day starting here</span>`;
-                              return `<td><button type="button" class="od-wm-cell active-ok" data-wm-log-unit="${esc(t.unit)}" data-wm-log-date="${esc(day.date)}" data-wm-tip="${esc(tip)}">+</button></td>`;
-                            }
-                            return `<td><div class="od-wm-cell inactive" title="Inactive truck"></div></td>`;
+                            const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><span class="mut">Running — click to log off-day starting here</span>`;
+                            return `<td><button type="button" class="od-wm-cell active-ok" data-wm-log-unit="${esc(t.unit)}" data-wm-log-date="${esc(day.date)}" data-wm-tip="${esc(tip)}">+</button></td>`;
                           })
                           .join('')}
                         <td class="num" style="padding:6px 10px;white-space:nowrap;color:${t.wkRawLost > 0 ? 'var(--ink)' : 'var(--mut)'}">
@@ -1992,9 +2002,10 @@
                     <tr class="od-hm-row" tabindex="0" data-hm-unit="${esc(t.unit)}">
                       <td class="od-hm-sticky">
                         <div class="od-trk-head-row">
-                          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap">
                             <strong>Unit ${esc(t.unit)}</strong>
                             ${t.ongoing ? `<span class="pill warn" style="font-size:10px;padding:1px 6px">OFF</span>` : ''}
+                            ${t.leftDate ? `<span class="pill" style="font-size:10px;padding:1px 6px" title="Removed from ${esc(fmtDateShort(t.leftDate))}">Left ${esc(fmtDateShort(t.leftDate))}</span>` : ''}
                           </div>
                           <button type="button" class="od-trk-log-mini" data-hm-quick-log="${esc(t.unit)}" title="Log incident for Unit ${esc(t.unit)}">+ Log</button>
                         </div>
@@ -2009,7 +2020,14 @@
                               data-hm-tag-unit="${esc(t.unit)}" data-hm-tag-inc="${esc(c.incidentId || '')}"
                               data-cell-tip="${esc(`Unit ${t.unit} · ${fmtDateShort(c.date)} · ${c.party} (${c.reasonName})${c.freeHome ? ' · Free home day' : ''} — Click to read note`)}">${esc(lbl)}</button></td>`;
                           }
-                          const cls = c.future ? 'future' : c.active ? 'active-ok' : 'inactive';
+                          if (!c.active) {
+                            const tip =
+                              t.leftDate && c.date >= t.leftDate
+                                ? `Unit ${t.unit} · ${fmtDateShort(c.date)} · Removed (driver left ${fmtDateShort(t.leftDate)})`
+                                : `Unit ${t.unit} · ${fmtDateShort(c.date)} · Not in fleet`;
+                            return `<td><div class="od-hm-cell inactive" data-cell-tip="${esc(tip)}"></div></td>`;
+                          }
+                          const cls = c.future ? 'future' : 'active-ok';
                           return `<td><div class="od-hm-cell ${cls}"></div></td>`;
                         })
                         .join('')}
@@ -2145,42 +2163,66 @@
     document.getElementById('odDrClose2')?.addEventListener('click', closeDrawer);
   }
 
-  function openTruckTimelineDrawer(truck, ym, panelMode = null) {
+  function openTruckTimelineDrawer(truck, ym, panelMode = null, termAction = 'remove_from_date') {
     openDrawer('timeline', 540);
     const dr = document.getElementById('odDrawer');
     const today = state.bootstrap?.today || '';
     const hrReasons = (state.bootstrap?.reasons || []).filter((r) => r.party === 'HR/No driver' && r.active);
     const defaultHrReason = hrReasons.find((r) => r.id === 'hr_left')?.id || hrReasons[0]?.id || '';
+    const defaultLeaveDate = truck.leftDate || today;
+    const prevDayLabel = fmtDateShort(shiftDateYmd(defaultLeaveDate, -1));
 
     const terminatePanelHtml =
       panelMode === 'terminate'
         ? `
-        <div class="od-action-panel" style="border-color:var(--pur)">
+        <div class="od-action-panel" style="border-color:${termAction === 'hr_standing' ? 'var(--pur)' : 'var(--acc)'}">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <strong>Terminate Driver — Stand w/ HR Tag</strong>
+            <strong>Terminate Driver — Unit ${esc(truck.unit)}</strong>
             <button type="button" class="sm" id="odTlPanelCancel">Cancel</button>
           </div>
+          <label>After driver leaves
+            <select id="odTermAction">
+              <option value="remove_from_date" ${termAction !== 'hr_standing' ? 'selected' : ''}>Remove truck from date left (visible on previous days, all records kept)</option>
+              <option value="hr_standing" ${termAction === 'hr_standing' ? 'selected' : ''}>Keep truck standing with HR / No driver tag</option>
+            </select>
+          </label>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <label>Date standing starts
-              <input type="date" id="odTermDate" value="${esc(today)}">
+            <label>Date driver left
+              <input type="date" id="odTermDate" value="${esc(defaultLeaveDate)}">
             </label>
-            <label>HR Reason
-              <select id="odTermReason">
-                ${hrReasons
-                  .map((r) => `<option value="${esc(r.id)}" ${r.id === defaultHrReason ? 'selected' : ''}>${esc(r.name)}</option>`)
-                  .join('')}
-              </select>
-            </label>
+            ${
+              termAction === 'hr_standing'
+                ? `<label>HR Reason
+                    <select id="odTermReason">
+                      ${hrReasons
+                        .map((r) => `<option value="${esc(r.id)}" ${r.id === defaultHrReason ? 'selected' : ''}>${esc(r.name)}</option>`)
+                        .join('')}
+                    </select>
+                  </label>`
+                : `<label>Reason (optional)
+                    <input type="text" id="odTermReasonText" placeholder="e.g. Driver left / OO departed">
+                  </label>`
+            }
           </div>
-          <label>Note
-            <input type="text" id="odTermNote" value="${esc(truck.driver ? `Driver ${truck.driver} left — truck standing open` : 'Truck standing open (no driver)')}">
-          </label>
-          <label class="od-switch">
-            <input type="checkbox" id="odTermClearDrv" checked>
-            <span>Set driver to "No Driver (HR)" in Units</span>
-          </label>
+          ${
+            termAction === 'hr_standing'
+              ? `<label>Note
+                  <input type="text" id="odTermNote" value="${esc(truck.driver ? `Driver ${truck.driver} left — truck standing open` : 'Truck standing open (no driver)')}">
+                </label>
+                <label class="od-switch">
+                  <input type="checkbox" id="odTermClearDrv" checked>
+                  <span>Set driver to "No Driver (HR)" in Units</span>
+                </label>`
+              : `<div class="od-preview-bar" id="odTermPreview">
+                  Unit ${esc(truck.unit)} stays visible through ${esc(prevDayLabel)} with all records kept, and is removed starting ${esc(fmtDateShort(defaultLeaveDate))}.
+                </div>`
+          }
           <div style="display:flex;justify-content:flex-end;gap:8px">
-            <button type="button" class="pri" id="odTermSubmit" style="background:var(--pur);border-color:var(--pur);color:#ffffff">Mark Standing w/ HR Tag</button>
+            ${
+              termAction === 'hr_standing'
+                ? `<button type="button" class="pri" id="odTermSubmit" style="background:var(--pur);border-color:var(--pur);color:#ffffff">Mark Standing w/ HR Tag</button>`
+                : `<button type="button" class="pri" id="odTermSubmit">Terminate &amp; Remove from Date</button>`
+            }
           </div>
         </div>`
         : '';
@@ -2190,29 +2232,18 @@
         ? `
         <div class="od-action-panel" style="border-color:var(--bad)">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <strong>Remove / Delete Truck (OO / Leaving)</strong>
+            <strong>Delete Truck Permanently — Unit ${esc(truck.unit)}</strong>
             <button type="button" class="sm" id="odTlPanelCancel">Cancel</button>
           </div>
-          <label>Action
-            <select id="odRemMode">
-              <option value="deactivate">End OO / Leaving truck (stops future tracking, keeps past history)</option>
-              <option value="delete">Delete truck permanently from Off Days fleet</option>
-            </select>
+          <label>Reason (optional)
+            <input type="text" id="odRemReason" placeholder="e.g. Added by mistake">
           </label>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <label>Last active date
-              <input type="date" id="odRemDate" value="${esc(today)}">
-            </label>
-            <label>Reason (optional)
-              <input type="text" id="odRemReason" placeholder="e.g. OO left company">
-            </label>
-          </div>
-          <label class="od-switch" id="odRemVoidWrap" hidden>
+          <label class="od-switch">
             <input type="checkbox" id="odRemVoidIncs">
             <span>Also void all off-day logs for Unit ${esc(truck.unit)}</span>
           </label>
           <div style="display:flex;justify-content:flex-end;gap:8px">
-            <button type="button" class="danger" id="odRemSubmit">Confirm Remove</button>
+            <button type="button" class="danger" id="odRemSubmit">Delete Permanently</button>
           </div>
         </div>`
         : '';
@@ -2221,7 +2252,10 @@
       <div class="od-drawer-head">
         <div>
           <h2>Unit ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
-          <div class="mut" style="font-size:12.5px">${esc(monthLabel(ym))} · ${esc(fmtDays(truck.totalLost))} total (${esc(fmtDays(truck.adjustedLost))} billable) · ${truck.activeDays} active days</div>
+          <div class="mut" style="font-size:12.5px">
+            ${esc(monthLabel(ym))} · ${esc(fmtDays(truck.totalLost))} total (${esc(fmtDays(truck.adjustedLost))} billable) · ${truck.activeDays} active days
+            ${truck.leftDate ? ` · <strong>Left ${esc(fmtDateShort(truck.leftDate))}</strong>` : ''}
+          </div>
         </div>
         <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
       </div>
@@ -2229,8 +2263,9 @@
         <div class="od-trk-actions-bar">
           <span class="mut" style="font-size:12px;font-weight:600">Driver / Truck Status</span>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="sm" id="odTlBtnTerm" style="border-color:var(--pur);color:var(--pur)">Terminate Driver (HR)</button>
-            <button type="button" class="sm danger" id="odTlBtnRemove">Delete / Remove Truck</button>
+            ${truck.leftDate ? `<button type="button" class="sm" id="odTlBtnReactivate" style="border-color:var(--ok);color:var(--ok)">Reactivate</button>` : ''}
+            <button type="button" class="sm" id="odTlBtnTerm" style="border-color:var(--pur);color:var(--pur)">Terminate Driver</button>
+            <button type="button" class="sm danger" id="odTlBtnRemove">Delete Truck</button>
           </div>
         </div>
         ${terminatePanelHtml}
@@ -2277,27 +2312,21 @@
       openLogDrawer(null, { unit: truck.unit, driver: truck.driver });
     });
     document.getElementById('odTlBtnTerm')?.addEventListener('click', () => {
-      openTruckTimelineDrawer(truck, ym, panelMode === 'terminate' ? null : 'terminate');
+      openTruckTimelineDrawer(truck, ym, panelMode === 'terminate' ? null : 'terminate', termAction);
     });
     document.getElementById('odTlBtnRemove')?.addEventListener('click', () => {
-      openTruckTimelineDrawer(truck, ym, panelMode === 'remove' ? null : 'remove');
+      openTruckTimelineDrawer(truck, ym, panelMode === 'remove' ? null : 'remove', termAction);
     });
     document.getElementById('odTlPanelCancel')?.addEventListener('click', () => {
-      openTruckTimelineDrawer(truck, ym, null);
+      openTruckTimelineDrawer(truck, ym, null, termAction);
     });
 
-    document.getElementById('odTermSubmit')?.addEventListener('click', async (ev) => {
+    document.getElementById('odTlBtnReactivate')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true;
       try {
-        await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/terminate-driver`, 'POST', {
-          startDate: document.getElementById('odTermDate')?.value || today,
-          reasonId: document.getElementById('odTermReason')?.value || defaultHrReason,
-          note: document.getElementById('odTermNote')?.value || '',
-          driverName: truck.driver || '',
-          clearDriver: Boolean(document.getElementById('odTermClearDrv')?.checked),
-        });
-        toast(`Unit ${truck.unit} marked standing with HR / No driver tag`);
+        await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/reactivate`, 'POST', { activeFrom: today });
+        toast(`Unit ${truck.unit} reactivated in Off Days`);
         closeDrawer();
         await loadBootstrap(true);
         host().refreshBadges();
@@ -2308,26 +2337,61 @@
       }
     });
 
-    const remModeSel = document.getElementById('odRemMode');
-    if (remModeSel) {
-      remModeSel.addEventListener('change', () => {
-        const vw = document.getElementById('odRemVoidWrap');
-        if (vw) vw.hidden = remModeSel.value !== 'delete';
-      });
-    }
+    document.getElementById('odTermAction')?.addEventListener('change', (e) => {
+      openTruckTimelineDrawer(truck, ym, 'terminate', e.target.value);
+    });
+
+    document.getElementById('odTermDate')?.addEventListener('change', (e) => {
+      const pv = document.getElementById('odTermPreview');
+      const dt = e.target.value;
+      if (pv && dt) {
+        pv.textContent = `Unit ${truck.unit} stays visible through ${fmtDateShort(shiftDateYmd(dt, -1))} with all records kept, and is removed starting ${fmtDateShort(dt)}.`;
+      }
+    });
+
+    document.getElementById('odTermSubmit')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const chosenAction = document.getElementById('odTermAction')?.value || termAction;
+      const leaveDate = document.getElementById('odTermDate')?.value || today;
+      btn.disabled = true;
+      try {
+        if (chosenAction === 'hr_standing') {
+          await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/terminate-driver`, 'POST', {
+            startDate: leaveDate,
+            reasonId: document.getElementById('odTermReason')?.value || defaultHrReason,
+            note: document.getElementById('odTermNote')?.value || '',
+            driverName: truck.driver || '',
+            clearDriver: Boolean(document.getElementById('odTermClearDrv')?.checked),
+          });
+          toast(`Unit ${truck.unit} marked standing with HR / No driver tag`);
+        } else {
+          await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/remove`, 'POST', {
+            mode: 'deactivate',
+            leaveDate,
+            reason: document.getElementById('odTermReasonText')?.value || '',
+          });
+          toast(`Unit ${truck.unit} removed from ${fmtDateShort(leaveDate)} (previous days & all records kept)`);
+        }
+        closeDrawer();
+        await loadBootstrap(true);
+        host().refreshBadges();
+        await renderCurrentTabContent();
+      } catch (err) {
+        toast(err.message, 'bad');
+        btn.disabled = false;
+      }
+    });
 
     document.getElementById('odRemSubmit')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
-      const mode = document.getElementById('odRemMode')?.value === 'delete' ? 'delete' : 'deactivate';
       btn.disabled = true;
       try {
         await api(`/offdays/fleet/${encodeURIComponent(truck.unit)}/remove`, 'POST', {
-          mode,
-          endDate: document.getElementById('odRemDate')?.value || today,
+          mode: 'delete',
           reason: document.getElementById('odRemReason')?.value || '',
           voidIncidents: Boolean(document.getElementById('odRemVoidIncs')?.checked),
         });
-        toast(mode === 'delete' ? `Unit ${truck.unit} deleted from Off Days` : `Unit ${truck.unit} ended in Off Days`);
+        toast(`Unit ${truck.unit} deleted from Off Days`);
         closeDrawer();
         await loadBootstrap(true);
         host().refreshBadges();

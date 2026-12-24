@@ -408,13 +408,17 @@ app.post(
     const priorDriver = snapshot().units.find((x) => x.unit === unit)?.driver ?? '';
     const out = await terminateUnit(unit, reason, req.body.damages, actor);
 
-    // Sync Off Days fleet status: keep truck standing with HR/No driver tag OR deactivate leaving OO truck
+    // Sync Off Days fleet status: remove truck from leaveDate (visible on previous days, all records kept) OR keep standing with HR tag
     const offdaysAction = req.body.offdaysAction === 'hr_standing' ? 'hr_standing' : 'deactivate';
+    const leaveDate =
+      typeof req.body.leaveDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.leaveDate.trim())
+        ? req.body.leaveDate.trim()
+        : todayET();
     try {
       if (offdaysAction === 'hr_standing') {
         await markTruckStandingHR({
           unit,
-          startDate: todayET(),
+          startDate: leaveDate,
           reasonId: 'hr_left',
           note: reason ? `Driver ${priorDriver} terminated (${reason}) — truck standing open` : undefined,
           driverName: priorDriver,
@@ -424,7 +428,7 @@ app.post(
         await removeOrDeactivateOffdayTruck({
           unit,
           mode: 'deactivate',
-          endDate: todayET(),
+          leaveDate,
           reason,
           actor,
         });
@@ -433,7 +437,7 @@ app.post(
       console.warn('[OffDays] Could not auto-update offdays status after unit termination:', odErr);
     }
 
-    res.json({ ok: true, ...out, offdaysAction });
+    res.json({ ok: true, ...out, offdaysAction, leaveDate });
   })
 );
 

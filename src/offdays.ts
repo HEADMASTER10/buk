@@ -401,6 +401,45 @@ export function activeTrucksOnDate(fleet: OffdayFleetRow[], date: string): Set<s
   return out;
 }
 
+/**
+ * Removes a truck starting ON `leaveDate` (the day the driver left) so it stays active & visible
+ * on all previous days (`<= leaveDate - 1`) and is excluded from `leaveDate` onward.
+ * Drops rows whose activeFrom >= leaveDate so activeFrom <= activeTo always holds.
+ */
+export function applyTruckLeaveDate(
+  fleet: OffdayFleetRow[],
+  unit: string,
+  leaveDate: string,
+  fallbackActiveFrom?: string
+): OffdayFleetRow[] {
+  const lastActive = addDays(leaveDate, -1);
+  let matched = false;
+  const out: OffdayFleetRow[] = [];
+
+  for (const f of fleet) {
+    if (f.unit !== unit) {
+      out.push({ ...f });
+      continue;
+    }
+    matched = true;
+    if (f.activeFrom > lastActive) {
+      // Never active on any day before the driver left — omit row cleanly
+      continue;
+    }
+    if (f.activeTo && f.activeTo <= lastActive) {
+      out.push({ ...f });
+    } else {
+      out.push({ ...f, activeTo: lastActive });
+    }
+  }
+
+  if (!matched && fallbackActiveFrom && isYmd(fallbackActiveFrom) && fallbackActiveFrom <= lastActive) {
+    out.push({ unit, activeFrom: fallbackActiveFrom, activeTo: lastActive });
+  }
+
+  return out;
+}
+
 /** Capacity = sum of active truck-days in [startDate, min(endDate, today)], elapsed days only. */
 export function calcPeriodCapacity(
   fleet: OffdayFleetRow[],
@@ -2598,8 +2637,15 @@ export async function initOffdays(): Promise<void> {
         if (seen.has(a.unit)) continue;
         seen.add(a.unit);
         const created = a.createdAt && isYmd(a.createdAt.slice(0, 10)) ? a.createdAt.slice(0, 10) : defaultFrom;
-        const ended = a.terminatedAt && isYmd(a.terminatedAt.slice(0, 10)) ? a.terminatedAt.slice(0, 10) : '';
-        seededFleet.push({ unit: a.unit, activeFrom: created, activeTo: ended });
+        const termDate = a.terminatedAt && isYmd(a.terminatedAt.slice(0, 10)) ? a.terminatedAt.slice(0, 10) : '';
+        if (termDate) {
+          const lastActive = addDays(termDate, -1);
+          if (lastActive >= created) {
+            seededFleet.push({ unit: a.unit, activeFrom: created, activeTo: lastActive });
+          }
+        } else {
+          seededFleet.push({ unit: a.unit, activeFrom: created, activeTo: '' });
+        }
       }
       if (seededFleet.length) {
         seededFleet.sort((a, b) => natCompare(a.unit, b.unit));
@@ -2749,20 +2795,28 @@ export async function markTruckStandingHR(params: {
 }
 
 /**
- * Deactivates (sets activeTo for OO/leaving trucks, preserving past history) or deletes a truck from Off Days.
+ * Deactivates a truck from `leaveDate` (the day the driver left — stays active/visible on all previous
+ * days `<= leaveDate - 1` and keeps all historical records) or deletes a truck from Off Days.
  */
 export async function removeOrDeactivateOffdayTruck(params: {
   unit: string;
   mode: 'deactivate' | 'delete';
+  leaveDate?: string;
   endDate?: string;
   reason?: string;
   voidIncidents?: boolean;
   actor: string;
-}): Promise<{ removedFleetRows: number; closedIncidents: number; voidedIncidents: number }> {
+}): Promise<{ removedFleetRows: number; closedIncidents: number; voidedIncidents: number; lastActiveDate: string }> {
   const unit = normUnit(params.unit);
   if (!unit) throw new UserError('Invalid unit number');
   const today = todayET();
-  const endDate = params.endDate && isYmd(params.endDate) ? params.endDate : today;
+  const hasLeaveDate = Boolean(params.leaveDate && isYmd(params.leaveDate));
+  const leaveDate = hasLeaveDate ? params.leaveDate! : '';
+  const lastActiveDate = hasLeaveDate
+    ? addDays(leaveDate, -1)
+    : params.endDate && isYmd(params.endDate)
+    ? params.endDate
+    : addDays(today, -1);
   const sheets = await getSheets();
 
   return sheets.runSerial(async () => {
@@ -2776,11 +2830,24 @@ export async function removeOrDeactivateOffdayTruck(params: {
       removedFleetRows = odState.fleet.length - nextFleet.length;
       if (removedFleetRows > 0) await saveFleet(nextFleet);
     } else {
-      const nextFleet = odState.fleet.map((f) => {
-        if (f.unit !== unit) return f;
-        if (f.activeTo && f.activeTo <= endDate) return f;
-        return { ...f, activeTo: endDate >= f.activeFrom ? endDate : f.activeFrom };
-      });
+      const mainSnap = sheets.snapshot();
+      const mainRec =
+        mainSnap.units.find((u) => u.unit === unit) ?? mainSnap.archived.find((a) => a.unit === unit);
+      let fallbackFrom =
+        mainRec?.createdAt && isYmd(mainRec.createdAt.slice(0, 10)) ? mainRec.createdAt.slice(0, 10) : '';
+      // Also check earliest live incident on this unit so past days aren't lost if unit wasn't in offday_fleet yet
+      for (const inc of odState.latest.values()) {
+        if (inc.voided || inc.unit !== unit || !isYmd(inc.startDate)) continue;
+        if (!fallbackFrom || inc.startDate < fallbackFrom) fallbackFrom = inc.startDate;
+      }
+
+      const nextFleet = applyTruckLeaveDate(
+        odState.fleet,
+        unit,
+        addDays(lastActiveDate, 1),
+        fallbackFrom || undefined
+      );
+      removedFleetRows = Math.max(0, odState.fleet.length - nextFleet.length);
       await saveFleet(nextFleet);
     }
 
@@ -2797,7 +2864,7 @@ export async function removeOrDeactivateOffdayTruck(params: {
         });
         voidedIncidents++;
       } else if (inc.ongoing) {
-        const closeAt = endDate >= inc.startDate ? endDate : inc.startDate;
+        const closeAt = lastActiveDate >= inc.startDate ? lastActiveDate : inc.startDate;
         toAppend.push({
           ...inc,
           endDate: closeAt,
@@ -2810,7 +2877,34 @@ export async function removeOrDeactivateOffdayTruck(params: {
     }
 
     if (toAppend.length) await appendIncidents(toAppend);
-    return { removedFleetRows, closedIncidents, voidedIncidents };
+    return { removedFleetRows, closedIncidents, voidedIncidents, lastActiveDate };
+  });
+}
+
+/**
+ * Reactivates a previously deactivated truck in Off Days fleet (clears activeTo on latest row or adds row).
+ */
+export async function reactivateOffdayTruck(params: {
+  unit: string;
+  activeFrom?: string;
+}): Promise<OffdayFleetRow[]> {
+  const unit = normUnit(params.unit);
+  if (!unit) throw new UserError('Invalid unit number');
+  const today = todayET();
+  const fromDate = params.activeFrom && isYmd(params.activeFrom) ? params.activeFrom : today;
+  const sheets = await getSheets();
+
+  return sheets.runSerial(async () => {
+    const nextFleet = odState.fleet.map((f) => ({ ...f }));
+    const rows = nextFleet.filter((f) => f.unit === unit);
+    if (!rows.length) {
+      nextFleet.push({ unit, activeFrom: fromDate, activeTo: '' });
+    } else {
+      const latest = rows[rows.length - 1];
+      latest.activeTo = '';
+    }
+    await saveFleet(nextFleet);
+    return odState.fleet;
   });
 }
 
@@ -2862,6 +2956,7 @@ async function buildTruckCatalog() {
     if (cur) {
       cur.activeFrom = f.activeFrom;
       cur.activeTo = f.activeTo;
+      if (f.activeTo) cur.archived = true;
     } else {
       map.set(f.unit, {
         unit: f.unit,
@@ -3241,8 +3336,15 @@ export function registerOffdays(app: Express): void {
           if (have.has(a.unit)) continue;
           have.add(a.unit);
           const created = a.createdAt && isYmd(a.createdAt.slice(0, 10)) ? a.createdAt.slice(0, 10) : fallbackFrom;
-          const ended = a.terminatedAt && isYmd(a.terminatedAt.slice(0, 10)) ? a.terminatedAt.slice(0, 10) : '';
-          extra.push({ unit: a.unit, activeFrom: created, activeTo: ended });
+          const termDate = a.terminatedAt && isYmd(a.terminatedAt.slice(0, 10)) ? a.terminatedAt.slice(0, 10) : '';
+          if (termDate) {
+            const lastActive = addDays(termDate, -1);
+            if (lastActive >= created) {
+              extra.push({ unit: a.unit, activeFrom: created, activeTo: lastActive });
+            }
+          } else {
+            extra.push({ unit: a.unit, activeFrom: created, activeTo: '' });
+          }
         }
         if (extra.length) {
           await saveFleet([...odState.fleet, ...extra]);
@@ -3288,20 +3390,28 @@ export function registerOffdays(app: Express): void {
     })
   );
 
-  // Deactivate (OO leaving, keeps history) or delete truck from Off Days fleet
+  // Deactivate (removed from leaveDate, keeps previous days & all records) or delete truck from Off Days fleet
   app.post(
     '/api/offdays/fleet/:unit/remove',
     h(async (req, res) => {
       const unit = normUnit(req.params.unit);
       if (!unit) throw new UserError('Invalid unit number');
       const mode = req.body.mode === 'delete' ? 'delete' : 'deactivate';
-      const endDate = typeof req.body.endDate === 'string' && req.body.endDate.trim() ? req.body.endDate.trim() : todayET();
+      const leaveDate =
+        typeof req.body.leaveDate === 'string' && req.body.leaveDate.trim()
+          ? req.body.leaveDate.trim()
+          : undefined;
+      const endDate =
+        typeof req.body.endDate === 'string' && req.body.endDate.trim()
+          ? req.body.endDate.trim()
+          : undefined;
       const reason = typeof req.body.reason === 'string' ? req.body.reason : '';
       const voidIncidents = Boolean(req.body.voidIncidents);
 
       const out = await removeOrDeactivateOffdayTruck({
         unit,
         mode,
+        leaveDate: leaveDate ?? (endDate ? undefined : todayET()),
         endDate,
         reason,
         voidIncidents,
@@ -3309,6 +3419,21 @@ export function registerOffdays(app: Express): void {
       });
 
       res.json({ ok: true, ...out });
+    })
+  );
+
+  // Reactivate a previously deactivated truck in Off Days fleet
+  app.post(
+    '/api/offdays/fleet/:unit/reactivate',
+    h(async (req, res) => {
+      const unit = normUnit(req.params.unit);
+      if (!unit) throw new UserError('Invalid unit number');
+      const activeFrom =
+        typeof req.body.activeFrom === 'string' && req.body.activeFrom.trim()
+          ? req.body.activeFrom.trim()
+          : todayET();
+      const fleet = await reactivateOffdayTruck({ unit, activeFrom });
+      res.json({ ok: true, fleet });
     })
   );
 
@@ -3448,9 +3573,18 @@ export function registerOffdays(app: Express): void {
             .sort((a, b) => b.startDate.localeCompare(a.startDate))
             .map(mapInc);
 
+          const fleetRows = odState.fleet.filter((f) => f.unit === unit);
+          const latestFleet = fleetRows[fleetRows.length - 1];
+          const activeFrom = latestFleet?.activeFrom ?? '';
+          const activeTo = latestFleet?.activeTo ?? '';
+          const leftDate = activeTo && isYmd(activeTo) ? addDays(activeTo, 1) : '';
+
           return {
             unit,
             driver: driverByUnit.get(unit) || unitIncidents[0]?.driver || weekIncidents[0]?.driver || '',
+            activeFrom,
+            activeTo,
+            leftDate,
             activeDays,
             totalLost: r2(totalLost),
             adjustedLost: r2(adjustedLost),

@@ -4,6 +4,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   DEFAULT_REASONS,
+  activeTrucksOnDate,
+  applyTruckLeaveDate,
   buildOffdaysXlsx,
   calcMonthForecast,
   calcOlsSlope,
@@ -184,6 +186,54 @@ describe('Off Days — Free Home Time, Splitting & Capacity', () => {
       dec.reduce((a, s) => a + s.billableWeight, 0),
       0
     );
+  });
+
+  it('removes a truck starting on the day the driver left while keeping previous days active and all records intact', () => {
+    const fleet: OffdayFleetRow[] = [
+      { unit: '101', activeFrom: '2026-11-30', activeTo: '' },
+      { unit: '102', activeFrom: '2026-11-30', activeTo: '' },
+      { unit: '103', activeFrom: '2026-12-16', activeTo: '' },
+    ];
+    // Driver 102 leaves on Wed Dec 16 -> visible through Tue Dec 15, removed from Wed Dec 16 onward
+    const afterLeave = applyTruckLeaveDate(fleet, '102', '2026-12-16');
+    assert.equal(activeTrucksOnDate(afterLeave, '2026-12-15').has('102'), true);
+    assert.equal(activeTrucksOnDate(afterLeave, '2026-12-16').has('102'), false);
+    assert.equal(activeTrucksOnDate(afterLeave, '2026-12-21').has('102'), false);
+
+    // Driver 103 started Dec 16 and left Dec 16 -> never active on prior days, row dropped cleanly
+    const afterSameDay = applyTruckLeaveDate(afterLeave, '103', '2026-12-16');
+    assert.equal(afterSameDay.some((f) => f.unit === '103'), false);
+
+    // Past record on unit 102 (Dec 8–9) remains intact in analytics; Week 3 gets 2 active days, Week 4 gets 0
+    const incidents = [
+      makeIncident({
+        id: 'past-102',
+        unit: '102',
+        startDate: '2026-12-08',
+        endDate: '2026-12-09',
+        party: 'Shop/Truck',
+        reasonId: 'shp_engine',
+      }),
+    ];
+    const res = computeOffdaysAnalytics({
+      month: '2026-12',
+      today: '2026-12-27',
+      incidents,
+      fleet: afterSameDay,
+      reasons: REASONS,
+      freeHomeDaysPerMonth: 4,
+    });
+    // W1 (Nov 30–Dec 6): 101 & 102 both active all 7 days = 14 truck-days
+    assert.equal(res.weeks[0].capacity, 14);
+    // W2 (Dec 7–13): 14 truck-days, 2 lost days preserved from Unit 102
+    assert.equal(res.weeks[1].capacity, 14);
+    assert.equal(res.weeks[1].adjustedLostDays, 2);
+    // W3 (Dec 14–20): 101 active 7d + 102 active Mon–Tue 2d = 9 truck-days
+    assert.equal(res.weeks[2].capacity, 9);
+    // W4 (Dec 21–27): only 101 active 7d (102 removed) = 7 truck-days
+    assert.equal(res.weeks[3].capacity, 7);
+    // Month total preserves Unit 102's 2 lost days
+    assert.equal(res.current.offDays, 2);
   });
 
   it('computes capacity for elapsed days only and respects active_from / active_to dates', () => {

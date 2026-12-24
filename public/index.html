@@ -5110,16 +5110,22 @@ async function terminateDialog(u) {
     d.className = 'wide';
     let dm = [];
     const kv = (l, v, cls = '') => `<div class="kv ${cls}"><span>${l}</span><b>${numFmt(v)}</b></div>`;
+    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
     d.innerHTML = `<form id="tf" novalidate>
       <h3 style="margin:0">Terminate Unit ${esc(u)} · ${esc(p.driver)}</h3>
       <p class="mut">Money is settled first, then the unit moves to the Archive. Everything below lands in <b>${range(p.settlementWeek, plus6(p.settlementWeek))}</b> (next week).</p>
       <label>Termination reason<input id="tr" placeholder="e.g. Driver resigned" autocomplete="off"></label>
-      <label>Off Days Truck Status
-        <select id="tOdAction">
-          <option value="hr_standing">Company truck — keep standing with HR / No driver tag</option>
-          <option value="deactivate">Owner-Operator / truck leaving fleet — stop tracking in Off Days</option>
-        </select>
-      </label>
+      <div class="row" style="gap:10px;align-items:end">
+        <label class="grow">Off Days Truck Status
+          <select id="tOdAction">
+            <option value="deactivate">Remove truck from date left (visible on previous days, all records kept)</option>
+            <option value="hr_standing">Company truck — keep standing with HR / No driver tag</option>
+          </select>
+        </label>
+        <label style="width:165px">Date driver left
+          <input type="date" id="tOdDate" value="${todayStr}">
+        </label>
+      </div>
       <div class="tbox">
         <h4>Escrow</h4>
         ${p.plan ? kv('Total escrow', p.plan.totalCents) + kv('Already paid to driver', p.plan.paid) + kv('Already charged from escrow', p.plan.charged) + kv('Held now', p.heldCents, 'big') : '<span class="mut">No escrow plan for this unit.</span>'}
@@ -5189,7 +5195,8 @@ async function terminateDialog(u) {
       ev.target.disabled = true;
       try {
         const offdaysAction = $('#tOdAction')?.value || 'deactivate';
-        const r = await api(`/units/${encodeURIComponent(u)}/archive`, 'POST', { reason, damages, offdaysAction });
+        const leaveDate = $('#tOdDate')?.value || todayStr;
+        const r = await api(`/units/${encodeURIComponent(u)}/archive`, 'POST', { reason, damages, offdaysAction, leaveDate });
         d.close();
         resolve(r);
       } catch (e) {
