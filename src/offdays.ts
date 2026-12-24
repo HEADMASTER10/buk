@@ -116,6 +116,34 @@ export interface WeekDailyItem {
   future: boolean;
 }
 
+export interface WeekPredictionPoint {
+  date: string;
+  activeTrucks: number;
+  actualDowntimePct: number | null;
+  actualMa7: number | null;
+  actualLost: number | null;
+  forecastDowntimePct: number | null;
+  forecastLost: number | null;
+  forecastScheduledLost: number | null;
+  forecastOngoingLost: number | null;
+  forecastUnplannedLost: number | null;
+  momentumDowntimePct: number | null;
+  future: boolean;
+}
+
+export interface WeekPrediction {
+  mode: 'backtest' | 'live' | 'upcoming';
+  anchorDate: string;
+  slopePerDay: number | null;
+  actualUptimePct: number | null;
+  forecastUptimePct: number | null;
+  forecastRemainingUptimePct: number | null;
+  momentumUptimePct: number | null;
+  forecastErrorPct: number | null;
+  momentumErrorPct: number | null;
+  points: WeekPredictionPoint[];
+}
+
 export interface WeekMetrics {
   index: number;
   label: string;
@@ -138,6 +166,7 @@ export interface WeekMetrics {
   deltaUptimeVsPrior: number | null;
   byParty: Record<OffdayParty, number>;
   dailyBreakdown: WeekDailyItem[];
+  prediction: WeekPrediction;
   topCause: { party: OffdayParty; days: number } | null;
   biggestSingleLoss: {
     id: string;
@@ -150,6 +179,17 @@ export interface WeekMetrics {
   } | null;
   summary: string;
   copyReportText: string;
+}
+
+export interface MonthForecastDailyPoint {
+  date: string;
+  activeTrucks: number;
+  scheduledBillableLost: number;
+  ongoingBillableLost: number;
+  unplannedExpectedLost: number;
+  projectedLost: number;
+  projectedDowntimePct: number | null;
+  projectedUptimePct: number | null;
 }
 
 export interface MonthForecast {
@@ -168,6 +208,18 @@ export interface MonthForecast {
   lowUptimePct: number | null;
   highUptimePct: number | null;
   avgDailyLost: number | null;
+  remainingCapacity: number;
+  remainingProjectedLost: number | null;
+  remainingLowLost: number | null;
+  remainingHighLost: number | null;
+  remainingDowntimePct: number | null;
+  remainingUptimePct: number | null;
+  remainingLowUptimePct: number | null;
+  remainingHighUptimePct: number | null;
+  scheduledFutureBillableDays: number;
+  ongoingProjectedBillableDays: number;
+  unplannedExpectedDays: number;
+  dailyForecast: MonthForecastDailyPoint[];
 }
 
 export interface FixFirstItem {
@@ -206,6 +258,9 @@ export interface OverviewAnalytics {
     acceleration: number | null;
     direction: 'improving' | 'worsening' | 'steady' | 'insufficient';
     meaning: string;
+    projectedEomDowntimePct: number | null;
+    projectedEomUptimePct: number | null;
+    projectedEndDayDowntimePct: number | null;
   };
   forecast: MonthForecast;
   dailySeries: Array<{
@@ -216,6 +271,10 @@ export interface OverviewAnalytics {
     rawLost: number;
     downtimePct: number | null;
     ma7: number | null;
+    momentumPct: number | null;
+    scheduledLost: number | null;
+    ongoingLost: number | null;
+    unplannedLost: number | null;
     isForecast: boolean;
   }>;
   causes: Array<{
@@ -727,15 +786,37 @@ export function calcMomentumAndAccel(
   return { slopePerDay: roundedSlope, acceleration: accel, direction, meaning };
 }
 
+const ONGOING_SHORT_HORIZON_DAYS = 3;
+const LONG_HORIZON_PARTIES = new Set<OffdayParty>(['HR/No driver', 'Accident']);
+
 export function calcMonthForecast(
   ym: string,
   today: string,
   fleet: OffdayFleetRow[],
   dailyAdjLostByDate: Map<string, number>,
-  currentSummary: MonthSummaryRow
+  currentSummary: MonthSummaryRow,
+  opts?: {
+    incidents?: Iterable<OffdayIncident>;
+    freeHomeDaysPerMonth?: number;
+  }
 ): MonthForecast {
   const curYm = today.slice(0, 7);
   const totalDaysInMo = daysInMonth(ym);
+  const emptyRemaining = {
+    remainingCapacity: 0,
+    remainingProjectedLost: null as number | null,
+    remainingLowLost: null as number | null,
+    remainingHighLost: null as number | null,
+    remainingDowntimePct: null as number | null,
+    remainingUptimePct: null as number | null,
+    remainingLowUptimePct: null as number | null,
+    remainingHighUptimePct: null as number | null,
+    scheduledFutureBillableDays: 0,
+    ongoingProjectedBillableDays: 0,
+    unplannedExpectedDays: 0,
+    dailyForecast: [] as MonthForecastDailyPoint[],
+  };
+
   if (ym < curYm) {
     return {
       status: 'completed',
@@ -753,6 +834,7 @@ export function calcMonthForecast(
       lowUptimePct: currentSummary.availabilityPct,
       highUptimePct: currentSummary.availabilityPct,
       avgDailyLost: currentSummary.elapsedDays > 0 ? r2(currentSummary.offDays / currentSummary.elapsedDays) : null,
+      ...emptyRemaining,
     };
   }
   if (ym > curYm) {
@@ -772,6 +854,7 @@ export function calcMonthForecast(
       lowUptimePct: null,
       highUptimePct: null,
       avgDailyLost: null,
+      ...emptyRemaining,
     };
   }
 
@@ -794,29 +877,279 @@ export function calcMonthForecast(
       lowUptimePct: null,
       highUptimePct: null,
       avgDailyLost: null,
+      ...emptyRemaining,
     };
   }
 
-  // Last 7 elapsed days daily adjusted lost
-  const last7: number[] = [];
-  for (let i = 6; i >= 0; i--) {
-    const d = addDays(today, -i);
-    last7.push(dailyAdjLostByDate.get(d) ?? 0);
-  }
-  const avgDailyLost = last7.reduce((a, b) => a + b, 0) / last7.length;
-  const variance = last7.reduce((a, v) => a + (v - avgDailyLost) ** 2, 0) / last7.length;
-  const sdDailyLost = Math.sqrt(variance);
+  const mStart = monthStart(ym);
+  const mEnd = monthEnd(ym);
+  const freeHomeAllowance = Math.max(0, opts?.freeHomeDaysPerMonth ?? DEFAULT_FREE_HOME_DAYS);
 
-  const activeToday = activeTrucksOnDate(fleet, today).size;
-  const projectedCapacity = currentSummary.totalDays + activeToday * daysLeft;
+  // Baseline unplanned downtime rate from the last 7 COMPLETED days (today-7 .. today-1)
+  // so an unfinished `today` does not artificially pull the run-rate down.
+  const prior7Dates: string[] = [];
+  const recentRates: number[] = [];
+  for (let i = 7; i >= 1; i--) {
+    const d = addDays(today, -i);
+    prior7Dates.push(d);
+    const tr = activeTrucksOnDate(fleet, d).size;
+    if (tr > 0) {
+      const adj = dailyAdjLostByDate.get(d) ?? 0;
+      recentRates.push(Math.min(1, Math.max(0, adj / tr)));
+    }
+  }
+  const baseRate = recentRates.length
+    ? recentRates.reduce((a, b) => a + b, 0) / recentRates.length
+    : 0;
+  const rateVariance = recentRates.length
+    ? recentRates.reduce((a, v) => a + (v - baseRate) ** 2, 0) / recentRates.length
+    : 0;
+  const sdRate = Math.sqrt(rateVariance);
+
+  // Track elapsed billable & raw weight per (incidentId, date) in prior7Dates so carrying an
+  // already-long-running ongoing incident forward does not double-count it in the baseline rate.
+  const prior7Set = new Set(prior7Dates);
+  const incPriorBillable = new Map<string, Map<string, number>>();
+  const incPriorRaw = new Map<string, Map<string, number>>();
+
+  // Expand elapsed + known future (scheduled + carried-forward ongoing) slices within `ym`
+  // so the per-driver monthly free Home time allowance carries accurately across today -> month-end.
+  interface ForecastSlice {
+    date: string;
+    weight: number;
+    billableWeight: number;
+    kind: 'elapsed' | 'scheduled' | 'ongoing';
+    incident: OffdayIncident;
+  }
+
+  const monthSlices: ForecastSlice[] = [];
+  const scheduledUnitDayWeight = new Map<string, number>();
+
+  if (opts?.incidents) {
+    const incList = Array.from(opts.incidents);
+
+    // 1. Elapsed slices (in ym, <= today) + explicit future scheduled slices (in ym, > today)
+    for (const inc of incList) {
+      if (inc.voided || !isYmd(inc.startDate)) continue;
+      if (inc.hoursLost !== null) {
+        if (inc.startDate < mStart || inc.startDate > mEnd) continue;
+        const w = inc.hoursLost / 24;
+        const kind: ForecastSlice['kind'] = inc.startDate <= today ? 'elapsed' : 'scheduled';
+        monthSlices.push({ date: inc.startDate, weight: w, billableWeight: w, kind, incident: inc });
+        if (kind === 'scheduled') {
+          const uk = `${inc.unit}|${inc.startDate}`;
+          scheduledUnitDayWeight.set(uk, Math.min(1, (scheduledUnitDayWeight.get(uk) ?? 0) + w));
+        }
+        continue;
+      }
+
+      if (inc.ongoing) {
+        // Elapsed part of ongoing incident (<= today)
+        if (inc.startDate <= today) {
+          const sFrom = inc.startDate > mStart ? inc.startDate : mStart;
+          const sTo = today < mEnd ? today : mEnd;
+          for (let d = sFrom; d <= sTo; d = addDays(d, 1)) {
+            monthSlices.push({ date: d, weight: 1, billableWeight: 1, kind: 'elapsed', incident: inc });
+          }
+        }
+        continue;
+      }
+
+      // Non-ongoing full-day incident: include both elapsed (<= today) and future scheduled (> today)
+      const incEnd = inc.endDate || inc.startDate;
+      if (incEnd < mStart || inc.startDate > mEnd) continue;
+      const sFrom = inc.startDate > mStart ? inc.startDate : mStart;
+      const sTo = incEnd < mEnd ? incEnd : mEnd;
+      for (let d = sFrom; d <= sTo; d = addDays(d, 1)) {
+        const kind: ForecastSlice['kind'] = d <= today ? 'elapsed' : 'scheduled';
+        monthSlices.push({ date: d, weight: 1, billableWeight: 1, kind, incident: inc });
+        if (kind === 'scheduled') {
+          const uk = `${inc.unit}|${d}`;
+          scheduledUnitDayWeight.set(uk, 1);
+        }
+      }
+    }
+
+    // 2. Carry forward active ongoing ("Still off") incidents into future days (> today)
+    //    without double-counting any truck already scheduled off on that day.
+    if (daysLeft > 0) {
+      const ongoingUnitDayUsed = new Set<string>();
+      for (const inc of incList) {
+        if (inc.voided || !inc.ongoing || !isYmd(inc.startDate) || inc.startDate > today) continue;
+        const horizonEnd = LONG_HORIZON_PARTIES.has(inc.party)
+          ? mEnd
+          : (() => {
+              const h = addDays(today, ONGOING_SHORT_HORIZON_DAYS);
+              return h < mEnd ? h : mEnd;
+            })();
+        const fStart = addDays(today, 1);
+        for (let d = fStart; d <= horizonEnd; d = addDays(d, 1)) {
+          const uk = `${inc.unit}|${d}`;
+          const alreadySched = scheduledUnitDayWeight.get(uk) ?? 0;
+          if (alreadySched >= 1 || ongoingUnitDayUsed.has(uk)) continue;
+          const remW = Math.max(0, 1 - alreadySched);
+          ongoingUnitDayUsed.add(uk);
+          monthSlices.push({ date: d, weight: remW, billableWeight: remW, kind: 'ongoing', incident: inc });
+        }
+      }
+    }
+
+    // 3. Apply per-driver monthly free Home time allowance strictly chronologically across the full month
+    const homeByDriver = new Map<string, ForecastSlice[]>();
+    for (const s of monthSlices) {
+      if (s.incident.party !== 'Home time') continue;
+      const drvKey = s.incident.driver.trim().toLowerCase() || `unit:${s.incident.unit}`;
+      const list = homeByDriver.get(drvKey) ?? [];
+      list.push(s);
+      homeByDriver.set(drvKey, list);
+    }
+    for (const list of homeByDriver.values()) {
+      list.sort(
+        (a, b) =>
+          a.date.localeCompare(b.date) ||
+          a.incident.createdAt.localeCompare(b.incident.createdAt) ||
+          a.incident.id.localeCompare(b.incident.id)
+      );
+      let rem = freeHomeAllowance;
+      for (const s of list) {
+        if (rem <= 0) break;
+        const free = Math.min(s.weight, rem);
+        s.billableWeight = s.weight - free;
+        rem -= free;
+      }
+    }
+  }
+
+  // Group known future slices by date (and record elapsed prior-7 weights for long-term ongoing dedup)
+  const futureKnownByDate = new Map<
+    string,
+    {
+      schedRaw: number;
+      schedBillable: number;
+      longOngoingRaw: number;
+      longOngoingBillable: number;
+      longOngoingIds: Set<string>;
+      shortOngoingBillable: number;
+    }
+  >();
+  for (const s of monthSlices) {
+    if (s.kind === 'elapsed') {
+      if (prior7Set.has(s.date)) {
+        const bm = incPriorBillable.get(s.incident.id) ?? new Map<string, number>();
+        bm.set(s.date, (bm.get(s.date) ?? 0) + s.billableWeight);
+        incPriorBillable.set(s.incident.id, bm);
+        const rm = incPriorRaw.get(s.incident.id) ?? new Map<string, number>();
+        rm.set(s.date, (rm.get(s.date) ?? 0) + s.weight);
+        incPriorRaw.set(s.incident.id, rm);
+      }
+      continue;
+    }
+    const cur = futureKnownByDate.get(s.date) ?? {
+      schedRaw: 0,
+      schedBillable: 0,
+      longOngoingRaw: 0,
+      longOngoingBillable: 0,
+      longOngoingIds: new Set<string>(),
+      shortOngoingBillable: 0,
+    };
+    if (s.kind === 'scheduled') {
+      cur.schedRaw += s.weight;
+      cur.schedBillable += s.billableWeight;
+    } else if (LONG_HORIZON_PARTIES.has(s.incident.party)) {
+      cur.longOngoingRaw += s.weight;
+      cur.longOngoingBillable += s.billableWeight;
+      cur.longOngoingIds.add(s.incident.id);
+    } else {
+      cur.shortOngoingBillable += s.billableWeight;
+    }
+    futureKnownByDate.set(s.date, cur);
+  }
+
+  const effectiveRateExcluding = (excludeIds: Set<string>): number => {
+    if (!excludeIds.size) return baseRate;
+    const rates: number[] = [];
+    for (const rd of prior7Dates) {
+      let tr = activeTrucksOnDate(fleet, rd).size;
+      let adj = dailyAdjLostByDate.get(rd) ?? 0;
+      for (const id of excludeIds) {
+        tr -= incPriorRaw.get(id)?.get(rd) ?? 0;
+        adj -= incPriorBillable.get(id)?.get(rd) ?? 0;
+      }
+      if (tr > 0) rates.push(Math.min(1, Math.max(0, adj / tr)));
+    }
+    return rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : 0;
+  };
+
+  // Project each remaining day (today + 1 .. mEnd)
+  const dailyForecast: MonthForecastDailyPoint[] = [];
+  let remainingCapacity = 0;
+  let remainingLostRaw = 0;
+  let remainingLowRaw = 0;
+  let remainingHighRaw = 0;
+  let scheduledFutureBillableDays = 0;
+  let ongoingProjectedBillableDays = 0;
+  let unplannedExpectedDays = 0;
+
+  for (let dayNum = elapsedDays + 1; dayNum <= totalDaysInMo; dayNum++) {
+    const d = `${ym}-${String(dayNum).padStart(2, '0')}`;
+    const dayCap = activeTrucksOnDate(fleet, d).size;
+    const known = futureKnownByDate.get(d) ?? {
+      schedRaw: 0,
+      schedBillable: 0,
+      longOngoingRaw: 0,
+      longOngoingBillable: 0,
+      longOngoingIds: new Set<string>(),
+      shortOngoingBillable: 0,
+    };
+
+    const pinnedRaw = known.schedRaw + known.longOngoingRaw;
+    const pinnedBillable = known.schedBillable + known.longOngoingBillable;
+    const openTrucks = Math.max(0, dayCap - pinnedRaw);
+    const dayBaseRate = effectiveRateExcluding(known.longOngoingIds);
+    const shortBaseline = openTrucks * dayBaseRate;
+    const shortTotal = Math.max(known.shortOngoingBillable, shortBaseline);
+    const dayProjected = dayCap > 0 ? Math.min(dayCap, pinnedBillable + shortTotal) : pinnedBillable + shortTotal;
+
+    const shortLow = Math.max(known.shortOngoingBillable, Math.max(0, dayBaseRate - sdRate) * openTrucks);
+    const shortHigh = Math.max(known.shortOngoingBillable, Math.min(1, dayBaseRate + sdRate) * openTrucks);
+    const dayLow = Math.max(0, pinnedBillable + shortLow);
+    const dayHigh = dayCap > 0 ? Math.min(dayCap, pinnedBillable + shortHigh) : pinnedBillable + shortHigh;
+
+    const dayOngoingTotal = known.longOngoingBillable + known.shortOngoingBillable;
+    const dayUnplannedExtra = Math.max(0, dayProjected - known.schedBillable - dayOngoingTotal);
+
+    const dayDt = dayCap > 0 ? r2((dayProjected / dayCap) * 100) : null;
+    const dayUp = dayDt !== null ? r2(Math.max(0, 100 - dayDt)) : null;
+
+    remainingCapacity += dayCap;
+    remainingLostRaw += dayProjected;
+    remainingLowRaw += Math.min(dayProjected, dayLow);
+    remainingHighRaw += Math.max(dayProjected, dayHigh);
+    scheduledFutureBillableDays += known.schedBillable;
+    ongoingProjectedBillableDays += dayOngoingTotal;
+    unplannedExpectedDays += dayUnplannedExtra;
+
+    dailyForecast.push({
+      date: d,
+      activeTrucks: dayCap,
+      scheduledBillableLost: r2(known.schedBillable),
+      ongoingBillableLost: r2(dayOngoingTotal),
+      unplannedExpectedLost: r2(dayUnplannedExtra),
+      projectedLost: r2(dayProjected),
+      projectedDowntimePct: dayDt,
+      projectedUptimePct: dayUp,
+    });
+  }
+
+  const projectedCapacity = currentSummary.totalDays + remainingCapacity;
   const lostSoFar = currentSummary.offDays;
 
-  const projectedLost = r2(lostSoFar + avgDailyLost * daysLeft);
-  const lowLost = r2(Math.max(lostSoFar, lostSoFar + Math.max(0, avgDailyLost - sdDailyLost) * daysLeft));
+  const projectedLost = r2(lostSoFar + remainingLostRaw);
+  const lowLost = r2(Math.max(lostSoFar, lostSoFar + remainingLowRaw));
   const highLost = r2(
     projectedCapacity > 0
-      ? Math.min(projectedCapacity, lostSoFar + (avgDailyLost + sdDailyLost) * daysLeft)
-      : lostSoFar + (avgDailyLost + sdDailyLost) * daysLeft
+      ? Math.min(projectedCapacity, lostSoFar + remainingHighRaw)
+      : lostSoFar + remainingHighRaw
   );
 
   const projectedDowntimePct = projectedCapacity > 0 ? r2((projectedLost / projectedCapacity) * 100) : null;
@@ -827,6 +1160,29 @@ export function calcMonthForecast(
   // Higher lost days => lower uptime; lower lost days => higher uptime
   const lowUptimePct = highDowntimePct !== null ? r2(Math.max(0, 100 - highDowntimePct)) : null;
   const highUptimePct = lowDowntimePct !== null ? r2(Math.max(0, 100 - lowDowntimePct)) : null;
+
+  const remainingProjectedLost = daysLeft > 0 ? r2(remainingLostRaw) : 0;
+  const remainingLowLost = daysLeft > 0 ? r2(remainingLowRaw) : 0;
+  const remainingHighLost = daysLeft > 0 ? r2(remainingHighRaw) : 0;
+  const remainingDowntimePct =
+    daysLeft > 0 && remainingCapacity > 0 ? r2((remainingProjectedLost / remainingCapacity) * 100) : null;
+  const remainingUptimePct =
+    remainingDowntimePct !== null ? r2(Math.max(0, 100 - remainingDowntimePct)) : null;
+  const remainingLowDt =
+    daysLeft > 0 && remainingCapacity > 0 ? r2((remainingLowLost / remainingCapacity) * 100) : null;
+  const remainingHighDt =
+    daysLeft > 0 && remainingCapacity > 0 ? r2((remainingHighLost / remainingCapacity) * 100) : null;
+  const remainingLowUptimePct =
+    remainingHighDt !== null ? r2(Math.max(0, 100 - remainingHighDt)) : null;
+  const remainingHighUptimePct =
+    remainingLowDt !== null ? r2(Math.max(0, 100 - remainingLowDt)) : null;
+
+  const avgDailyLost =
+    daysLeft > 0
+      ? r2(remainingLostRaw / daysLeft)
+      : currentSummary.elapsedDays > 0
+      ? r2(currentSummary.offDays / currentSummary.elapsedDays)
+      : null;
 
   return {
     status: 'ok',
@@ -846,7 +1202,19 @@ export function calcMonthForecast(
     projectedUptimePct,
     lowUptimePct,
     highUptimePct,
-    avgDailyLost: r2(avgDailyLost),
+    avgDailyLost,
+    remainingCapacity,
+    remainingProjectedLost,
+    remainingLowLost,
+    remainingHighLost,
+    remainingDowntimePct,
+    remainingUptimePct,
+    remainingLowUptimePct,
+    remainingHighUptimePct,
+    scheduledFutureBillableDays: r2(scheduledFutureBillableDays),
+    ongoingProjectedBillableDays: r2(ongoingProjectedBillableDays),
+    unplannedExpectedDays: r2(unplannedExpectedDays),
+    dailyForecast,
   };
 }
 
@@ -915,7 +1283,7 @@ export function computeOffdaysAnalytics(params: {
     dailyRawLostByDate.set(s.date, (dailyRawLostByDate.get(s.date) ?? 0) + s.weight);
   }
 
-  const seriesStart = addDays(mStart, -21);
+  const seriesStart = addDays(mStart, -28);
   const dailyDowntimeByDate = new Map<string, number | null>();
   if (anchorDate >= seriesStart) {
     for (let d = seriesStart; d <= anchorDate; d = addDays(d, 1)) {
@@ -925,12 +1293,28 @@ export function computeOffdaysAnalytics(params: {
     }
   }
 
-  const momentum = calcMomentumAndAccel(dailyDowntimeByDate, anchorDate);
-  const forecast = calcMonthForecast(month, today, fleet, dailyAdjLostByDate, current);
+  const ma7OnDate = (d: string): number | null => {
+    const win: number[] = [];
+    for (let k = 6; k >= 0; k--) {
+      const v = dailyDowntimeByDate.get(addDays(d, -k));
+      if (v !== null && v !== undefined) win.push(v);
+    }
+    return win.length >= 4 ? r2(win.reduce((a, b) => a + b, 0) / win.length) : null;
+  };
 
-  // Daily series for the selected month (actual days + dashed forecast days if forecast.status === 'ok')
+  const momentumBase = calcMomentumAndAccel(dailyDowntimeByDate, anchorDate);
+  const forecast = calcMonthForecast(month, today, fleet, dailyAdjLostByDate, current, {
+    incidents,
+    freeHomeDaysPerMonth,
+  });
+
+  // Daily series for the selected month (actual days + future forecast & momentum projection through month end)
   const totalDaysMo = daysInMonth(month);
+  const isCurrentMonth = month === today.slice(0, 7);
+  const elapsedDayNum = isCurrentMonth ? Number(today.slice(8, 10)) : 0;
   const dailySeries: OverviewAnalytics['dailySeries'] = [];
+  let anchorMa7: number | null = null;
+
   for (let dayNum = 1; dayNum <= totalDaysMo; dayNum++) {
     const d = `${month}-${String(dayNum).padStart(2, '0')}`;
     if (d <= today) {
@@ -945,6 +1329,7 @@ export function computeOffdaysAnalytics(params: {
         if (v !== null && v !== undefined) win.push(v);
       }
       const ma7 = win.length ? r2(win.reduce((a, b) => a + b, 0) / win.length) : null;
+      if (d === today) anchorMa7 = ma7;
       dailySeries.push({
         date: d,
         day: dayNum,
@@ -953,23 +1338,76 @@ export function computeOffdaysAnalytics(params: {
         rawLost: raw,
         downtimePct: dt,
         ma7,
+        momentumPct: null,
+        scheduledLost: null,
+        ongoingLost: null,
+        unplannedLost: null,
         isForecast: false,
       });
-    } else if (forecast.status === 'ok' && forecast.avgDailyLost !== null) {
-      const tr = activeTrucksOnDate(fleet, today).size;
-      const dt = tr > 0 ? r2((forecast.avgDailyLost / tr) * 100) : null;
+    }
+  }
+
+  const forecastByDate = new Map(forecast.dailyForecast.map((f) => [f.date, f]));
+  const hasForecastFuture = forecast.status === 'ok' && forecast.dailyForecast.length > 0;
+  const hasMomentumProjection =
+    isCurrentMonth && momentumBase.slopePerDay !== null && anchorMa7 !== null && elapsedDayNum < totalDaysMo;
+
+  let momProjCap = current.totalDays;
+  let momProjLost = current.offDays;
+  let projectedEndDayDowntimePct: number | null = null;
+
+  if (isCurrentMonth && (hasForecastFuture || hasMomentumProjection)) {
+    for (let dayNum = elapsedDayNum + 1; dayNum <= totalDaysMo; dayNum++) {
+      const d = `${month}-${String(dayNum).padStart(2, '0')}`;
+      const offset = dayNum - elapsedDayNum;
+      const trFuture = activeTrucksOnDate(fleet, d).size;
+      const fDay = forecastByDate.get(d) ?? null;
+      const forecastDt = fDay?.projectedDowntimePct ?? null;
+      const momentumPct = hasMomentumProjection
+        ? r2(Math.min(100, Math.max(0, anchorMa7! + momentumBase.slopePerDay! * offset)))
+        : null;
+
+      if (momentumPct !== null) {
+        momProjCap += trFuture;
+        momProjLost += (momentumPct / 100) * trFuture;
+        projectedEndDayDowntimePct = momentumPct;
+      }
+
+      const dayLost =
+        fDay !== null
+          ? fDay.projectedLost
+          : momentumPct !== null
+          ? r2((momentumPct / 100) * trFuture)
+          : 0;
+
       dailySeries.push({
         date: d,
         day: dayNum,
-        activeTrucks: tr,
-        adjustedLost: forecast.avgDailyLost,
-        rawLost: forecast.avgDailyLost,
-        downtimePct: dt,
-        ma7: dt,
+        activeTrucks: fDay ? fDay.activeTrucks : trFuture,
+        adjustedLost: dayLost,
+        rawLost: dayLost,
+        downtimePct: forecastDt,
+        ma7: forecastDt,
+        momentumPct,
+        scheduledLost: fDay ? fDay.scheduledBillableLost : null,
+        ongoingLost: fDay ? fDay.ongoingBillableLost : null,
+        unplannedLost: fDay ? fDay.unplannedExpectedLost : null,
         isForecast: true,
       });
     }
   }
+
+  const projectedEomDowntimePct =
+    hasMomentumProjection && momProjCap > 0 ? r2((momProjLost / momProjCap) * 100) : null;
+  const projectedEomUptimePct =
+    projectedEomDowntimePct !== null ? r2(Math.max(0, 100 - projectedEomDowntimePct)) : null;
+
+  const momentum = {
+    ...momentumBase,
+    projectedEomDowntimePct,
+    projectedEomUptimePct,
+    projectedEndDayDowntimePct,
+  };
 
   // Causes (Pareto) for the selected month
   const mSlices = slices.filter((s) => s.month === month);
@@ -1285,6 +1723,362 @@ export function computeOffdaysAnalytics(params: {
       `Summary: ${summary}`,
     ].join('\n');
 
+    // Build per-week Actual vs Forecast & Momentum prediction series
+    const buildWeekPrediction = (): WeekPrediction => {
+      const mode: WeekPrediction['mode'] =
+        w.status === 'completed' ? 'backtest' : w.status === 'in_progress' ? 'live' : 'upcoming';
+      const predAnchor = mode === 'backtest' ? addDays(w.startDate, -1) : today;
+      const predStart = mode === 'live' ? addDays(today, 1) : w.startDate;
+      const predEnd = w.endDate;
+
+      // Baseline daily billable downtime rate from the 7 completed days prior to prediction window:
+      // - backtest: anchor-6 .. anchor (prior Mon-Sun)
+      // - live/upcoming: today-7 .. today-1 (excluding incomplete today)
+      const rateEnd = mode === 'backtest' ? predAnchor : addDays(today, -1);
+      const prior7Dates: string[] = [];
+      const priorRates: number[] = [];
+      for (let i = 6; i >= 0; i--) {
+        const rd = addDays(rateEnd, -i);
+        prior7Dates.push(rd);
+        const tr = activeTrucksOnDate(fleet, rd).size;
+        if (tr > 0) {
+          const adj = dailyAdjLostByDate.get(rd) ?? 0;
+          priorRates.push(Math.min(1, Math.max(0, adj / tr)));
+        }
+      }
+      const prior7Set = new Set(prior7Dates);
+      const hasBaseline = priorRates.length >= 4;
+      const baseRate = hasBaseline ? priorRates.reduce((a, b) => a + b, 0) / priorRates.length : 0;
+
+      // Momentum trend as of predAnchor
+      const anchorMom = calcMomentumAndAccel(dailyDowntimeByDate, predAnchor);
+      const anchorMa7Val = ma7OnDate(predAnchor);
+      const hasMom = anchorMom.slopePerDay !== null && anchorMa7Val !== null;
+
+      // Expand known off-days (pre-scheduled + carried-forward ongoing/active) across [predStart..predEnd]
+      // applying monthly per-driver free Home time allowance chronologically across touched months.
+      const futureKnownByDate = new Map<
+        string,
+        {
+          schedRaw: number;
+          schedBillable: number;
+          longOngoingRaw: number;
+          longOngoingBillable: number;
+          longOngoingIds: Set<string>;
+          shortOngoingBillable: number;
+        }
+      >();
+      const incPriorBillable = new Map<string, Map<string, number>>();
+      const incPriorRaw = new Map<string, Map<string, number>>();
+
+      // Index actual elapsed slices in prior7Dates per incident (for ongoing dedup against baseline)
+      for (const s of slices) {
+        if (!prior7Set.has(s.date)) continue;
+        const bm = incPriorBillable.get(s.incident.id) ?? new Map<string, number>();
+        bm.set(s.date, (bm.get(s.date) ?? 0) + s.billableWeight);
+        incPriorBillable.set(s.incident.id, bm);
+        const rm = incPriorRaw.get(s.incident.id) ?? new Map<string, number>();
+        rm.set(s.date, (rm.get(s.date) ?? 0) + s.weight);
+        incPriorRaw.set(s.incident.id, rm);
+      }
+
+      if (predStart <= predEnd) {
+        const touchedMonths = new Set<string>();
+        for (let d = predStart; d <= predEnd; d = addDays(d, 1)) touchedMonths.add(d.slice(0, 7));
+
+        interface WSlice {
+          date: string;
+          month: string;
+          weight: number;
+          billableWeight: number;
+          kind: 'elapsed' | 'scheduled' | 'ongoing';
+          incident: OffdayIncident;
+        }
+        const wSlices: WSlice[] = [];
+        const schedUnitDay = new Map<string, number>();
+
+        for (const inc of incidents) {
+          if (inc.voided || !isYmd(inc.startDate)) continue;
+          const incCreatedDay = (inc.createdAt || '').slice(0, 10);
+          // In backtest mode, only treat Home time logged in advance (created before the week) as pre-scheduled
+          const isBacktestPreScheduled =
+            inc.party === 'Home time' && isYmd(incCreatedDay) && incCreatedDay <= predAnchor;
+
+          if (inc.hoursLost !== null) {
+            const mo = inc.startDate.slice(0, 7);
+            if (!touchedMonths.has(mo)) continue;
+            const wt = inc.hoursLost / 24;
+            if (inc.startDate <= predAnchor) {
+              wSlices.push({ date: inc.startDate, month: mo, weight: wt, billableWeight: wt, kind: 'elapsed', incident: inc });
+            } else if (inc.startDate >= predStart && inc.startDate <= predEnd) {
+              if (mode !== 'backtest' || isBacktestPreScheduled) {
+                wSlices.push({ date: inc.startDate, month: mo, weight: wt, billableWeight: wt, kind: 'scheduled', incident: inc });
+                const uk = `${inc.unit}|${inc.startDate}`;
+                schedUnitDay.set(uk, Math.min(1, (schedUnitDay.get(uk) ?? 0) + wt));
+              }
+            }
+            continue;
+          }
+
+          const effEnd = effectiveEndDate(inc, today);
+          // Elapsed days up to predAnchor within touched months (for accurate Home time allowance consumption)
+          if (inc.startDate <= predAnchor) {
+            const eEnd = effEnd < predAnchor ? effEnd : predAnchor;
+            for (const mo of touchedMonths) {
+              const ms = monthStart(mo);
+              const me = monthEnd(mo);
+              const from = inc.startDate > ms ? inc.startDate : ms;
+              const to = eEnd < me ? eEnd : me;
+              for (let d = from; d <= to; d = addDays(d, 1)) {
+                wSlices.push({ date: d, month: mo, weight: 1, billableWeight: 1, kind: 'elapsed', incident: inc });
+              }
+            }
+          }
+
+          // Scheduled future days inside [predStart .. predEnd]
+          if (!inc.ongoing) {
+            const incEnd = inc.endDate || inc.startDate;
+            if (incEnd >= predStart && inc.startDate <= predEnd) {
+              const allowScheduled = mode !== 'backtest' || isBacktestPreScheduled;
+              if (allowScheduled) {
+                const from = inc.startDate > predStart ? inc.startDate : predStart;
+                const to = incEnd < predEnd ? incEnd : predEnd;
+                for (let d = from; d <= to; d = addDays(d, 1)) {
+                  wSlices.push({ date: d, month: d.slice(0, 7), weight: 1, billableWeight: 1, kind: 'scheduled', incident: inc });
+                  schedUnitDay.set(`${inc.unit}|${d}`, 1);
+                }
+              }
+            }
+          }
+        }
+
+        // Carry-forward ongoing (live/upcoming) or already-off entering the week (backtest)
+        const ongoingUnitDay = new Set<string>();
+        for (const inc of incidents) {
+          if (inc.voided || inc.hoursLost !== null || !isYmd(inc.startDate) || inc.startDate > predAnchor) continue;
+          const carriesIn =
+            mode === 'backtest'
+              ? effectiveEndDate(inc, today) >= w.startDate
+              : inc.ongoing;
+          if (!carriesIn) continue;
+
+          const horizonEnd = LONG_HORIZON_PARTIES.has(inc.party)
+            ? predEnd
+            : (() => {
+                const h = addDays(predAnchor, ONGOING_SHORT_HORIZON_DAYS);
+                return h < predEnd ? h : predEnd;
+              })();
+          const from = predStart > addDays(predAnchor, 1) ? predStart : addDays(predAnchor, 1);
+          for (let d = from; d <= horizonEnd; d = addDays(d, 1)) {
+            const uk = `${inc.unit}|${d}`;
+            const already = schedUnitDay.get(uk) ?? 0;
+            if (already >= 1 || ongoingUnitDay.has(uk)) continue;
+            const remW = Math.max(0, 1 - already);
+            ongoingUnitDay.add(uk);
+            wSlices.push({ date: d, month: d.slice(0, 7), weight: remW, billableWeight: remW, kind: 'ongoing', incident: inc });
+          }
+        }
+
+        // Apply per-driver per-month free Home time allowance strictly chronologically
+        const homeGroups = new Map<string, WSlice[]>();
+        for (const s of wSlices) {
+          if (s.incident.party !== 'Home time') continue;
+          const drvKey = s.incident.driver.trim().toLowerCase() || `unit:${s.incident.unit}`;
+          const k = `${s.month}|${drvKey}`;
+          const list = homeGroups.get(k) ?? [];
+          list.push(s);
+          homeGroups.set(k, list);
+        }
+        const allowance = Math.max(0, freeHomeDaysPerMonth);
+        for (const list of homeGroups.values()) {
+          list.sort(
+            (a, b) =>
+              a.date.localeCompare(b.date) ||
+              a.incident.createdAt.localeCompare(b.incident.createdAt) ||
+              a.incident.id.localeCompare(b.incident.id)
+          );
+          let rem = allowance;
+          for (const s of list) {
+            if (rem <= 0) break;
+            const free = Math.min(s.weight, rem);
+            s.billableWeight = s.weight - free;
+            rem -= free;
+          }
+        }
+
+        for (const s of wSlices) {
+          if (s.kind === 'elapsed') continue;
+          const cur = futureKnownByDate.get(s.date) ?? {
+            schedRaw: 0,
+            schedBillable: 0,
+            longOngoingRaw: 0,
+            longOngoingBillable: 0,
+            longOngoingIds: new Set<string>(),
+            shortOngoingBillable: 0,
+          };
+          if (s.kind === 'scheduled') {
+            cur.schedRaw += s.weight;
+            cur.schedBillable += s.billableWeight;
+          } else if (LONG_HORIZON_PARTIES.has(s.incident.party)) {
+            cur.longOngoingRaw += s.weight;
+            cur.longOngoingBillable += s.billableWeight;
+            cur.longOngoingIds.add(s.incident.id);
+          } else {
+            cur.shortOngoingBillable += s.billableWeight;
+          }
+          futureKnownByDate.set(s.date, cur);
+        }
+      }
+
+      const effectiveRateExcl = (excludeIds: Set<string>): number => {
+        if (!hasBaseline) return 0;
+        if (!excludeIds.size) return baseRate;
+        const rates: number[] = [];
+        for (const rd of prior7Dates) {
+          let tr = activeTrucksOnDate(fleet, rd).size;
+          let adj = dailyAdjLostByDate.get(rd) ?? 0;
+          for (const id of excludeIds) {
+            tr -= incPriorRaw.get(id)?.get(rd) ?? 0;
+            adj -= incPriorBillable.get(id)?.get(rd) ?? 0;
+          }
+          if (tr > 0) rates.push(Math.min(1, Math.max(0, adj / tr)));
+        }
+        return rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : 0;
+      };
+
+      const points: WeekPredictionPoint[] = [];
+      let fullForecastCap = 0;
+      let fullForecastLost = 0;
+      let remForecastCap = 0;
+      let remForecastLost = 0;
+      let fullMomCap = 0;
+      let fullMomLost = 0;
+      let hasAnyForecast = false;
+      let hasAnyMom = false;
+
+      for (const day of dailyBreakdown) {
+        const d = day.date;
+        const isPredDay = mode === 'backtest' || day.future;
+        const actualDt = !day.future ? day.downtimePct : null;
+        const actualMa7 = !day.future ? ma7OnDate(d) : null;
+        const actualLost = !day.future ? day.adjustedLost : null;
+
+        let forecastDt: number | null = null;
+        let forecastLost: number | null = null;
+        let fSched: number | null = null;
+        let fOng: number | null = null;
+        let fUnp: number | null = null;
+        let momDt: number | null = null;
+
+        if (isPredDay) {
+          const known = futureKnownByDate.get(d) ?? {
+            schedRaw: 0,
+            schedBillable: 0,
+            longOngoingRaw: 0,
+            longOngoingBillable: 0,
+            longOngoingIds: new Set<string>(),
+            shortOngoingBillable: 0,
+          };
+          const dayOngoingTotal = known.longOngoingBillable + known.shortOngoingBillable;
+          if (hasBaseline || known.schedBillable > 0 || dayOngoingTotal > 0) {
+            const tr = day.activeTrucks;
+            const pinnedRaw = known.schedRaw + known.longOngoingRaw;
+            const pinnedBillable = known.schedBillable + known.longOngoingBillable;
+            const openTr = Math.max(0, tr - pinnedRaw);
+            const shortBaseline = hasBaseline ? openTr * effectiveRateExcl(known.longOngoingIds) : 0;
+            const shortTotal = Math.max(known.shortOngoingBillable, shortBaseline);
+            const projLost = tr > 0 ? Math.min(tr, pinnedBillable + shortTotal) : pinnedBillable + shortTotal;
+            forecastLost = r2(projLost);
+            forecastDt = tr > 0 ? r2((projLost / tr) * 100) : null;
+            fSched = r2(known.schedBillable);
+            fOng = r2(dayOngoingTotal);
+            fUnp = r2(Math.max(0, projLost - known.schedBillable - dayOngoingTotal));
+            hasAnyForecast = true;
+          }
+
+          if (hasMom) {
+            const offset = Math.round((ymdToMs(d) - ymdToMs(predAnchor)) / DAY_MS);
+            if (offset >= 1) {
+              momDt = r2(Math.min(100, Math.max(0, anchorMa7Val! + anchorMom.slopePerDay! * offset)));
+              hasAnyMom = true;
+            }
+          }
+        }
+
+        // Accumulate full-week totals (for live: actual elapsed + predicted remaining; for backtest/upcoming: all 7 predicted days)
+        if (mode === 'live' && !day.future) {
+          fullForecastCap += day.activeTrucks;
+          fullForecastLost += day.adjustedLost;
+          fullMomCap += day.activeTrucks;
+          fullMomLost += day.adjustedLost;
+        } else {
+          if (forecastLost !== null && day.activeTrucks > 0) {
+            fullForecastCap += day.activeTrucks;
+            fullForecastLost += forecastLost;
+            if (mode === 'live' && day.future) {
+              remForecastCap += day.activeTrucks;
+              remForecastLost += forecastLost;
+            }
+          }
+          if (momDt !== null && day.activeTrucks > 0) {
+            fullMomCap += day.activeTrucks;
+            fullMomLost += (momDt / 100) * day.activeTrucks;
+          }
+        }
+
+        points.push({
+          date: d,
+          activeTrucks: day.activeTrucks,
+          actualDowntimePct: actualDt,
+          actualMa7,
+          actualLost,
+          forecastDowntimePct: forecastDt,
+          forecastLost,
+          forecastScheduledLost: fSched,
+          forecastOngoingLost: fOng,
+          forecastUnplannedLost: fUnp,
+          momentumDowntimePct: momDt,
+          future: day.future,
+        });
+      }
+
+      const forecastUptimePct =
+        hasAnyForecast && fullForecastCap > 0
+          ? r2(Math.max(0, 100 - (fullForecastLost / fullForecastCap) * 100))
+          : null;
+      const forecastRemainingUptimePct =
+        mode === 'live' && hasAnyForecast && remForecastCap > 0
+          ? r2(Math.max(0, 100 - (remForecastLost / remForecastCap) * 100))
+          : null;
+      const momentumUptimePct =
+        hasAnyMom && fullMomCap > 0
+          ? r2(Math.max(0, 100 - (fullMomLost / fullMomCap) * 100))
+          : null;
+      const forecastErrorPct =
+        mode === 'backtest' && forecastUptimePct !== null && w.availabilityPct !== null
+          ? r2(forecastUptimePct - w.availabilityPct)
+          : null;
+      const momentumErrorPct =
+        mode === 'backtest' && momentumUptimePct !== null && w.availabilityPct !== null
+          ? r2(momentumUptimePct - w.availabilityPct)
+          : null;
+
+      return {
+        mode,
+        anchorDate: predAnchor,
+        slopePerDay: anchorMom.slopePerDay,
+        actualUptimePct: w.availabilityPct,
+        forecastUptimePct,
+        forecastRemainingUptimePct,
+        momentumUptimePct,
+        forecastErrorPct,
+        momentumErrorPct,
+        points,
+      };
+    };
+
+    const prediction = buildWeekPrediction();
+
     return {
       index: w.index,
       label: w.label,
@@ -1307,6 +2101,7 @@ export function computeOffdaysAnalytics(params: {
       deltaUptimeVsPrior,
       byParty,
       dailyBreakdown,
+      prediction,
       topCause,
       biggestSingleLoss,
       summary,

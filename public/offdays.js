@@ -490,6 +490,7 @@
               .join('')}
           </div>
           <button type="button" class="sm" id="odOvCopyWk">Copy text</button>
+          <button type="button" class="sm" id="odOvWkGraph">Prediction Graph</button>
           <button type="button" class="sm" id="odOvWkReport">Weekly Report</button>
           <button type="button" class="sm pri" id="odOvOpenWkMatrix">Open Week Matrix →</button>
         </div>
@@ -638,17 +639,50 @@
         ? 'Steady'
         : 'Needs 13+ days';
 
-    // KPI 5: Forecast (Uptime %)
+    // KPI 5: Full-Month Forecast (Uptime %)
     let frcVal = '—';
+    let frcColor = 'var(--ink)';
     let frcMeaning = 'Needs 14+ days';
     if (d.forecast.status === 'ok' && d.forecast.projectedUptimePct !== null) {
       frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
+      frcColor = uptimeColor(d.forecast.projectedUptimePct);
       frcMeaning = `${d.forecast.lowUptimePct.toFixed(1)}%–${d.forecast.highUptimePct.toFixed(1)}% · ${fmtDays(d.forecast.projectedLost)} lost`;
     } else if (d.forecast.status === 'completed' && d.forecast.projectedUptimePct !== null) {
       frcVal = `${d.forecast.projectedUptimePct.toFixed(1)}%`;
+      frcColor = uptimeColor(d.forecast.projectedUptimePct);
       frcMeaning = `Final · ${fmtDays(d.forecast.projectedLost)} lost`;
     } else if (d.forecast.status === 'upcoming') {
       frcMeaning = 'Upcoming month';
+    }
+
+    // KPI 6: Remaining Days Forecast (next N days only — exposes end-of-month spikes)
+    let remFrcVal = '—';
+    let remFrcColor = 'var(--ink)';
+    let remFrcMeaning = 'Needs 14+ days';
+    const remFrcLabel =
+      d.forecast.status === 'ok' && d.forecast.daysLeft > 0
+        ? `Next ${d.forecast.daysLeft}d Forecast`
+        : 'Remaining Days';
+    if (d.forecast.status === 'ok') {
+      if (d.forecast.daysLeft === 0) {
+        remFrcMeaning = 'Final day of month';
+      } else if (d.forecast.remainingUptimePct !== null) {
+        remFrcVal = `${d.forecast.remainingUptimePct.toFixed(1)}%`;
+        remFrcColor = uptimeColor(d.forecast.remainingUptimePct);
+        const parts = [];
+        if (d.forecast.scheduledFutureBillableDays > 0) parts.push(`${fmtDays(d.forecast.scheduledFutureBillableDays)} sched`);
+        if (d.forecast.ongoingProjectedBillableDays > 0) parts.push(`${fmtDays(d.forecast.ongoingProjectedBillableDays)} still off`);
+        if (d.forecast.unplannedExpectedDays > 0) parts.push(`${fmtDays(d.forecast.unplannedExpectedDays)} est.`);
+        remFrcMeaning = parts.length
+          ? `${fmtDays(d.forecast.remainingProjectedLost)} lost (${parts.join(' + ')})`
+          : `${fmtDays(d.forecast.remainingProjectedLost)} lost · ${d.forecast.remainingLowUptimePct.toFixed(1)}%–${d.forecast.remainingHighUptimePct.toFixed(1)}%`;
+      } else {
+        remFrcMeaning = 'No remaining capacity';
+      }
+    } else if (d.forecast.status === 'completed') {
+      remFrcMeaning = 'Month completed';
+    } else if (d.forecast.status === 'upcoming') {
+      remFrcMeaning = 'Upcoming month';
     }
 
     if (cur.totalDays === 0 && cur.rawOffDays === 0 && d.monthlyHistory.length <= 1) {
@@ -711,9 +745,14 @@
             <div class="od-kpi-meaning">${esc(momMeaning)}</div>
           </div>
           <div class="od-kpi">
-            <div class="od-kpi-lbl">Forecast Uptime</div>
-            <div class="od-kpi-val" style="${d.forecast.status === 'insufficient_data' ? 'font-size:18px;color:var(--mut)' : ''}">${esc(frcVal)}</div>
+            <div class="od-kpi-lbl">Month-End Forecast</div>
+            <div class="od-kpi-val" style="${d.forecast.status === 'insufficient_data' ? 'font-size:18px;color:var(--mut)' : `color:${frcColor}`}">${esc(frcVal)}</div>
             <div class="od-kpi-meaning">${esc(frcMeaning)}</div>
+          </div>
+          <div class="od-kpi">
+            <div class="od-kpi-lbl">${esc(remFrcLabel)}</div>
+            <div class="od-kpi-val" style="${remFrcVal === '—' ? 'font-size:18px;color:var(--mut)' : `color:${remFrcColor}`}">${esc(remFrcVal)}</div>
+            <div class="od-kpi-meaning">${esc(remFrcMeaning)}</div>
           </div>
         </div>
       </section>
@@ -728,10 +767,16 @@
         <div class="od-card-head">
           <div>
             <h3 class="od-card-title">Daily Downtime % — ${esc(monthLabel(d.month))}</h3>
+            ${
+              d.momentum.projectedEndDayDowntimePct !== null && d.momentum.projectedEomUptimePct !== null
+                ? `<p class="od-card-sub">If momentum (${d.momentum.slopePerDay > 0 ? '+' : ''}${d.momentum.slopePerDay.toFixed(2)}%/d) holds to month-end: daily downtime reaches <strong>${d.momentum.projectedEndDayDowntimePct.toFixed(1)}%</strong> · est. month-end uptime <strong>${d.momentum.projectedEomUptimePct.toFixed(1)}%</strong></p>`
+                : ''
+            }
           </div>
           <div class="od-hm-legend">
             <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Daily %</span>
             <span><span style="display:inline-block;width:14px;height:2px;background:var(--ink);vertical-align:middle;margin-right:4px"></span>7d MA</span>
+            <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--warn);vertical-align:middle;margin-right:4px"></span>Momentum</span>
             <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--ok);vertical-align:middle;margin-right:4px"></span>8% Target</span>
             <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--pur);vertical-align:middle;margin-right:4px"></span>Forecast</span>
           </div>
@@ -921,6 +966,9 @@
       card.querySelector('#odOvCopyWk')?.addEventListener('click', (ev) => {
         if (activeWk) copyText(activeWk.copyReportText, ev.currentTarget);
       });
+      card.querySelector('#odOvWkGraph')?.addEventListener('click', () => {
+        if (activeWk) openWeeklyGraphDrawer(d, activeWk);
+      });
       card.querySelector('#odOvWkReport')?.addEventListener('click', async () => {
         if (!activeWk) return;
         const trucks =
@@ -1022,18 +1070,21 @@
     }
 
     const W = 760,
-      H = 220,
+      H = 228,
       padL = 42,
-      padR = 16,
-      padT = 16,
+      padR = 20,
+      padT = 20,
       padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const maxDay = Math.max(pts[pts.length - 1].day, 28);
-    const maxY = Math.max(
-      12,
-      Math.ceil(Math.max(...pts.map((p) => p.downtimePct ?? 0), 8) / 5) * 5
+    const [yrNum, moNum] = (d.month || '').split('-').map(Number);
+    const daysInMo = yrNum && moNum ? new Date(Date.UTC(yrNum, moNum, 0)).getUTCDate() : 31;
+    const maxDay = Math.max(pts[pts.length - 1].day, daysInMo);
+    const peakVal = Math.max(
+      8,
+      ...pts.map((p) => Math.max(p.downtimePct ?? 0, p.ma7 ?? 0, p.momentumPct ?? 0))
     );
+    const maxY = Math.min(100, Math.max(12, Math.ceil(peakVal / 5) * 5));
 
     const xOf = (day) => padL + ((day - 1) / Math.max(1, maxDay - 1)) * plotW;
     const yOf = (val) => padT + plotH - (Math.min(maxY, Math.max(0, val)) / maxY) * plotH;
@@ -1041,6 +1092,7 @@
     const actualPts = pts.filter((p) => !p.isForecast && p.downtimePct !== null);
     const forecastPts = pts.filter((p) => p.isForecast && p.downtimePct !== null);
     const maPts = actualPts.filter((p) => p.ma7 !== null);
+    const momentumFuturePts = pts.filter((p) => p.isForecast && p.momentumPct !== null);
 
     const linePath = (arr, key) =>
       arr.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.day).toFixed(1)},${yOf(p[key]).toFixed(1)}`).join(' ');
@@ -1050,8 +1102,21 @@
         ? linePath([actualPts[actualPts.length - 1], ...forecastPts], 'downtimePct')
         : '';
 
+    const lastMaPt = maPts.length ? maPts[maPts.length - 1] : null;
+    const momentumPath =
+      lastMaPt && momentumFuturePts.length
+        ? [
+            `M${xOf(lastMaPt.day).toFixed(1)},${yOf(lastMaPt.ma7).toFixed(1)}`,
+            ...momentumFuturePts.map((p) => `L${xOf(p.day).toFixed(1)},${yOf(p.momentumPct).toFixed(1)}`),
+          ].join(' ')
+        : '';
+    const lastMomPt = momentumFuturePts.length ? momentumFuturePts[momentumFuturePts.length - 1] : null;
+    const lastActual = actualPts.length ? actualPts[actualPts.length - 1] : null;
+    const hasFuture = forecastPts.length > 0 || momentumFuturePts.length > 0;
+
     const yTicks = [0, Math.round(maxY / 2), maxY];
     const targetY = yOf(8);
+    const stepW = plotW / Math.max(1, maxDay - 1);
 
     el.innerHTML = `
       <svg class="od-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily downtime percentage chart">
@@ -1062,24 +1127,37 @@
           <text x="${padL - 8}" y="${(yOf(t) + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}%</text>`
           )
           .join('')}
+        ${
+          lastActual && hasFuture
+            ? `<line x1="${xOf(lastActual.day).toFixed(1)}" y1="${padT}" x2="${xOf(lastActual.day).toFixed(1)}" y2="${padT + plotH}" stroke="var(--line)" stroke-width="1" stroke-dasharray="3 3"/>
+               <text x="${xOf(lastActual.day).toFixed(1)}" y="${padT - 5}" fill="var(--mut)" font-size="10" text-anchor="middle">Today</text>`
+            : ''
+        }
         <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="5 4"/>
         <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="var(--ok)" font-size="10.5" text-anchor="end">8% target</text>
 
         ${actualPts.length ? `<path d="${linePath(actualPts, 'downtimePct')}" fill="none" stroke="var(--acc)" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
         ${maPts.length ? `<path d="${linePath(maPts, 'ma7')}" fill="none" stroke="var(--ink)" stroke-opacity="0.72" stroke-width="1.8" stroke-linejoin="round"/>` : ''}
         ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="var(--pur)" stroke-width="2" stroke-dasharray="6 4"/>` : ''}
+        ${momentumPath ? `<path d="${momentumPath}" fill="none" stroke="var(--warn)" stroke-width="2.2" stroke-dasharray="5 3" stroke-linejoin="round"/>` : ''}
+        ${
+          lastMomPt
+            ? `<circle cx="${xOf(lastMomPt.day).toFixed(1)}" cy="${yOf(lastMomPt.momentumPct).toFixed(1)}" r="3.5" fill="var(--warn)" pointer-events="none"/>
+               <text x="${(xOf(lastMomPt.day) - 4).toFixed(1)}" y="${(yOf(lastMomPt.momentumPct) < padT + 18 ? yOf(lastMomPt.momentumPct) + 14 : yOf(lastMomPt.momentumPct) - 7).toFixed(1)}" fill="var(--warn)" font-size="10.5" font-weight="600" text-anchor="end">${lastMomPt.momentumPct.toFixed(1)}%</text>`
+            : ''
+        }
 
-        ${pts
-          .filter((p) => p.day === 1 || p.day % 5 === 0 || p.day === maxDay)
+        ${Array.from({ length: maxDay }, (_, i) => i + 1)
+          .filter((day) => day === 1 || day % 5 === 0 || day === maxDay)
           .map(
-            (p) => `<text x="${xOf(p.day).toFixed(1)}" y="${H - 8}" fill="var(--mut)" font-size="11" text-anchor="middle">${p.day}</text>`
+            (day) => `<text x="${xOf(day).toFixed(1)}" y="${H - 8}" fill="var(--mut)" font-size="11" text-anchor="middle">${day}</text>`
           )
           .join('')}
 
         ${pts
           .map(
             (p, idx) =>
-              `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct ?? 0).toFixed(1)}" r="10" fill="transparent" data-pt-idx="${idx}" style="cursor:pointer"/>
+              `<rect x="${Math.max(padL, xOf(p.day) - stepW / 2).toFixed(1)}" y="${padT}" width="${Math.max(8, stepW).toFixed(1)}" height="${plotH}" fill="transparent" data-pt-idx="${idx}" style="cursor:pointer"/>
                ${
                  !p.isForecast && p.downtimePct !== null
                    ? `<circle cx="${xOf(p.day).toFixed(1)}" cy="${yOf(p.downtimePct).toFixed(1)}" r="2.8" fill="var(--acc)" pointer-events="none"/>`
@@ -1092,13 +1170,33 @@
     el.querySelectorAll('[data-pt-idx]').forEach((c) => {
       const p = pts[Number(c.dataset.ptIdx)];
       c.addEventListener('mousemove', (ev) => {
-        showTip(
-          ev,
-          `<strong>${esc(fmtDateShort(p.date))}</strong> ${p.isForecast ? '<span class="mut">(Forecast)</span>' : ''}<br>` +
-            `Downtime: <strong>${p.downtimePct !== null ? p.downtimePct.toFixed(1) + '%' : '—'}</strong><br>` +
-            (p.ma7 !== null && !p.isForecast ? `7-day MA: ${p.ma7.toFixed(1)}%<br>` : '') +
-            `Lost: ${fmtDays(p.adjustedLost)} / ${p.activeTrucks} trucks`
-        );
+        if (p.isForecast) {
+          const momLost = p.momentumPct !== null && p.activeTrucks > 0 ? (p.momentumPct / 100) * p.activeTrucks : null;
+          const fParts = [];
+          if (p.scheduledLost > 0) fParts.push(`${fmtDays(p.scheduledLost)} sched`);
+          if (p.ongoingLost > 0) fParts.push(`${fmtDays(p.ongoingLost)} still off`);
+          if (p.unplannedLost > 0) fParts.push(`${fmtDays(p.unplannedLost)} est.`);
+          const fBreak = fParts.length ? ` (${fParts.join(' + ')})` : '';
+          showTip(
+            ev,
+            `<strong>${esc(fmtDateShort(p.date))}</strong> <span class="mut">(Projected)</span><br>` +
+              (p.downtimePct !== null
+                ? `Forecast: <strong style="color:var(--pur)">${p.downtimePct.toFixed(1)}%</strong> (${(100 - p.downtimePct).toFixed(1)}% uptime · ${fmtDays(p.adjustedLost)}${fBreak})<br>`
+                : '') +
+              (p.momentumPct !== null
+                ? `Momentum trend: <strong style="color:var(--warn)">${p.momentumPct.toFixed(1)}%</strong> (${(100 - p.momentumPct).toFixed(1)}% uptime${momLost !== null ? ` · ~${fmtDays(momLost)}` : ''})<br>`
+                : '') +
+              `Active trucks: ${p.activeTrucks}`
+          );
+        } else {
+          showTip(
+            ev,
+            `<strong>${esc(fmtDateShort(p.date))}</strong><br>` +
+              `Downtime: <strong>${p.downtimePct !== null ? p.downtimePct.toFixed(1) + '%' : '—'}</strong><br>` +
+              (p.ma7 !== null ? `7-day MA: ${p.ma7.toFixed(1)}%<br>` : '') +
+              `Lost: ${fmtDays(p.adjustedLost)} / ${p.activeTrucks} trucks`
+          );
+        }
       });
       c.addEventListener('mouseleave', hideTip);
     });
@@ -1475,6 +1573,7 @@
             <h3 class="od-card-title">${esc(selWeek.label)} · ${esc(fmtDaysWord(selWeek.rawLostDays))} off</h3>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="sm" id="odWkOpenGraph">Prediction Graph</button>
             <button type="button" class="sm pri" id="odWkOpenReport">Weekly Report</button>
             <div class="od-seg" role="group" aria-label="Filter trucks in week matrix">
               <button type="button" class="${!mf.onlyAffected ? 'on' : ''}" data-wm-scope="all">All trucks (${allTrucks.length})</button>
@@ -1633,6 +1732,10 @@
         const w = d.weeks.find((x) => x.index === Number(btn.dataset.copyWk));
         if (w) copyText(w.copyReportText, btn);
       });
+    });
+
+    document.getElementById('odWkOpenGraph')?.addEventListener('click', () => {
+      if (selWeek) openWeeklyGraphDrawer(d, selWeek);
     });
 
     document.getElementById('odWkOpenReport')?.addEventListener('click', () => {
@@ -4203,6 +4306,390 @@
       <script>window.onload = function(){ setTimeout(function(){ window.print(); }, 250); };</script>
     </body></html>`);
     win.document.close();
+  }
+
+  function mountWeeklyPredictionChart(el, week, today) {
+    if (!el || !week?.prediction) return;
+    const pred = week.prediction;
+    const pts = pred.points || [];
+    if (!pts.length) {
+      el.innerHTML = `<p class="mut" style="margin:0">No daily data for this week.</p>`;
+      return;
+    }
+
+    const W = 760,
+      H = 248,
+      padL = 44,
+      padR = 26,
+      padT = 22,
+      padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const n = pts.length;
+
+    const peakVal = Math.max(
+      8,
+      ...pts.map((p) =>
+        Math.max(
+          p.actualDowntimePct ?? 0,
+          p.actualMa7 ?? 0,
+          p.forecastDowntimePct ?? 0,
+          p.momentumDowntimePct ?? 0
+        )
+      )
+    );
+    const maxY = Math.min(100, Math.max(12, Math.ceil(peakVal / 5) * 5));
+    const xOf = (idx) => padL + (idx / Math.max(1, n - 1)) * plotW;
+    const yOf = (val) => padT + plotH - (Math.min(maxY, Math.max(0, val)) / maxY) * plotH;
+    const stepW = plotW / Math.max(1, n - 1);
+
+    const indexed = pts.map((p, idx) => ({ ...p, idx }));
+    const actualPts = indexed.filter((p) => !p.future && p.actualDowntimePct !== null);
+    const maPts = indexed.filter((p) => !p.future && p.actualMa7 !== null);
+    const forecastPts = indexed.filter((p) => p.forecastDowntimePct !== null);
+    const momPts = indexed.filter((p) => p.momentumDowntimePct !== null);
+
+    const buildPath = (arr, fn) =>
+      arr.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.idx).toFixed(1)},${yOf(fn(p)).toFixed(1)}`).join(' ');
+
+    const actualPath = actualPts.length ? buildPath(actualPts, (p) => p.actualDowntimePct) : '';
+    const maPath = maPts.length ? buildPath(maPts, (p) => p.actualMa7) : '';
+
+    // In 'live' mode, connect the forecast line from the last actual point and momentum from the last 7d MA point
+    const lastActual = actualPts.length ? actualPts[actualPts.length - 1] : null;
+    const lastMa = maPts.length ? maPts[maPts.length - 1] : null;
+
+    const forecastPath =
+      forecastPts.length === 0
+        ? ''
+        : pred.mode === 'live' && lastActual
+        ? [
+            `M${xOf(lastActual.idx).toFixed(1)},${yOf(lastActual.actualDowntimePct).toFixed(1)}`,
+            ...forecastPts.map((p) => `L${xOf(p.idx).toFixed(1)},${yOf(p.forecastDowntimePct).toFixed(1)}`),
+          ].join(' ')
+        : buildPath(forecastPts, (p) => p.forecastDowntimePct);
+
+    const momentumPath =
+      momPts.length === 0
+        ? ''
+        : pred.mode === 'live' && lastMa
+        ? [
+            `M${xOf(lastMa.idx).toFixed(1)},${yOf(lastMa.actualMa7).toFixed(1)}`,
+            ...momPts.map((p) => `L${xOf(p.idx).toFixed(1)},${yOf(p.momentumDowntimePct).toFixed(1)}`),
+          ].join(' ')
+        : buildPath(momPts, (p) => p.momentumDowntimePct);
+
+    const lastMom = momPts.length ? momPts[momPts.length - 1] : null;
+    const lastFrc = forecastPts.length ? forecastPts[forecastPts.length - 1] : null;
+    const todayIdx = indexed.findIndex((p) => p.date === today);
+    const showTodayLine = pred.mode === 'live' && todayIdx >= 0;
+
+    const yTicks = [0, Math.round(maxY / 2), maxY];
+    const targetY = yOf(8);
+
+    el.innerHTML = `
+      <svg class="od-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Weekly actual versus forecast and momentum downtime chart">
+        ${yTicks
+          .map(
+            (t) => `
+          <line x1="${padL}" y1="${yOf(t).toFixed(1)}" x2="${W - padR}" y2="${yOf(t).toFixed(1)}" stroke="var(--line-soft)" stroke-width="1"/>
+          <text x="${padL - 8}" y="${(yOf(t) + 4).toFixed(1)}" fill="var(--mut)" font-size="11" text-anchor="end">${t}%</text>`
+          )
+          .join('')}
+        ${
+          showTodayLine
+            ? `<line x1="${xOf(todayIdx).toFixed(1)}" y1="${padT}" x2="${xOf(todayIdx).toFixed(1)}" y2="${padT + plotH}" stroke="var(--line)" stroke-width="1" stroke-dasharray="3 3"/>
+               <text x="${xOf(todayIdx).toFixed(1)}" y="${padT - 6}" fill="var(--mut)" font-size="10.5" text-anchor="middle">Today</text>`
+            : ''
+        }
+        <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${W - padR}" y2="${targetY.toFixed(1)}" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="5 4"/>
+        <text x="${W - padR - 4}" y="${(targetY - 5).toFixed(1)}" fill="var(--ok)" font-size="10.5" text-anchor="end">8% target</text>
+
+        ${actualPath ? `<path d="${actualPath}" fill="none" stroke="var(--acc)" stroke-width="2.4" stroke-linejoin="round"/>` : ''}
+        ${maPath ? `<path d="${maPath}" fill="none" stroke="var(--ink)" stroke-opacity="0.72" stroke-width="1.8" stroke-linejoin="round"/>` : ''}
+        ${forecastPath ? `<path d="${forecastPath}" fill="none" stroke="var(--pur)" stroke-width="2.2" stroke-dasharray="6 4" stroke-linejoin="round"/>` : ''}
+        ${momentumPath ? `<path d="${momentumPath}" fill="none" stroke="var(--warn)" stroke-width="2.2" stroke-dasharray="5 3" stroke-linejoin="round"/>` : ''}
+
+        ${actualPts
+          .map(
+            (p) =>
+              `<circle cx="${xOf(p.idx).toFixed(1)}" cy="${yOf(p.actualDowntimePct).toFixed(1)}" r="3.4" fill="var(--acc)" pointer-events="none"/>`
+          )
+          .join('')}
+        ${forecastPts
+          .map(
+            (p) =>
+              `<circle cx="${xOf(p.idx).toFixed(1)}" cy="${yOf(p.forecastDowntimePct).toFixed(1)}" r="3" fill="var(--s1)" stroke="var(--pur)" stroke-width="1.8" pointer-events="none"/>`
+          )
+          .join('')}
+        ${
+          lastMom
+            ? `<circle cx="${xOf(lastMom.idx).toFixed(1)}" cy="${yOf(lastMom.momentumDowntimePct).toFixed(1)}" r="3.5" fill="var(--warn)" pointer-events="none"/>
+               <text x="${(xOf(lastMom.idx) - 4).toFixed(1)}" y="${(yOf(lastMom.momentumDowntimePct) < padT + 18 ? yOf(lastMom.momentumDowntimePct) + 14 : yOf(lastMom.momentumDowntimePct) - 7).toFixed(1)}" fill="var(--warn)" font-size="10.5" font-weight="600" text-anchor="end">${lastMom.momentumDowntimePct.toFixed(1)}%</text>`
+            : ''
+        }
+        ${
+          lastFrc && (!lastMom || Math.abs(yOf(lastFrc.forecastDowntimePct) - yOf(lastMom.momentumDowntimePct)) > 16)
+            ? `<text x="${(xOf(lastFrc.idx) - 4).toFixed(1)}" y="${(yOf(lastFrc.forecastDowntimePct) < padT + 18 ? yOf(lastFrc.forecastDowntimePct) + 14 : yOf(lastFrc.forecastDowntimePct) - 7).toFixed(1)}" fill="var(--pur)" font-size="10.5" font-weight="600" text-anchor="end">${lastFrc.forecastDowntimePct.toFixed(1)}%</text>`
+            : ''
+        }
+
+        ${indexed
+          .map(
+            (p) =>
+              `<text x="${xOf(p.idx).toFixed(1)}" y="${H - 10}" fill="${p.date === today ? 'var(--ink)' : 'var(--mut)'}" font-weight="${p.date === today ? '700' : '400'}" font-size="11" text-anchor="middle">${esc(fmtWeekdayShort(p.date))} ${p.date.slice(8).replace(/^0/, '')}</text>`
+          )
+          .join('')}
+
+        ${indexed
+          .map(
+            (p) =>
+              `<rect x="${Math.max(padL, xOf(p.idx) - stepW / 2).toFixed(1)}" y="${padT}" width="${Math.max(18, stepW).toFixed(1)}" height="${plotH}" fill="transparent" data-wpt-idx="${p.idx}" style="cursor:pointer"/>`
+          )
+          .join('')}
+      </svg>`;
+
+    el.querySelectorAll('[data-wpt-idx]').forEach((rect) => {
+      const p = indexed[Number(rect.dataset.wptIdx)];
+      rect.addEventListener('mousemove', (ev) => {
+        const lines = [`<strong>${esc(fmtWeekdayDate(p.date))}</strong>${p.future ? ' <span class="mut">(Upcoming)</span>' : ''}`];
+        if (!p.future && p.actualDowntimePct !== null) {
+          lines.push(
+            `Actual: <strong style="color:var(--acc)">${p.actualDowntimePct.toFixed(1)}%</strong> (${(100 - p.actualDowntimePct).toFixed(1)}% uptime · ${fmtDays(p.actualLost)} / ${p.activeTrucks})`
+          );
+          if (p.actualMa7 !== null) lines.push(`7-day MA: ${p.actualMa7.toFixed(1)}%`);
+        }
+        if (p.forecastDowntimePct !== null) {
+          const fParts = [];
+          if (p.forecastScheduledLost > 0) fParts.push(`${fmtDays(p.forecastScheduledLost)} sched`);
+          if (p.forecastOngoingLost > 0) fParts.push(`${fmtDays(p.forecastOngoingLost)} still off`);
+          if (p.forecastUnplannedLost > 0) fParts.push(`${fmtDays(p.forecastUnplannedLost)} est.`);
+          const fBreak = fParts.length ? ` (${fParts.join(' + ')})` : '';
+          lines.push(
+            `Forecast: <strong style="color:var(--pur)">${p.forecastDowntimePct.toFixed(1)}%</strong> (${(100 - p.forecastDowntimePct).toFixed(1)}% uptime · ${fmtDays(p.forecastLost)}${fBreak})`
+          );
+        }
+        if (p.momentumDowntimePct !== null) {
+          lines.push(
+            `Momentum: <strong style="color:var(--warn)">${p.momentumDowntimePct.toFixed(1)}%</strong> (${(100 - p.momentumDowntimePct).toFixed(1)}% uptime)`
+          );
+        }
+        if (!p.future && p.actualDowntimePct !== null && p.forecastDowntimePct !== null) {
+          const diff = p.forecastDowntimePct - p.actualDowntimePct;
+          lines.push(`<span class="mut">Forecast diff: ${diff > 0 ? '+' : ''}${diff.toFixed(1)} pts</span>`);
+        }
+        showTip(ev, lines.join('<br>'));
+      });
+      rect.addEventListener('mouseleave', hideTip);
+    });
+  }
+
+  function openWeeklyGraphDrawer(analytics, initialWeek) {
+    let activeWeek = initialWeek;
+
+    const renderDrawer = () => {
+      const pred = activeWeek.prediction || {
+        mode: 'backtest',
+        anchorDate: '',
+        slopePerDay: null,
+        actualUptimePct: activeWeek.availabilityPct,
+        forecastUptimePct: null,
+        forecastRemainingUptimePct: null,
+        momentumUptimePct: null,
+        forecastErrorPct: null,
+        momentumErrorPct: null,
+        points: [],
+      };
+      const isBacktest = pred.mode === 'backtest';
+      const isLive = pred.mode === 'live';
+
+      const modeBadge = isBacktest
+        ? `<span class="pill">Completed · Backtest</span>`
+        : isLive
+        ? `<span class="pill" style="background:var(--accbg);color:var(--acc)">In progress · Live projection</span>`
+        : `<span class="pill">Upcoming · Forecast</span>`;
+
+      const modeSub = isBacktest
+        ? `Comparing real Mon–Sun downtime against what Forecast & Momentum predicted entering the week (as of ${fmtWeekdayDate(pred.anchorDate)}).`
+        : isLive
+        ? `Actual downtime through ${fmtDateShort(analytics.today)}, plus live Forecast (scheduled + still off + baseline) and Momentum through ${fmtWeekdayDate(activeWeek.endDate)}.`
+        : `Projected Mon–Sun downtime using scheduled incidents, ongoing carry-forward, recent baseline, and current momentum (as of ${fmtDateShort(pred.anchorDate)}).`;
+
+      const fmtErr = (err) => {
+        if (err === null || err === undefined) return 'Need prior week data';
+        const abs = Math.abs(err);
+        const col = abs <= 2 ? 'var(--ok)' : abs <= 5 ? 'var(--warn)' : 'var(--bad)';
+        return `<span style="color:${col};font-weight:600">${err > 0 ? '+' : ''}${err.toFixed(1)} pts vs actual</span>`;
+      };
+
+      const pts = pred.points || [];
+      const hasAnyPrediction = pts.some((p) => p.forecastDowntimePct !== null || p.momentumDowntimePct !== null);
+
+      openDrawer('weekly_graph', 900);
+      const dr = document.getElementById('odDrawer');
+      dr.innerHTML = `
+        <div class="od-drawer-head">
+          <div>
+            <h2>Actual vs Prediction — ${esc(activeWeek.label)}</h2>
+          </div>
+          <button type="button" class="sm" id="odWgClose" aria-label="Close">✕</button>
+        </div>
+        <div class="od-drawer-body" style="gap:16px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div class="od-wk-picker" role="tablist" aria-label="Switch week">
+              ${(analytics.weeks || [])
+                .map(
+                  (wk) => `
+                <button type="button" role="tab" aria-selected="${wk.index === activeWeek.index ? 'true' : 'false'}"
+                  class="od-wk-pick-btn ${wk.index === activeWeek.index ? 'on' : ''}" data-wg-pick="${wk.index}">
+                  ${wk.status === 'in_progress' ? `<span class="od-wk-live-dot"></span>` : ''}
+                  W${wk.index} (${esc(fmtWeekRangeShort(wk.startDate, wk.endDate))})
+                </button>`
+                )
+                .join('')}
+            </div>
+            ${modeBadge}
+          </div>
+
+          <p class="mut" style="margin:0;font-size:13px">${esc(modeSub)}</p>
+
+          <div class="od-ov-wk-kpis" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:0">
+            <div class="od-ov-wk-tile">
+              <div class="od-ov-wk-k">${isLive ? 'Actual So Far' : 'Actual Week Uptime'}</div>
+              <div class="od-ov-wk-v" style="color:${uptimeColor(pred.actualUptimePct)}">
+                ${pred.actualUptimePct !== null ? `${pred.actualUptimePct.toFixed(1)}%` : '—'}
+              </div>
+              <div class="od-ov-wk-sub">
+                ${activeWeek.downtimePct !== null ? `${activeWeek.downtimePct.toFixed(1)}% downtime · ${fmtDays(activeWeek.adjustedLostDays)} billable` : 'No elapsed days yet'}
+              </div>
+            </div>
+
+            <div class="od-ov-wk-tile">
+              <div class="od-ov-wk-k">${isBacktest ? 'Pre-Week Forecast' : 'Forecast Week Uptime'}</div>
+              <div class="od-ov-wk-v" style="color:${pred.forecastUptimePct !== null ? uptimeColor(pred.forecastUptimePct) : 'var(--mut)'}">
+                ${pred.forecastUptimePct !== null ? `${pred.forecastUptimePct.toFixed(1)}%` : '—'}
+              </div>
+              <div class="od-ov-wk-sub">
+                ${
+                  isBacktest
+                    ? fmtErr(pred.forecastErrorPct)
+                    : isLive && pred.forecastRemainingUptimePct !== null
+                    ? `Remaining days: <strong>${pred.forecastRemainingUptimePct.toFixed(1)}%</strong>`
+                    : pred.forecastUptimePct !== null
+                    ? 'Hybrid (scheduled + still off + baseline)'
+                    : 'Need prior week fleet data'
+                }
+              </div>
+            </div>
+
+            <div class="od-ov-wk-tile">
+              <div class="od-ov-wk-k">${isBacktest ? 'Pre-Week Momentum' : 'Momentum Week Uptime'}</div>
+              <div class="od-ov-wk-v" style="color:${pred.momentumUptimePct !== null ? uptimeColor(pred.momentumUptimePct) : 'var(--mut)'}">
+                ${pred.momentumUptimePct !== null ? `${pred.momentumUptimePct.toFixed(1)}%` : '—'}
+              </div>
+              <div class="od-ov-wk-sub">
+                ${
+                  isBacktest
+                    ? fmtErr(pred.momentumErrorPct)
+                    : pred.slopePerDay !== null
+                    ? `7d MA slope: ${pred.slopePerDay > 0 ? '+' : ''}${pred.slopePerDay.toFixed(2)}%/d`
+                    : 'Need 13+ days of prior data'
+                }
+              </div>
+            </div>
+          </div>
+
+          <div class="od-card" style="padding:16px 18px">
+            <div class="od-card-head" style="margin-bottom:10px">
+              <h3 class="od-card-title">Daily Downtime % — Mon to Sun</h3>
+              <div class="od-hm-legend">
+                <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Actual %</span>
+                <span><span style="display:inline-block;width:14px;height:2px;background:var(--ink);vertical-align:middle;margin-right:4px"></span>7d MA</span>
+                <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--pur);vertical-align:middle;margin-right:4px"></span>Forecast</span>
+                <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--warn);vertical-align:middle;margin-right:4px"></span>Momentum</span>
+                <span><span style="display:inline-block;width:14px;border-top:2px dashed var(--ok);vertical-align:middle;margin-right:4px"></span>8% Target</span>
+              </div>
+            </div>
+            <div class="od-chart-box" id="odWgChart"></div>
+            ${
+              !hasAnyPrediction
+                ? `<p class="mut" style="margin:10px 0 0;font-size:12.5px">Not enough prior fleet history before ${esc(fmtDateShort(activeWeek.startDate))} to build a pre-week prediction.</p>`
+                : ''
+            }
+          </div>
+
+          <div class="od-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Day</th>
+                  <th class="num">Trucks</th>
+                  <th class="num">Actual Downtime</th>
+                  <th class="num">Forecast Downtime</th>
+                  <th class="num">Momentum Downtime</th>
+                  <th class="num">${isBacktest ? 'Forecast Diff' : 'Status'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${pts
+                  .map((p) => {
+                    const diff =
+                      !p.future && p.actualDowntimePct !== null && p.forecastDowntimePct !== null
+                        ? p.forecastDowntimePct - p.actualDowntimePct
+                        : null;
+                    const diffCol =
+                      diff === null
+                        ? 'var(--mut)'
+                        : Math.abs(diff) <= 3
+                        ? 'var(--ok)'
+                        : Math.abs(diff) <= 7
+                        ? 'var(--warn)'
+                        : 'var(--bad)';
+                    return `
+                    <tr>
+                      <td><strong>${esc(fmtWeekdayDate(p.date))}</strong>${p.date === analytics.today ? ' <span class="pill" style="font-size:10px;padding:1px 6px;background:var(--accbg);color:var(--acc)">Today</span>' : ''}</td>
+                      <td class="num">${p.activeTrucks}</td>
+                      <td class="num">${!p.future && p.actualDowntimePct !== null ? `<strong>${p.actualDowntimePct.toFixed(1)}%</strong> <span class="mut">(${fmtDays(p.actualLost)})</span>` : '—'}</td>
+                      <td class="num" style="color:var(--pur)">${p.forecastDowntimePct !== null ? `<strong>${p.forecastDowntimePct.toFixed(1)}%</strong> <span class="mut">(${fmtDays(p.forecastLost)})</span>` : '—'}</td>
+                      <td class="num" style="color:var(--warn)">${p.momentumDowntimePct !== null ? `<strong>${p.momentumDowntimePct.toFixed(1)}%</strong>` : '—'}</td>
+                      <td class="num" style="color:${diffCol}">${
+                        isBacktest
+                          ? diff !== null
+                            ? `${diff > 0 ? '+' : ''}${diff.toFixed(1)} pts`
+                            : '—'
+                          : p.future
+                          ? '<span class="mut">Projected</span>'
+                          : '<span class="mut">Actual</span>'
+                      }</td>
+                    </tr>`;
+                  })
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="od-drawer-foot">
+          <span class="mut" style="font-size:12.5px">Forecast Diff = Predicted Downtime % − Actual Downtime %</span>
+          <button type="button" class="pri" id="odWgClose2">Close</button>
+        </div>`;
+
+      mountWeeklyPredictionChart(document.getElementById('odWgChart'), activeWeek, analytics.today);
+
+      document.getElementById('odWgClose')?.addEventListener('click', closeDrawer);
+      document.getElementById('odWgClose2')?.addEventListener('click', closeDrawer);
+      dr.querySelectorAll('[data-wg-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = (analytics.weeks || []).find((x) => x.index === Number(btn.dataset.wgPick));
+          if (next) {
+            activeWeek = next;
+            state.selectedWeek = next.index;
+            renderDrawer();
+          }
+        });
+      });
+    };
+
+    renderDrawer();
   }
 
   function openWeeklyReportDrawer(analytics, week, trucksData) {

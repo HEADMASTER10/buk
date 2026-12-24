@@ -404,6 +404,145 @@ describe('Off Days — Momentum, Forecast & Fix First', () => {
     assert.ok(ready.forecast.lowLost !== null && ready.forecast.highLost !== null);
   });
 
+  it('projects daily momentum through the end of the current month and clamps to [0, 100]', () => {
+    const fleet = makeFleet(10, '2026-12-01');
+    // Rising downtime from Dec 15 onward: 1 truck off Dec 15-17, 2 off Dec 18-20, 4 off Dec 21-24
+    const incidents = [
+      makeIncident({ id: 'm1', unit: '101', startDate: '2026-12-15', endDate: '2026-12-24', party: 'Shop/Truck', reasonId: 'shp_engine' }),
+      makeIncident({ id: 'm2', unit: '102', startDate: '2026-12-18', endDate: '2026-12-24', party: 'Shop/Truck', reasonId: 'shp_engine' }),
+      makeIncident({ id: 'm3', unit: '103', startDate: '2026-12-21', endDate: '2026-12-24', party: 'Shop/Truck', reasonId: 'shp_engine' }),
+      makeIncident({ id: 'm4', unit: '104', startDate: '2026-12-21', endDate: '2026-12-24', party: 'Shop/Truck', reasonId: 'shp_engine' }),
+    ];
+
+    const res = computeOffdaysAnalytics({
+      month: '2026-12',
+      today: '2026-12-24',
+      incidents,
+      fleet,
+      reasons: REASONS,
+      freeHomeDaysPerMonth: 4,
+    });
+
+    assert.equal(res.dailySeries.length, 31);
+    assert.ok(res.momentum.slopePerDay !== null && res.momentum.slopePerDay > 0);
+    const todayPt = res.dailySeries.find((p) => p.date === '2026-12-24')!;
+    const futurePts = res.dailySeries.filter((p) => p.isForecast);
+    assert.equal(futurePts.length, 7);
+    assert.equal(todayPt.momentumPct, null);
+    assert.ok(todayPt.ma7 !== null);
+
+    // Every future day advances linearly by slopePerDay from today's 7d MA, clamped to [0, 100]
+    futurePts.forEach((p, idx) => {
+      const expected = Math.round(Math.min(100, Math.max(0, todayPt.ma7! + res.momentum.slopePerDay! * (idx + 1))) * 100) / 100;
+      assert.equal(p.momentumPct, expected);
+    });
+    assert.equal(res.momentum.projectedEndDayDowntimePct, futurePts[futurePts.length - 1].momentumPct);
+    assert.ok(res.momentum.projectedEomDowntimePct !== null);
+    assert.ok(res.momentum.projectedEomUptimePct !== null);
+    // Since downtime is accelerating upward, momentum-implied EOM uptime is lower than flat forecast uptime
+    assert.ok(res.momentum.projectedEomUptimePct! < res.forecast.projectedUptimePct!);
+  });
+
+  it('includes scheduled future incidents, ongoing carry-forward, free home-time allowance, and remaining-days forecast', () => {
+    const fleet = makeFleet(10, '2026-12-01');
+    // Scenario: Dec 24 (7 days left: Dec 25-31).
+    // - Clean Dec 1-23 (0 lost days, so baseline unplanned rate = 0%)
+    // - Unit 101 used 3 free Home days Dec 1-3, then schedules Dec 25-31 (7 days) -> Dec 25 free, Dec 26-31 = 6 billable
+    // - Unit 102 used 0 free Home days, schedules Dec 25-31 (7 days) -> Dec 25-28 free, Dec 29-31 = 3 billable
+    // - Unit 103 is Still Off (Shop/Truck, ongoing since Dec 24) -> carries forward 3 days (Dec 25-27 = 3 billable)
+    // - Unit 104 is Still Off (HR/No driver, ongoing since Dec 24) -> carries forward to month-end (Dec 25-31 = 7 billable)
+    // Total remaining billable = 6 + 3 + 3 + 7 = 19 lost days over 70 remaining truck-days!
+    const incidents = [
+      makeIncident({ id: 'h1-early', unit: '101', driver: 'Driver 101', startDate: '2026-12-01', endDate: '2026-12-03', party: 'Home time', reasonId: 'hom_scheduled' }),
+      makeIncident({ id: 'h1-xmas', unit: '101', driver: 'Driver 101', startDate: '2026-12-25', endDate: '2026-12-31', party: 'Home time', reasonId: 'hom_scheduled' }),
+      makeIncident({ id: 'h2-xmas', unit: '102', driver: 'Driver 102', startDate: '2026-12-25', endDate: '2026-12-31', party: 'Home time', reasonId: 'hom_scheduled' }),
+      makeIncident({ id: 's3-ong', unit: '103', driver: 'Driver 103', startDate: '2026-12-24', endDate: '', ongoing: true, party: 'Shop/Truck', reasonId: 'shp_engine' }),
+      makeIncident({ id: 'hr4-ong', unit: '104', driver: 'Driver 104', startDate: '2026-12-24', endDate: '', ongoing: true, party: 'HR/No driver', reasonId: 'hr_open_truck' }),
+    ];
+
+    const res = computeOffdaysAnalytics({
+      month: '2026-12',
+      today: '2026-12-24',
+      incidents,
+      fleet,
+      reasons: REASONS,
+      freeHomeDaysPerMonth: 4,
+    });
+
+    // Elapsed (Dec 1-24): only Unit 103 & 104 on Dec 24 = 2 billable lost days (Dec 1-3 home time was free)
+    assert.equal(res.current.offDays, 2);
+    // Remaining (Dec 25-31): 9 scheduled billable + 10 ongoing billable + 0 unplanned = 19 lost / 70 cap
+    assert.equal(res.forecast.status, 'ok');
+    assert.equal(res.forecast.remainingCapacity, 70);
+    assert.equal(res.forecast.scheduledFutureBillableDays, 9);
+    assert.equal(res.forecast.ongoingProjectedBillableDays, 10);
+    assert.equal(res.forecast.unplannedExpectedDays, 0);
+    assert.equal(res.forecast.remainingProjectedLost, 19);
+    assert.equal(res.forecast.remainingDowntimePct, 27.14);
+    assert.equal(res.forecast.remainingUptimePct, 72.86);
+    // Full-month forecast: (2 + 19) = 21 lost / 310 capacity = 6.77% downtime -> 93.23% uptime
+    assert.equal(res.forecast.projectedCapacity, 310);
+    assert.equal(res.forecast.projectedLost, 21);
+    assert.equal(res.forecast.projectedUptimePct, 93.23);
+    // Daily forecast varies day-by-day (Dec 29 has Unit 101, 102, 104 = 3 billable = 30% downtime)
+    const dec29 = res.dailySeries.find((p) => p.date === '2026-12-29')!;
+    assert.equal(dec29.isForecast, true);
+    assert.equal(dec29.downtimePct, 30);
+    assert.equal(dec29.scheduledLost, 2);
+    assert.equal(dec29.ongoingLost, 1);
+  });
+
+  it('builds per-week backtest predictions for completed weeks and live projections for in-progress weeks', () => {
+    const fleet = makeFleet(10, '2026-11-15');
+    // Steady 1 truck off Nov 15 – Dec 13 (10% daily downtime -> 90% uptime)
+    // Then Dec 14 – Dec 20 (W3) spikes to 2 trucks off (20% downtime -> 80% uptime)
+    // And Dec 25 – Dec 27 (remaining days of W4, today = Dec 24) has 3 scheduled trucks off
+    const incidents = [
+      makeIncident({ id: 'w-base', unit: '101', startDate: '2026-11-15', endDate: '2026-12-24', party: 'Shop/Truck', reasonId: 'shp_engine' }),
+      makeIncident({ id: 'w3-spike', unit: '102', startDate: '2026-12-14', endDate: '2026-12-20', party: 'Shop/Truck', reasonId: 'shp_tires_brakes' }),
+      makeIncident({ id: 'w4-xmas1', unit: '102', startDate: '2026-12-25', endDate: '2026-12-27', party: 'Shop/Truck', reasonId: 'shp_parts' }),
+      makeIncident({ id: 'w4-xmas2', unit: '103', startDate: '2026-12-25', endDate: '2026-12-27', party: 'Shop/Truck', reasonId: 'shp_parts' }),
+      makeIncident({ id: 'w4-xmas3', unit: '104', startDate: '2026-12-25', endDate: '2026-12-27', party: 'Shop/Truck', reasonId: 'shp_parts' }),
+    ];
+
+    const res = computeOffdaysAnalytics({
+      month: '2026-12',
+      today: '2026-12-24',
+      incidents,
+      fleet,
+      reasons: REASONS,
+      freeHomeDaysPerMonth: 4,
+    });
+
+    // W3 (Dec 14-20) is completed -> backtest mode anchored on Sun Dec 13
+    const w3 = res.weeks[2];
+    assert.equal(w3.prediction.mode, 'backtest');
+    assert.equal(w3.prediction.anchorDate, '2026-12-13');
+    assert.equal(w3.prediction.points.length, 7);
+    assert.equal(w3.prediction.actualUptimePct, 80);
+    // Prior week (Dec 7-13) had 10% downtime -> entering W3 forecast predicts ~86-90% uptime (positive error vs 80% actual)
+    assert.ok(w3.prediction.forecastUptimePct !== null && w3.prediction.forecastUptimePct > 80);
+    assert.ok(w3.prediction.forecastErrorPct !== null && w3.prediction.forecastErrorPct > 0);
+    // Momentum entering W3 from steady 10% downtime predicts 90% uptime (+10 pts error vs 80% actual)
+    assert.equal(w3.prediction.momentumUptimePct, 90);
+    assert.equal(w3.prediction.momentumErrorPct, 10);
+
+    // W4 (Dec 21-27) is in_progress on Thu Dec 24 -> live mode with 4 actual days + 3 future projected days
+    const w4 = res.weeks[3];
+    assert.equal(w4.prediction.mode, 'live');
+    assert.equal(w4.prediction.anchorDate, '2026-12-24');
+    assert.equal(w4.prediction.points.length, 7);
+    const futureW4 = w4.prediction.points.filter((p) => p.future);
+    assert.equal(futureW4.length, 3);
+    // Each future day (Dec 25-27) has 3 scheduled trucks off + baseline unplanned on remaining 7 trucks -> >30% downtime
+    for (const p of futureW4) {
+      assert.ok(p.forecastDowntimePct !== null && p.forecastDowntimePct >= 30);
+      assert.equal(p.forecastScheduledLost, 3);
+      assert.ok(p.momentumDowntimePct !== null);
+    }
+    assert.ok(w4.prediction.forecastRemainingUptimePct !== null && w4.prediction.forecastRemainingUptimePct <= 70);
+  });
+
   it('computes Fix First uptime % gained if top cause is halved', () => {
     const fleet = makeFleet(10, '2026-11-01');
     // 10 trucks * 10 days = 100 capacity. 20 lost days (Shop/Truck) -> 20% downtime -> 80% uptime.
