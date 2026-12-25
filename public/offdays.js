@@ -66,6 +66,7 @@
     { id: 'weeks', label: 'Weeks' },
     { id: 'incidents', label: 'Incidents' },
     { id: 'trucks', label: 'Trucks' },
+    { id: 'ai-audit', label: 'AI Load Audit' },
     { id: 'settings', label: 'Settings' },
   ];
 
@@ -78,6 +79,23 @@
     analytics: null,
     incidentsData: null,
     trucksData: null,
+    aiAudit: {
+      groups: null,
+      loadingGroups: false,
+      scope: 'single', // 'single' | 'all'
+      unit: '',
+      chatId: '',
+      fromDate: '',
+      toDate: '',
+      maxGapHours: 6,
+      refreshTelegram: false,
+      running: false,
+      error: '',
+      result: null,
+      matrixOnlyFlagged: false,
+      matrixSearch: '',
+      gapFilter: 'flagged', // 'flagged' | 'flagged_overnight' | 'all'
+    },
     incFilter: {
       q: '',
       month: '', // '' = selected month or 'ALL'
@@ -228,9 +246,52 @@
     return `${fmtNum(v)} day${v === 1 ? '' : 's'}`;
   };
 
+  const incParties = (obj) => {
+    if (!obj) return [];
+    if (Array.isArray(obj.parties) && obj.parties.length) return obj.parties;
+    return obj.party ? [obj.party] : [];
+  };
+
   const partyPill = (party) => {
     const col = PARTY_COLORS[party] || '#94a3b8';
     return `<span class="od-party-pill" style="--p-color:${col}"><span class="od-party-dot"></span>${esc(party)}</span>`;
+  };
+
+  const partyPills = (partiesOrSingle, opts = {}) => {
+    const list = Array.isArray(partiesOrSingle)
+      ? partiesOrSingle.filter(Boolean)
+      : partiesOrSingle
+      ? [partiesOrSingle]
+      : [];
+    if (!list.length) return '';
+    if (list.length === 1) return partyPill(list[0]);
+    const splitTxt = opts.showSplit ? `<span class="od-split-badge" title="Lost days are split equally across ${list.length} tags (no double-counting)">÷${list.length} split</span>` : '';
+    return `<span class="od-party-pills">${list.map((p) => partyPill(p)).join('')}${splitTxt}</span>`;
+  };
+
+  const cellBgForParties = (parties) => {
+    if (!parties || !parties.length) return '#94a3b8';
+    if (parties.length === 1) return PARTY_COLORS[parties[0]] || '#94a3b8';
+    const step = 100 / parties.length;
+    const stops = parties.map((p, i) => {
+      const col = PARTY_COLORS[p] || '#94a3b8';
+      return `${col} ${(i * step).toFixed(1)}% ${((i + 1) * step).toFixed(1)}%`;
+    });
+    return `linear-gradient(135deg, ${stops.join(', ')})`;
+  };
+
+  const cellLabelForParties = (parties, compact = false) => {
+    if (!parties || !parties.length) return '';
+    if (parties.length === 1) {
+      return compact ? PARTY_SHORT[parties[0]] || '' : PARTY_MEDIUM[parties[0]] || PARTY_SHORT[parties[0]] || '';
+    }
+    if (compact) {
+      return `${PARTY_SHORT[parties[0]] || ''}+`;
+    }
+    return parties
+      .slice(0, 2)
+      .map((p) => PARTY_SHORT[p] || p.slice(0, 3))
+      .join('/') + (parties.length > 2 ? '+' : '');
   };
 
   const bandBadge = (band) => {
@@ -348,7 +409,7 @@
   }
 
   function renderShellHtml(bodyHtml) {
-    const showMonthPicker = state.tab !== 'settings';
+    const showMonthPicker = state.tab !== 'settings' && state.tab !== 'ai-audit';
     const curMonthLbl = state.month ? monthLabel(state.month) : 'Loading...';
     const ongoing = state.bootstrap?.ongoingCount || 0;
 
@@ -442,6 +503,8 @@
       const data = await api(`/offdays/trucks?month=${encodeURIComponent(state.month)}`);
       state.trucksData = data;
       renderTrucks(body, data);
+    } else if (state.tab === 'ai-audit') {
+      await renderAiAudit(body);
     } else if (state.tab === 'settings') {
       await loadBootstrap(true);
       renderSettings(body);
@@ -534,7 +597,7 @@
           <div class="od-ov-wk-sub">
             ${
               w.biggestSingleLoss
-                ? `Biggest: Unit ${esc(w.biggestSingleLoss.unit)} (${esc(fmtDays(w.biggestSingleLoss.days))} · ${esc(w.biggestSingleLoss.party)})`
+                ? `Biggest: Unit ${esc(w.biggestSingleLoss.unit)} (${esc(fmtDays(w.biggestSingleLoss.days))} · ${esc(incParties(w.biggestSingleLoss).join(' + '))})`
                 : 'Clean week across the fleet.'
             }
           </div>
@@ -856,7 +919,7 @@
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                           <strong>Unit ${esc(s.unit)}</strong>
                           ${s.driver ? `<span class="mut">${esc(s.driver)}</span>` : ''}
-                          ${partyPill(s.party)}
+                          ${partyPills(incParties(s), { showSplit: true })}
                         </div>
                         <div class="mut" style="font-size:12.5px;margin-top:4px">
                           Since ${esc(fmtDateShort(s.startDate))} · <strong>${s.daysSoFar}d so far</strong> · ${esc(s.reasonName)}
@@ -1647,12 +1710,14 @@
                             const c = t.cellByDate.get(day.date);
                             if (!c) return `<td><div class="od-wm-cell inactive"></div></td>`;
                             if (c.party) {
-                              const col = PARTY_COLORS[c.party] || '#94a3b8';
-                              const lbl = PARTY_MEDIUM[c.party] || PARTY_SHORT[c.party] || '';
+                              const ps = incParties(c);
+                              const bg = cellBgForParties(ps);
+                              const lbl = cellLabelForParties(ps, false);
                               const inc = c.incidentId ? t.incById.get(c.incidentId) : null;
                               const noteSnap = inc?.note ? `${inc.note.slice(0, 80)}${inc.note.length > 80 ? '…' : ''}` : '';
-                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><strong>${esc(c.party)}</strong> — ${esc(c.reasonName)}${inc?.ongoing ? ' · <strong>Still off</strong>' : ''}${c.freeHome ? ' · Free home day' : ''}${noteSnap ? `<br><span class="mut">${esc(noteSnap)}</span>` : ''}<br><span class="mut">Click to view note &amp; days off</span>`;
-                              return `<td><button type="button" class="od-wm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col}"
+                              const splitHint = ps.length > 1 ? ` (split ÷${ps.length})` : '';
+                              const tip = `Unit ${esc(t.unit)}${t.driver ? ` (${esc(t.driver)})` : ''} · ${esc(fmtWeekdayDate(day.date))}<br><strong>${esc(ps.join(' + '))}</strong>${esc(splitHint)} — ${esc(c.reasonName)}${inc?.ongoing ? ' · <strong>Still off</strong>' : ''}${c.freeHome ? ' · Free home day' : ''}${noteSnap ? `<br><span class="mut">${esc(noteSnap)}</span>` : ''}<br><span class="mut">Click to view note &amp; days off</span>`;
+                              return `<td><button type="button" class="od-wm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${bg}"
                                 data-wm-inc-unit="${esc(t.unit)}" data-wm-inc-id="${esc(c.incidentId || '')}" data-wm-tip="${esc(tip)}">${esc(lbl)}</button></td>`;
                             }
                             if (!c.active) {
@@ -1833,8 +1898,9 @@
       : inc.endDate && inc.endDate !== inc.startDate
       ? `${fmtDateShort(inc.startDate)} – ${fmtDateShort(inc.endDate)}`
       : fmtDateShort(inc.startDate);
+    const tagLabel = incParties(inc).join(' + ');
     const ok = await ask({
-      title: `Delete ${inc.party} tag for Unit ${inc.unit}?`,
+      title: `Delete ${tagLabel} tag for Unit ${inc.unit}?`,
       body: `${span}${inc.reasonName ? ' · ' + inc.reasonName : ''}. This removes the tag from weeks, trucks, and stats.`,
       confirm: 'Delete',
       danger: true,
@@ -1845,7 +1911,7 @@
         reason: 'Deleted by user',
         expectedVersion: inc.version,
       });
-      toast(`Deleted ${inc.party} tag for Unit ${inc.unit}`);
+      toast(`Deleted ${tagLabel} tag for Unit ${inc.unit}`);
       if (closeAfter) {
         state.logForm = null;
         closeDrawer();
@@ -1968,7 +2034,7 @@
                           <td class="od-num" style="white-space:nowrap">${dateStr}</td>
                           <td class="num"><strong>${esc(durStr)}</strong></td>
                           <td>
-                            ${partyPill(inc.party)}
+                            ${partyPills(incParties(inc), { showSplit: true })}
                             <div class="mut" style="font-size:12.5px;margin-top:4px">${esc(inc.reasonName)}${inc.reasonActive ? '' : ' <span style="opacity:.7">(hidden)</span>'}</div>
                           </td>
                           <td class="od-note-cell">
@@ -2122,11 +2188,13 @@
                       ${t.cells
                         .map((c) => {
                           if (c.party) {
-                            const col = PARTY_COLORS[c.party] || '#94a3b8';
-                            const lbl = PARTY_SHORT[c.party] || '';
-                            return `<td><button type="button" class="od-hm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${col};border:0;padding:0;cursor:pointer"
+                            const ps = incParties(c);
+                            const bg = cellBgForParties(ps);
+                            const lbl = cellLabelForParties(ps, true);
+                            const splitTxt = ps.length > 1 ? ` · split ÷${ps.length}` : '';
+                            return `<td><button type="button" class="od-hm-cell hit ${c.freeHome ? 'free-home' : ''}" style="background:${bg};border:0;padding:0;cursor:pointer"
                               data-hm-tag-unit="${esc(t.unit)}" data-hm-tag-inc="${esc(c.incidentId || '')}"
-                              data-cell-tip="${esc(`Unit ${t.unit} · ${fmtDateShort(c.date)} · ${c.party} (${c.reasonName})${c.freeHome ? ' · Free home day' : ''} — Click to read note`)}">${esc(lbl)}</button></td>`;
+                              data-cell-tip="${esc(`Unit ${t.unit} · ${fmtDateShort(c.date)} · ${ps.join(' + ')} (${c.reasonName})${splitTxt}${c.freeHome ? ' · Free home day' : ''} — Click to read note`)}">${esc(lbl)}</button></td>`;
                           }
                           if (!c.active) {
                             const tip =
@@ -2239,7 +2307,7 @@
       </div>
       <div class="od-drawer-body">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          ${partyPill(inc.party)}
+          ${partyPills(incParties(inc), { showSplit: true })}
           <span style="font-weight:700;font-size:16px;color:var(--ink)">${esc(inc.reasonName || '')}</span>
           ${inc.ongoing ? `<span class="pill warn" style="font-size:12px">Still off</span>` : ''}
         </div>
@@ -2393,7 +2461,7 @@
                     return `
                     <div class="od-tl-item" style="--p-color:${col}">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                        ${partyPill(inc.party)}
+                        ${partyPills(incParties(inc), { showSplit: true })}
                         <span class="mut od-num" style="font-size:12.5px">${esc(span)}</span>
                       </div>
                       <div style="font-weight:600;font-size:13.5px">${esc(inc.reasonName)} ${inc.loadNo ? `· <code>Load ${esc(inc.loadNo)}</code>` : ''}</div>
@@ -2771,6 +2839,14 @@
       : preset?.endDate || '';
     const initOngoing = existingInc ? Boolean(existingInc.ongoing) : !initEnd;
 
+    const initParties = existingInc
+      ? incParties(existingInc)
+      : Array.isArray(preset?.parties)
+      ? preset.parties.filter(Boolean)
+      : preset?.party
+      ? [preset.party]
+      : [];
+
     state.logForm = {
       id: existingInc?.id || null,
       expectedVersion: existingInc?.version || null,
@@ -2779,10 +2855,11 @@
       startDate: initStart,
       endDate: initEnd,
       ongoing: initOngoing,
-      party: existingInc?.party || '',
+      party: initParties[0] || '',
+      parties: initParties,
       reasonId: existingInc?.reasonId || '',
-      loadNo: existingInc?.loadNo || '',
-      note: existingInc?.note || '',
+      loadNo: existingInc?.loadNo || preset?.loadNo || '',
+      note: existingInc?.note || preset?.note || '',
       showCalendar: false,
       calMonth: initStart.slice(0, 7),
       calPickStep: initEnd ? 0 : 1, // 0 = next tap sets start, 1 = next tap sets end
@@ -2864,9 +2941,15 @@
     if (!dr || !f || !bs) return;
 
     const today = bs.today;
-    const partyReasons = f.party
-      ? bs.reasons.filter((r) => r.party === f.party && (r.active || r.id === f.reasonId))
+    const selectedParties = Array.isArray(f.parties) && f.parties.length ? f.parties : f.party ? [f.party] : [];
+    const primaryParty = selectedParties[0] || '';
+    const partyReasons = selectedParties.length
+      ? bs.reasons.filter((r) => selectedParties.includes(r.party) && (r.active || r.id === f.reasonId))
       : [];
+    const splitShareText =
+      selectedParties.length > 1
+        ? `Equal split: ${(1 / selectedParties.length).toFixed(2).replace(/0$/, '')}d per tag per day (no double-counting)`
+        : '';
     const wc = wordCount(f.note);
     const isAutoCount = !f.endDate || f.ongoing;
     const preview = computePreviewText(f, today);
@@ -2937,18 +3020,19 @@
           </div>
         </div>
 
-        <!-- Section 3: Cause (Party & Reason) -->
+        <!-- Section 3: Cause (Multi-Tag Parties & Reason) -->
         <div class="od-form-section">
           <div class="od-form-sec-head">
-            <span class="od-form-sec-title">3 · Cause *</span>
-            ${f.party ? partyPill(f.party) : `<span class="mut" style="font-size:11.5px">Select party</span>`}
+            <span class="od-form-sec-title">3 · Cause Tags * <span class="mut" style="font-weight:400;text-transform:none">(pick 1 or more)</span></span>
+            ${selectedParties.length ? partyPills(selectedParties) : `<span class="mut" style="font-size:11.5px">Select 1+ tags</span>`}
           </div>
 
           <div class="od-party-grid">
             ${bs.parties
               .map((p) => {
                 const col = PARTY_COLORS[p] || '#94a3b8';
-                return `<button type="button" class="od-party-btn ${f.party === p ? 'on' : ''}" style="--p-color:${col}" data-pick-party="${esc(p)}">
+                const isOn = selectedParties.includes(p);
+                return `<button type="button" class="od-party-btn ${isOn ? 'on' : ''}" style="--p-color:${col}" data-pick-party="${esc(p)}" aria-pressed="${isOn ? 'true' : 'false'}">
                   <span class="od-party-dot"></span>
                   <span>${esc(p)}</span>
                 </button>`;
@@ -2956,33 +3040,54 @@
               .join('')}
           </div>
 
+          ${
+            splitShareText
+              ? `<div class="od-split-note">${esc(splitShareText)}</div>`
+              : ''
+          }
+
           <div>
             <div style="display:flex;align-items:flex-end;gap:8px">
               <label style="flex:1">Reason *
-                <select id="odReasonSelect" ${!f.party ? 'disabled' : ''}>
+                <select id="odReasonSelect" ${!selectedParties.length ? 'disabled' : ''}>
                   ${
-                    f.party
+                    selectedParties.length
                       ? `<option value="">-- Choose reason --</option>
-                         ${partyReasons
-                           .map(
-                             (r) =>
-                               `<option value="${esc(r.id)}" ${f.reasonId === r.id ? 'selected' : ''}>${esc(r.name)}${r.active ? '' : ' (hidden)'}</option>`
-                           )
-                           .join('')}`
-                      : `<option value="">Select a party above first</option>`
+                         ${
+                           selectedParties.length === 1
+                             ? partyReasons
+                                 .map(
+                                   (r) =>
+                                     `<option value="${esc(r.id)}" ${f.reasonId === r.id ? 'selected' : ''}>${esc(r.name)}${r.active ? '' : ' (hidden)'}</option>`
+                                 )
+                                 .join('')
+                             : selectedParties
+                                 .map((sp) => {
+                                   const grp = partyReasons.filter((r) => r.party === sp);
+                                   if (!grp.length) return '';
+                                   return `<optgroup label="${esc(sp)}">${grp
+                                     .map(
+                                       (r) =>
+                                         `<option value="${esc(r.id)}" ${f.reasonId === r.id ? 'selected' : ''}>${esc(r.name)}${r.active ? '' : ' (hidden)'}</option>`
+                                     )
+                                     .join('')}</optgroup>`;
+                                 })
+                                 .join('')
+                         }`
+                      : `<option value="">Select a party tag above first</option>`
                   }
                 </select>
               </label>
               ${
-                f.party
+                primaryParty
                   ? `<button type="button" class="sm" id="odToggleNewReason" style="height:36px;white-space:nowrap">${f.addingReason ? 'Cancel' : '+ New'}</button>`
                   : ''
               }
             </div>
             ${
-              f.party && f.addingReason
+              primaryParty && f.addingReason
                 ? `<div class="od-inline-new">
-                    <input type="text" id="odNewReasonInput" value="${esc(f.newReasonName)}" placeholder="New ${esc(f.party)} reason...">
+                    <input type="text" id="odNewReasonInput" value="${esc(f.newReasonName)}" placeholder="New ${esc(primaryParty)} reason...">
                     <button type="button" class="sm pri" id="odSaveNewReason">Add</button>
                   </div>`
                 : ''
@@ -3231,9 +3336,23 @@
 
     document.querySelectorAll('[data-pick-party]').forEach((b) => {
       b.addEventListener('click', () => {
-        f.party = b.dataset.pickParty;
-        const firstReason = state.bootstrap.reasons.find((r) => r.party === f.party && r.active);
-        f.reasonId = firstReason ? firstReason.id : '';
+        const picked = b.dataset.pickParty;
+        const cur = Array.isArray(f.parties) ? [...f.parties] : f.party ? [f.party] : [];
+        const idx = cur.indexOf(picked);
+        if (idx >= 0) {
+          cur.splice(idx, 1);
+        } else {
+          cur.push(picked);
+        }
+        f.parties = cur;
+        f.party = cur[0] || '';
+        const curReason = state.bootstrap.reasons.find((r) => r.id === f.reasonId);
+        if (!curReason || !cur.includes(curReason.party)) {
+          const firstReason = cur.length
+            ? state.bootstrap.reasons.find((r) => r.party === cur[0] && r.active)
+            : null;
+          f.reasonId = firstReason ? firstReason.id : '';
+        }
         f.addingReason = false;
         paintLogDrawer();
       });
@@ -3315,8 +3434,9 @@
       f.error = 'End date cannot be before start date.';
       return paintLogDrawer();
     }
-    if (!f.party) {
-      f.error = 'Please choose a party.';
+    const selectedParties = Array.isArray(f.parties) && f.parties.length ? f.parties : f.party ? [f.party] : [];
+    if (!selectedParties.length) {
+      f.error = 'Please choose at least one party tag.';
       return paintLogDrawer();
     }
     if (!f.reasonId) {
@@ -3334,7 +3454,8 @@
       endDate: isOngoing ? '' : f.endDate,
       ongoing: isOngoing,
       hoursLost: null,
-      party: f.party,
+      party: selectedParties[0],
+      parties: selectedParties,
       reasonId: f.reasonId,
       loadNo: f.loadNo.trim(),
       note: f.note.trim(),
@@ -3394,7 +3515,7 @@
                   <span class="mut" style="font-size:12px">${esc(fmtDateTime(v.savedAt))}</span>
                 </div>
                 <div style="font-size:13px">
-                  ${partyPill(v.party)} <span style="margin-left:6px">${esc(v.reasonName)}</span>
+                  ${partyPills(incParties(v), { showSplit: true })} <span style="margin-left:6px">${esc(v.reasonName)}</span>
                 </div>
                 <div class="mut od-num" style="font-size:12.5px">
                   Dates: ${esc(v.startDate)}${v.ongoing ? ' – Still off' : v.hoursLost ? ` (${v.hoursLost}h)` : v.endDate && v.endDate !== v.startDate ? ' – ' + esc(v.endDate) : ''}
@@ -3950,12 +4071,16 @@
       .sort((a, b) => b.daysOff - a.daysOff || a.unit.localeCompare(b.unit, undefined, { numeric: true }));
     const cleanAssignedCount = assignedCount - affectedAssigned.length;
 
-    // Causes breakdown across assigned trucks (raw days off)
+    // Causes breakdown across assigned trucks (raw days off, equal-split across multi-tag incidents)
     const causeTotals = new Map();
     for (const t of affectedAssigned) {
       for (const c of t.offCells) {
         const wgt = c.hoursLost ? c.hoursLost / 24 : 1;
-        causeTotals.set(c.party, (causeTotals.get(c.party) || 0) + wgt);
+        const ps = incParties(c);
+        const share = ps.length ? wgt / ps.length : wgt;
+        for (const p of ps) {
+          causeTotals.set(p, (causeTotals.get(p) || 0) + share);
+        }
       }
     }
     const causes = [...causeTotals.entries()]
@@ -4767,6 +4892,756 @@
         toast('Downloaded both report slides');
       } catch (err) {
         toast(err.message || 'Download failed', 'bad');
+      }
+    });
+  }
+
+  // ───────────────────────── TAB 5: AI LOAD AUDIT (STANDALONE MATRIX) ─────────────────────────
+  function fmtHoursCompact(hours, timeKnown = true) {
+    if (hours === null || hours === undefined) return '';
+    if (!timeKnown) {
+      const d = Math.max(1, Math.round(hours / 24));
+      return `~${d}d`;
+    }
+    const h = Math.round(hours * 10) / 10;
+    if (h >= 24) {
+      const d = Math.floor(h / 24);
+      const rem = Math.round((h - d * 24) * 10) / 10;
+      return rem > 0 ? `${d}d${Math.round(rem)}h` : `${d}d`;
+    }
+    return `${Number.isInteger(h) ? h : h.toFixed(1)}h`;
+  }
+
+  function fmtLoadStamp(date, time) {
+    if (!date) return '—';
+    return time ? `${fmtDateShort(date)} ${time}` : `${fmtDateShort(date)} (no time)`;
+  }
+
+  async function renderAiAudit(container) {
+    const ai = state.aiAudit;
+    const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
+
+    // Initialize default date range (1st of current selected month -> today or 30th)
+    if (!ai.fromDate || !ai.toDate) {
+      const ym = state.month || today.slice(0, 7);
+      const [y, m] = ym.split('-').map(Number);
+      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      const endOfMo = `${ym}-${String(lastDay).padStart(2, '0')}`;
+      ai.fromDate = `${ym}-01`;
+      ai.toDate = ym === today.slice(0, 7) ? today : endOfMo;
+    }
+
+    if (!ai.groups && !ai.loadingGroups) {
+      ai.loadingGroups = true;
+      container.innerHTML = `<div class="od-loading"><div class="od-skel" style="height:140px"></div><div class="od-skel" style="height:260px"></div></div>`;
+      try {
+        ai.groups = await api('/offdays/ai-audit/groups');
+        if (!ai.unit && ai.groups.groups?.length) {
+          ai.unit = ai.groups.groups[0].unit;
+          ai.chatId = ai.groups.groups[0].chatId;
+        }
+      } catch (err) {
+        ai.error = err.message || 'Could not load Telegram pinned groups';
+      } finally {
+        ai.loadingGroups = false;
+      }
+    }
+
+    paintAiAudit(container);
+  }
+
+  function paintAiAudit(container) {
+    const ai = state.aiAudit;
+    const groupsData = ai.groups;
+    const groups = groupsData?.groups || [];
+    const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
+    const res = ai.result;
+
+    // Filter matrix trucks
+    const allMatrixTrucks = res?.trucks || [];
+    const q = ai.matrixSearch.trim().toLowerCase();
+    const visibleTrucks = allMatrixTrucks.filter((t) => {
+      if (ai.matrixOnlyFlagged && t.flaggedCount === 0 && t.overnightCount === 0) return false;
+      if (q && !`${t.unit} ${t.driver} ${t.chatTitle}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    // Flatten gaps across visible trucks for the inspection list
+    const allGaps = [];
+    for (const t of visibleTrucks) {
+      for (const g of t.gaps || []) {
+        allGaps.push({ truck: t, gap: g });
+      }
+    }
+    const filteredGaps = allGaps.filter(({ gap }) => {
+      if (ai.gapFilter === 'flagged') return gap.status === 'flagged';
+      if (ai.gapFilter === 'flagged_overnight') return gap.status === 'flagged' || gap.status === 'overnight';
+      return true;
+    });
+    filteredGaps.sort((a, b) => {
+      const rank = { flagged: 3, overnight: 2, ok: 1 };
+      return (
+        (rank[b.gap.status] - rank[a.gap.status]) ||
+        (b.gap.gapHours - a.gap.gapHours) ||
+        a.gap.prevDelDate.localeCompare(b.gap.prevDelDate)
+      );
+    });
+
+    const curYm = (ai.fromDate || today).slice(0, 7);
+
+    container.innerHTML = `
+      <!-- Controls Card -->
+      <section class="od-card od-ai-controls">
+        <div class="od-card-head" style="margin-bottom:12px">
+          <div>
+            <h3 class="od-card-title">AI Pinned-Message Load &amp; Gap Audit</h3>
+            <p class="od-card-sub">
+              Reads pinned loads from Telegram groups, extracts PU &amp; DEL dates/times, and flags gaps exceeding your hour threshold.
+              <strong>Read-only:</strong> nothing is added to Weeks or Trucks unless you click <em>+ Log Off-Day</em>.
+            </p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="pill ${groupsData?.groqConfigured ? 'ok' : ''}" style="font-size:11.5px">
+              ${groupsData?.groqConfigured ? '● Groq AI Ready' : 'Regex Parser (No GROQ key)'}
+            </span>
+            <span class="pill" style="font-size:11.5px">${groups.length} truck group${groups.length === 1 ? '' : 's'} tracked</span>
+          </div>
+        </div>
+
+        <div class="od-ai-form-grid">
+          <div class="od-ai-field">
+            <span class="od-ai-lbl">Scope</span>
+            <div class="od-seg" role="group" aria-label="Audit scope">
+              <button type="button" class="${ai.scope === 'single' ? 'on' : ''}" data-ai-scope="single">Single Truck</button>
+              <button type="button" class="${ai.scope === 'all' ? 'on' : ''}" data-ai-scope="all">All Trucks (${groups.length})</button>
+            </div>
+          </div>
+
+          ${
+            ai.scope === 'single'
+              ? `<label class="od-ai-field" style="min-width:220px;flex:1.2">
+                  <span class="od-ai-lbl">Truck / TG Group</span>
+                  <select id="odAiTruckSel" ${!groups.length ? 'disabled' : ''}>
+                    ${
+                      groups.length
+                        ? groups
+                            .map(
+                              (g) =>
+                                `<option value="${esc(g.chatId)}" data-unit="${esc(g.unit)}" ${g.chatId === ai.chatId ? 'selected' : ''}>TR ${esc(g.unit)}${g.driver ? ` · ${esc(g.driver)}` : ''} (${g.pinnedCount} pinned) — ${esc(g.chatTitle)}</option>`
+                            )
+                            .join('')
+                        : `<option value="">No truck groups in Pinned Tracker</option>`
+                    }
+                  </select>
+                </label>`
+              : ''
+          }
+
+          <label class="od-ai-field">
+            <span class="od-ai-lbl">From Date</span>
+            <input type="date" id="odAiFrom" value="${esc(ai.fromDate)}">
+          </label>
+
+          <label class="od-ai-field">
+            <span class="od-ai-lbl">To Date</span>
+            <input type="date" id="odAiTo" value="${esc(ai.toDate)}">
+          </label>
+
+          <label class="od-ai-field" style="max-width:128px">
+            <span class="od-ai-lbl">Max Gap (hrs)</span>
+            <input type="number" id="odAiMaxHrs" min="1" max="72" step="1" value="${esc(ai.maxGapHours)}">
+          </label>
+        </div>
+
+        <div class="od-ai-actions-row">
+          <div class="od-quick-row" style="margin:0">
+            <span class="mut" style="font-size:12px;align-self:center;margin-right:2px">Quick range:</span>
+            <button type="button" class="od-quick-btn" data-ai-preset="1-10">1st – 10th</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="1-20">1st – 20th</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="1-30">1st – 30th</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="last10">Last 10 days</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="prevmo">Prev month</button>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <label class="od-switch" title="Pull deeper pinned messages live from Telegram before analyzing">
+              <input type="checkbox" id="odAiRefreshTg" ${ai.refreshTelegram ? 'checked' : ''}>
+              <span>Refresh from TG</span>
+            </label>
+            <button type="button" class="pri" id="odAiRunBtn" ${ai.running || !groups.length ? 'disabled' : ''}>
+              ${ai.running ? 'Analyzing pinned loads…' : ai.scope === 'all' ? 'Analyze All Trucks' : `Analyze TR ${esc(ai.unit || '')}`}
+            </button>
+          </div>
+        </div>
+
+        ${ai.error ? `<div class="od-error-box" style="margin-top:12px"><strong>Audit could not run</strong><span>${esc(ai.error)}</span></div>` : ''}
+      </section>
+
+      ${
+        ai.running
+          ? `<div class="od-card" style="text-align:center;padding:38px 20px">
+              <div style="font-weight:600;font-size:15px;margin-bottom:6px">Extracting PU &amp; DEL dates from pinned messages…</div>
+              <div class="mut" style="font-size:13px">Comparing consecutive Delivery → Pickup timestamps (threshold: ${esc(ai.maxGapHours)}h). Cached messages return instantly.</div>
+              <div class="od-skel" style="height:12px;max-width:340px;margin:16px auto 0"></div>
+            </div>`
+          : res
+          ? `
+      <!-- KPI Strip -->
+      <section class="od-kpi-grid">
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">Trucks / Loads</span>
+          <span class="od-kpi-val">${res.summary.trucksAnalyzed} <span class="mut" style="font-size:15px;font-weight:500">/ ${res.summary.loadsInRange} loads</span></span>
+          <span class="od-kpi-meaning">${res.cacheHits} saved in <code>${esc(res.sheetTab || 'ai_load_audit')}</code> · ${res.newlyAnalyzed || 0} new${(res.newlyAnalyzed || 0) === 0 ? ' (0 AI tokens)' : res.groqUsed ? ' · saved' : ''}</span>
+        </div>
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">Flagged Gaps (&gt;${res.maxGapHours}h)</span>
+          <span class="od-kpi-val" style="color:${res.summary.flaggedGaps > 0 ? 'var(--bad)' : 'var(--ok)'}">${res.summary.flaggedGaps}</span>
+          <span class="od-kpi-meaning">${res.summary.majorFlaggedGaps} major (≥24h) · ${res.summary.totalFlaggedHours}h total delay</span>
+        </div>
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">Unexplained Gaps</span>
+          <span class="od-kpi-val" style="color:${res.summary.unloggedFlaggedGaps > 0 ? 'var(--warn)' : 'var(--ok)'}">${res.summary.unloggedFlaggedGaps}</span>
+          <span class="od-kpi-meaning">Flagged gaps not yet logged in Off Days</span>
+        </div>
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">Overnight (Check Appt)</span>
+          <span class="od-kpi-val" style="color:var(--warn)">${res.summary.overnightTransitions}</span>
+          <span class="od-kpi-meaning">Late-evening DEL → next-morning PU</span>
+        </div>
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">On-Time (≤${res.maxGapHours}h)</span>
+          <span class="od-kpi-val" style="color:var(--ok)">${res.summary.okTransitions}</span>
+          <span class="od-kpi-meaning">Fast turnarounds within ${res.maxGapHours}h target</span>
+        </div>
+      </section>
+
+      ${
+        res.telegramRefreshNote
+          ? `<div class="mut" style="font-size:12.5px;margin-top:-12px">${esc(res.telegramRefreshNote)}</div>`
+          : ''
+      }
+
+      <!-- Standalone AI Load Gap Matrix -->
+      <section class="od-card" style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+        <div class="od-card-head" style="margin-bottom:0">
+          <div>
+            <h3 class="od-card-title">AI Load Gap Matrix · ${esc(fmtDateShort(res.fromDate))} – ${esc(fmtDateShort(res.toDate))}</h3>
+            <p class="od-card-sub">Click any day cell to inspect the pinned load messages, jump to Telegram, or manually log an Off-Day.</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <a class="btn sm" href="/api/offdays/ai-audit/export.xlsx?scope=${encodeURIComponent(res.scope)}&amp;fromDate=${encodeURIComponent(res.fromDate)}&amp;toDate=${encodeURIComponent(res.toDate)}&amp;maxGapHours=${encodeURIComponent(res.maxGapHours)}${res.scope === 'single' ? `&amp;unit=${encodeURIComponent(ai.unit || '')}&amp;chatId=${encodeURIComponent(ai.chatId || '')}` : ''}" download>Export Excel (.xlsx)</a>
+            ${
+              allMatrixTrucks.length > 1
+                ? `<div class="od-seg">
+                    <button type="button" class="${!ai.matrixOnlyFlagged ? 'on' : ''}" data-ai-mscope="all">All (${allMatrixTrucks.length})</button>
+                    <button type="button" class="${ai.matrixOnlyFlagged ? 'on' : ''}" data-ai-mscope="flagged">With gaps (${allMatrixTrucks.filter((t) => t.flaggedCount > 0 || t.overnightCount > 0).length})</button>
+                  </div>
+                  <input type="search" id="odAiMatSearch" placeholder="Filter truck..." value="${esc(ai.matrixSearch)}" style="max-width:170px">`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="od-hm-legend">
+          <span><span class="od-ai-swatch on_load"></span>On load (PU→DEL)</span>
+          <span><span class="od-ai-swatch ok_turnaround"></span>Turnaround ≤${res.maxGapHours}h</span>
+          <span><span class="od-ai-swatch overnight"></span>Overnight (check appt)</span>
+          <span><span class="od-ai-swatch flagged_minor"></span>Late gap (&gt;${res.maxGapHours}h)</span>
+          <span><span class="od-ai-swatch flagged_major"></span>Major gap (≥24h)</span>
+          <span><span class="od-ai-swatch logged_dot">✓</span>Already in Off Days</span>
+        </div>
+
+        ${
+          visibleTrucks.length
+            ? `<div class="od-hm-scroll">
+                <table class="od-hm-table od-ai-matrix">
+                  <thead>
+                    <tr>
+                      <th class="od-hm-sticky">Truck / TG Group</th>
+                      ${res.dates
+                        .map((dt) => {
+                          const dayNum = Number(dt.slice(8, 10));
+                          const wd = fmtWeekdayShort(dt).slice(0, 2);
+                          return `<th class="od-num" title="${esc(fmtWeekdayDate(dt))}"><div>${dayNum}</div><div style="font-size:9.5px;font-weight:500;opacity:.75">${esc(wd)}</div></th>`;
+                        })
+                        .join('')}
+                      <th class="num" style="padding:8px 12px;white-space:nowrap">Gaps</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${visibleTrucks
+                      .map((t) => {
+                        const gapById = new Map((t.gaps || []).map((g) => [g.id, g]));
+                        return `
+                        <tr class="od-ai-row">
+                          <td class="od-hm-sticky">
+                            <div class="od-trk-head-row">
+                              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                                <strong>TR ${esc(t.unit)}</strong>
+                                ${
+                                  t.flaggedCount > 0
+                                    ? `<span class="pill bad" style="font-size:10px;padding:1px 6px">${t.flaggedCount} gap${t.flaggedCount === 1 ? '' : 's'}</span>`
+                                    : t.overnightCount > 0
+                                    ? `<span class="pill warn" style="font-size:10px;padding:1px 6px">${t.overnightCount} ovn</span>`
+                                    : `<span class="pill ok" style="font-size:10px;padding:1px 6px">Clean</span>`
+                                }
+                              </div>
+                              <span class="mut" style="font-size:11px">${t.loadsInRange.length} ld</span>
+                            </div>
+                            <div class="mut" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:175px" title="${esc(t.chatTitle)}">
+                              ${esc(t.driver || t.chatTitle)}
+                            </div>
+                          </td>
+                          ${t.cells
+                            .map((c) => {
+                              let lbl = '';
+                              if (c.status === 'flagged_major' || c.status === 'flagged_minor') {
+                                const firstGap = c.gapIds.map((id) => gapById.get(id)).find((g) => g && g.status === 'flagged');
+                                lbl = fmtHoursCompact(c.maxGapHours, firstGap ? firstGap.timeKnown : true);
+                              } else if (c.status === 'overnight') {
+                                lbl = fmtHoursCompact(c.maxGapHours, true);
+                              } else if (c.status === 'ok_turnaround') {
+                                lbl = 'OK';
+                              } else if (c.status === 'on_load') {
+                                const roles = c.loads.map((x) => x.role);
+                                lbl = roles.includes('pu_del') ? 'P/D' : roles.includes('pu') && roles.includes('del') ? 'D→P' : roles.includes('pu') ? 'PU' : roles.includes('del') ? 'DEL' : '●';
+                              }
+
+                              const tipLines = [`<strong>TR ${esc(t.unit)} · ${esc(fmtWeekdayDate(c.date))}</strong>`];
+                              for (const ld of c.loads) {
+                                const tStr =
+                                  ld.role === 'pu_del'
+                                    ? `PU ${ld.puTime || '?'} / DEL ${ld.delTime || '?'}`
+                                    : ld.role === 'pu'
+                                    ? `PU ${ld.puTime || '(no time)'}`
+                                    : ld.role === 'del'
+                                    ? `DEL ${ld.delTime || '(no time)'}`
+                                    : 'In transit';
+                                tipLines.push(`Load ${esc(ld.loadNumber)}: ${esc(tStr)}`);
+                              }
+                              for (const gid of c.gapIds) {
+                                const g = gapById.get(gid);
+                                if (g) tipLines.push(`<span style="color:${g.status === 'flagged' ? '#dc2626' : g.status === 'overnight' ? '#b45309' : '#15803d'}">${esc(g.explanation)}</span>`);
+                              }
+                              if (c.hasLoggedOffday) {
+                                tipLines.push(`✓ Off-Day logged: ${esc(c.loggedOffdays.map((o) => o.parties.join(' + ')).join(', '))}`);
+                              }
+                              if (c.status === 'empty') {
+                                tipLines.push(`<span class="mut">No pinned load covering this day</span>`);
+                              } else {
+                                tipLines.push(`<span class="mut">Click to inspect pinned messages</span>`);
+                              }
+
+                              return `<td>
+                                <button type="button" class="od-ai-cell ${esc(c.status)} ${c.hasLoggedOffday ? 'has-log' : ''}"
+                                  data-ai-cell-unit="${esc(t.unit)}" data-ai-cell-date="${esc(c.date)}"
+                                  data-ai-tip="${esc(tipLines.join('<br>'))}">
+                                  <span>${esc(lbl)}</span>
+                                  ${c.hasLoggedOffday ? `<i class="od-ai-logged-mark" aria-label="Logged in Off Days">✓</i>` : ''}
+                                </button>
+                              </td>`;
+                            })
+                            .join('')}
+                          <td class="num" style="padding:6px 12px;white-space:nowrap">
+                            <strong style="color:${t.flaggedCount > 0 ? 'var(--bad)' : 'var(--mut)'}">${t.flaggedCount}</strong>
+                            ${t.totalFlaggedHours > 0 ? `<div class="mut" style="font-size:10.5px">${esc(fmtHoursCompact(t.totalFlaggedHours, true))}</div>` : ''}
+                          </td>
+                        </tr>`;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`
+            : `<div class="od-empty" style="padding:28px 16px"><h3>No matching trucks in this view</h3><p>Switch back to "All" or clear the search filter.</p></div>`
+        }
+      </section>
+
+      <!-- Gap & Transition Breakdown Table -->
+      <section class="od-card flush">
+        <div style="padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div>
+            <h3 class="od-card-title">Detected Transitions &amp; Issues (${filteredGaps.length})</h3>
+            <p class="od-card-sub">Compare each load's Delivery against the next load's Pickup, then verify via Telegram / Email before logging.</p>
+          </div>
+          <div class="od-seg">
+            <button type="button" class="${ai.gapFilter === 'flagged' ? 'on' : ''}" data-ai-gfilter="flagged">Flagged (${allGaps.filter((x) => x.gap.status === 'flagged').length})</button>
+            <button type="button" class="${ai.gapFilter === 'flagged_overnight' ? 'on' : ''}" data-ai-gfilter="flagged_overnight">Flagged + Overnight (${allGaps.filter((x) => x.gap.status !== 'ok').length})</button>
+            <button type="button" class="${ai.gapFilter === 'all' ? 'on' : ''}" data-ai-gfilter="all">All (${allGaps.length})</button>
+          </div>
+        </div>
+
+        <div class="od-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Truck</th>
+                <th>Previous Load DEL</th>
+                <th>Next Load PU</th>
+                <th>Gap</th>
+                <th>Status &amp; Explanation</th>
+                <th style="text-align:right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                filteredGaps.length
+                  ? filteredGaps
+                      .map(({ truck, gap }) => {
+                        const badgeCls =
+                          gap.status === 'flagged'
+                            ? 'bad'
+                            : gap.status === 'overnight'
+                            ? 'warn'
+                            : 'ok';
+                        const badgeTxt =
+                          gap.severity === 'major'
+                            ? `MAJOR ${fmtHoursCompact(gap.gapHours, gap.timeKnown)}`
+                            : gap.status === 'flagged'
+                            ? `LATE ${fmtHoursCompact(gap.gapHours, gap.timeKnown)}`
+                            : gap.status === 'overnight'
+                            ? `OVERNIGHT ${fmtHoursCompact(gap.gapHours, true)}`
+                            : `OK ${fmtHoursCompact(gap.gapHours, gap.timeKnown)}`;
+
+                        return `
+                        <tr>
+                          <td style="white-space:nowrap">
+                            <strong>TR ${esc(truck.unit)}</strong>
+                            <div class="mut" style="font-size:12px">${esc(truck.driver || truck.chatTitle)}</div>
+                          </td>
+                          <td>
+                            <div style="font-weight:600" class="od-num">${esc(fmtLoadStamp(gap.prevDelDate, gap.prevDelTime))}</div>
+                            <div class="mut" style="font-size:12px">
+                              ${gap.prevLoad.loadNumber ? `Load <code>${esc(gap.prevLoad.loadNumber)}</code>` : `Msg #${gap.prevLoad.messageId}`}
+                              ${gap.prevLoad.destination ? ` · ${esc(gap.prevLoad.destination)}` : ''}
+                              ${gap.prevLoad.messageUrl ? ` · <a href="${esc(gap.prevLoad.messageUrl)}" target="_blank" rel="noopener">TG ↗</a>` : ''}
+                            </div>
+                          </td>
+                          <td>
+                            <div style="font-weight:600" class="od-num">${esc(fmtLoadStamp(gap.nextPuDate, gap.nextPuTime))}</div>
+                            <div class="mut" style="font-size:12px">
+                              ${gap.nextLoad.loadNumber ? `Load <code>${esc(gap.nextLoad.loadNumber)}</code>` : `Msg #${gap.nextLoad.messageId}`}
+                              ${gap.nextLoad.origin ? ` · ${esc(gap.nextLoad.origin)}` : ''}
+                              ${gap.nextLoad.messageUrl ? ` · <a href="${esc(gap.nextLoad.messageUrl)}" target="_blank" rel="noopener">TG ↗</a>` : ''}
+                            </div>
+                          </td>
+                          <td style="white-space:nowrap">
+                            <span class="pill ${badgeCls}" style="font-size:11.5px">${esc(badgeTxt)}</span>
+                            ${
+                              gap.loggedOffdays.length
+                                ? `<div style="margin-top:4px;font-size:11.5px;color:var(--ok);font-weight:600">✓ Logged (${esc(gap.loggedOffdays.map((o) => o.parties.join('+')).join(', '))})</div>`
+                                : gap.status === 'flagged'
+                                ? `<div class="mut" style="margin-top:4px;font-size:11.5px">Not in Off Days</div>`
+                                : ''
+                            }
+                          </td>
+                          <td class="od-note-cell">
+                            <div>${esc(gap.explanation)}</div>
+                            ${gap.nextLoad.statusNote ? `<div class="mut" style="font-size:12px;margin-top:3px">Next load note: ${esc(gap.nextLoad.statusNote)}</div>` : ''}
+                          </td>
+                          <td class="act" style="white-space:nowrap">
+                            <button type="button" class="sm" data-ai-inspect-unit="${esc(truck.unit)}" data-ai-inspect-gap="${esc(gap.id)}">Inspect</button>
+                            <button type="button" class="sm pri" data-ai-log-unit="${esc(truck.unit)}" data-ai-log-gap="${esc(gap.id)}">+ Log</button>
+                          </td>
+                        </tr>`;
+                      })
+                      .join('')
+                  : `<tr><td colspan="6"><div class="od-empty" style="padding:28px 16px"><h3>No ${ai.gapFilter === 'flagged' ? 'flagged gaps' : 'matching transitions'} in this range</h3><p>Try switching the filter to "All" or widening the date range.</p></div></td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>`
+          : `<div class="od-card od-empty">
+              <h3>Ready to audit pinned loads</h3>
+              <p>Pick a truck (e.g. <strong>TR 102</strong>) or <strong>All Trucks</strong>, choose a date range like Dec 1 – Dec 10 or Dec 1 – Dec 30, and click <strong>Analyze</strong> to generate the AI Load Gap Matrix.</p>
+            </div>`
+      }
+    `;
+
+    // Wire controls
+    container.querySelectorAll('[data-ai-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ai.scope = btn.dataset.aiScope;
+        paintAiAudit(container);
+      });
+    });
+
+    document.getElementById('odAiTruckSel')?.addEventListener('change', (e) => {
+      const opt = e.target.selectedOptions?.[0];
+      ai.chatId = e.target.value;
+      ai.unit = opt?.dataset?.unit || '';
+      paintAiAudit(container);
+    });
+
+    document.getElementById('odAiFrom')?.addEventListener('change', (e) => {
+      ai.fromDate = e.target.value;
+    });
+    document.getElementById('odAiTo')?.addEventListener('change', (e) => {
+      ai.toDate = e.target.value;
+    });
+    document.getElementById('odAiMaxHrs')?.addEventListener('change', (e) => {
+      const n = Number(e.target.value);
+      if (Number.isFinite(n) && n >= 1 && n <= 72) ai.maxGapHours = n;
+    });
+    document.getElementById('odAiRefreshTg')?.addEventListener('change', (e) => {
+      ai.refreshTelegram = e.target.checked;
+    });
+
+    container.querySelectorAll('[data-ai-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.aiPreset;
+        const baseYm = curYm || today.slice(0, 7);
+        const [y, m] = baseYm.split('-').map(Number);
+        const lastD = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        if (p === '1-10') {
+          ai.fromDate = `${baseYm}-01`;
+          ai.toDate = `${baseYm}-10`;
+        } else if (p === '1-20') {
+          ai.fromDate = `${baseYm}-01`;
+          ai.toDate = `${baseYm}-20`;
+        } else if (p === '1-30') {
+          ai.fromDate = `${baseYm}-01`;
+          ai.toDate = `${baseYm}-${String(Math.min(30, lastD)).padStart(2, '0')}`;
+        } else if (p === 'last10') {
+          ai.toDate = today;
+          ai.fromDate = shiftDateYmd(today, -9);
+        } else if (p === 'prevmo') {
+          const pm = shiftMonth(today.slice(0, 7), -1);
+          const [py, pmNum] = pm.split('-').map(Number);
+          const pLast = new Date(Date.UTC(py, pmNum, 0)).getUTCDate();
+          ai.fromDate = `${pm}-01`;
+          ai.toDate = `${pm}-${String(pLast).padStart(2, '0')}`;
+        }
+        paintAiAudit(container);
+      });
+    });
+
+    document.getElementById('odAiRunBtn')?.addEventListener('click', async () => {
+      ai.error = '';
+      ai.running = true;
+      paintAiAudit(container);
+      try {
+        const out = await api('/offdays/ai-audit/analyze', 'POST', {
+          scope: ai.scope,
+          unit: ai.scope === 'single' ? ai.unit : undefined,
+          chatId: ai.scope === 'single' ? ai.chatId : undefined,
+          fromDate: ai.fromDate,
+          toDate: ai.toDate,
+          maxGapHours: ai.maxGapHours,
+          refreshTelegram: ai.refreshTelegram,
+        });
+        ai.result = out;
+        if (out.summary.flaggedGaps === 0 && out.summary.overnightTransitions > 0) {
+          ai.gapFilter = 'flagged_overnight';
+        } else if (out.summary.flaggedGaps === 0 && out.summary.overnightTransitions === 0) {
+          ai.gapFilter = 'all';
+        } else {
+          ai.gapFilter = 'flagged';
+        }
+        toast(`Audited ${out.summary.trucksAnalyzed} truck(s): ${out.summary.flaggedGaps} flagged gap(s)`);
+      } catch (err) {
+        ai.error = err.message || 'AI Load Audit failed';
+      } finally {
+        ai.running = false;
+        paintAiAudit(container);
+      }
+    });
+
+    container.querySelectorAll('[data-ai-mscope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ai.matrixOnlyFlagged = btn.dataset.aiMscope === 'flagged';
+        paintAiAudit(container);
+      });
+    });
+
+    document.getElementById('odAiMatSearch')?.addEventListener('input', (e) => {
+      ai.matrixSearch = e.target.value;
+      paintAiAudit(container);
+      const inp = document.getElementById('odAiMatSearch');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    });
+
+    container.querySelectorAll('[data-ai-gfilter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ai.gapFilter = btn.dataset.aiGfilter;
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-ai-tip]').forEach((el) => {
+      el.addEventListener('mousemove', (ev) => showTip(ev, el.dataset.aiTip));
+      el.addEventListener('mouseleave', hideTip);
+    });
+
+    const truckByUnit = new Map((res?.trucks || []).map((t) => [t.unit, t]));
+
+    container.querySelectorAll('[data-ai-cell-unit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hideTip();
+        const t = truckByUnit.get(btn.dataset.aiCellUnit);
+        const dt = btn.dataset.aiCellDate;
+        if (t) openAiAuditDetailDrawer(t, { date: dt });
+      });
+    });
+
+    container.querySelectorAll('[data-ai-inspect-gap]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = truckByUnit.get(btn.dataset.aiInspectUnit);
+        const g = (t?.gaps || []).find((x) => x.id === btn.dataset.aiInspectGap);
+        if (t && g) openAiAuditDetailDrawer(t, { gap: g });
+      });
+    });
+
+    container.querySelectorAll('[data-ai-log-gap]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = truckByUnit.get(btn.dataset.aiLogUnit);
+        const g = (t?.gaps || []).find((x) => x.id === btn.dataset.aiLogGap);
+        if (t && g) openLogDrawerForGap(t, g);
+      });
+    });
+  }
+
+  function openLogDrawerForGap(truck, gap) {
+    // Suggest the idle date range for manual logging (user can adjust freely before saving!)
+    const startDate = gap.prevDelDate === gap.nextPuDate ? gap.nextPuDate : gap.prevDelDate < gap.nextPuDate ? shiftDateYmd(gap.prevDelDate, 1) : gap.nextPuDate;
+    const endDate = gap.nextPuDate >= startDate ? gap.nextPuDate : startDate;
+    const loadNo = gap.nextLoad?.loadNumber || gap.prevLoad?.loadNumber || '';
+    const note = [
+      `AI Load Audit Gap (${fmtHoursCompact(gap.gapHours, gap.timeKnown)}):`,
+      `Prev Load ${gap.prevLoad.loadNumber || '#' + gap.prevLoad.messageId} DEL ${fmtLoadStamp(gap.prevDelDate, gap.prevDelTime)}`,
+      `→ Next Load ${gap.nextLoad.loadNumber || '#' + gap.nextLoad.messageId} PU ${fmtLoadStamp(gap.nextPuDate, gap.nextPuTime)}`,
+    ].join(' ');
+
+    openLogDrawer(null, {
+      unit: truck.unit,
+      driver: truck.driver || '',
+      startDate,
+      endDate,
+      loadNo,
+      note,
+    });
+  }
+
+  function openAiAuditDetailDrawer(truck, opts = {}) {
+    openDrawer('ai_detail', 620);
+    const dr = document.getElementById('odDrawer');
+    const gap = opts.gap || null;
+    const date = opts.date || null;
+
+    const cell = date ? (truck.cells || []).find((c) => c.date === date) : null;
+    const dayGaps = gap
+      ? [gap]
+      : cell
+      ? (cell.gapIds || []).map((id) => (truck.gaps || []).find((g) => g.id === id)).filter(Boolean)
+      : [];
+    const dayLoads = date
+      ? (truck.loadsInRange || []).filter((l) => l.puDate && l.delDate && date >= l.puDate && date <= l.delDate)
+      : [];
+
+    const renderPinnedCard = (label, load) => `
+      <div class="od-ai-msg-card">
+        <div class="od-ai-msg-head">
+          <div>
+            <strong>${esc(label)}</strong>
+            ${load.loadNumber ? `<code style="margin-left:6px">Load ${esc(load.loadNumber)}</code>` : `<span class="mut" style="margin-left:6px">Msg #${load.messageId}</span>`}
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="pill" style="font-size:10.5px">${esc(load.extractedBy === 'groq' ? 'AI' : 'Regex')} · ${esc(load.confidence)}</span>
+            ${
+              load.messageUrl
+                ? `<a class="btn sm" href="${esc(load.messageUrl)}" target="_blank" rel="noopener">Open in Telegram ↗</a>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="od-ai-msg-meta">
+          <span><strong>PU:</strong> ${esc(fmtLoadStamp(load.puDate, load.puTime))}${load.origin ? ` (${esc(load.origin)})` : ''}</span>
+          <span><strong>DEL:</strong> ${esc(fmtLoadStamp(load.delDate, load.delTime))}${load.destination ? ` (${esc(load.destination)})` : ''}</span>
+          ${load.broker ? `<span><strong>Broker:</strong> ${esc(load.broker)}</span>` : ''}
+          ${load.statusNote ? `<span><strong>Note:</strong> ${esc(load.statusNote)}</span>` : ''}
+        </div>
+        <pre class="od-ai-raw-text">${esc(load.rawText || '')}</pre>
+      </div>`;
+
+    const primaryGap = dayGaps.find((g) => g.status === 'flagged') || dayGaps[0] || null;
+
+    dr.innerHTML = `
+      <div class="od-drawer-head">
+        <div>
+          <h2>TR ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
+          <div class="mut" style="font-size:12.5px">
+            ${date ? esc(fmtWeekdayDate(date)) : 'Gap Inspection'} · TG: ${esc(truck.chatTitle)}
+          </div>
+        </div>
+        <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
+      </div>
+
+      <div class="od-drawer-body" style="gap:16px">
+        ${
+          dayGaps.length
+            ? dayGaps
+                .map((g) => {
+                  const cls = g.status === 'flagged' ? 'bad' : g.status === 'overnight' ? 'warn' : 'ok';
+                  return `
+                  <div class="od-ai-gap-banner ${cls}">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                      <strong>${esc(g.explanation)}</strong>
+                      <span class="pill ${cls}">${esc(fmtHoursCompact(g.gapHours, g.timeKnown))}</span>
+                    </div>
+                    ${
+                      g.loggedOffdays.length
+                        ? `<div style="margin-top:8px;font-size:12.5px">
+                            ✓ Already in Off Days:
+                            ${g.loggedOffdays.map((o) => `${partyPills(o.parties)} <span>(${esc(o.reasonName)}, ${esc(fmtDateShort(o.startDate))}${o.endDate && o.endDate !== o.startDate ? '–' + esc(fmtDateShort(o.endDate)) : ''})</span>`).join(' ')}
+                          </div>`
+                        : `<div style="margin-top:6px;font-size:12.5px;opacity:.85">Not logged in Off Days yet — check Telegram &amp; Email, then log manually if confirmed.</div>`
+                    }
+                  </div>
+                  ${renderPinnedCard('Previous Load (DEL)', g.prevLoad)}
+                  ${renderPinnedCard('Next Load (PU)', g.nextLoad)}
+                `;
+                })
+                .join('')
+            : dayLoads.length
+            ? dayLoads.map((l, idx) => renderPinnedCard(`Pinned Load ${idx + 1}`, l)).join('')
+            : `<div class="od-empty" style="padding:24px 12px">
+                <h3>No pinned load on ${esc(fmtDateShort(date || ''))}</h3>
+                <p>No pinned message in "${esc(truck.chatTitle)}" covers this date. You can still log an Off-Day manually below.</p>
+              </div>`
+        }
+
+        ${
+          cell?.loggedOffdays?.length && !dayGaps.length
+            ? `<div class="od-card" style="padding:12px 14px">
+                <div class="mut" style="font-size:11.5px;font-weight:700;text-transform:uppercase;margin-bottom:6px">Already Logged in Off Days on ${esc(fmtDateShort(date))}</div>
+                ${cell.loggedOffdays.map((o) => `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${partyPills(o.parties)} <strong>${esc(o.reasonName)}</strong> <span class="mut">${esc(o.note || '')}</span></div>`).join('')}
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="od-drawer-foot">
+        <button type="button" id="odDrClose2">Close</button>
+        <button type="button" class="pri" id="odAiDrawerLogBtn">
+          + Log as Off-Day
+        </button>
+      </div>`;
+
+    document.getElementById('odDrClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('odDrClose2')?.addEventListener('click', closeDrawer);
+    document.getElementById('odAiDrawerLogBtn')?.addEventListener('click', () => {
+      if (primaryGap) {
+        openLogDrawerForGap(truck, primaryGap);
+      } else {
+        openLogDrawer(null, {
+          unit: truck.unit,
+          driver: truck.driver || '',
+          startDate: date || state.bootstrap?.today || '',
+          endDate: date || '',
+        });
       }
     });
   }

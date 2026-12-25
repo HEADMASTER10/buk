@@ -7,7 +7,7 @@
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/offdays.test.ts src/access.test.ts",
+    "test": "tsx --test src/offdays.test.ts src/loadAudit.test.ts src/access.test.ts",
     "tg-auth": "tsx scripts/tg-auth.ts"
   },
   "dependencies": {

@@ -1,0 +1,1570 @@
+// AI Pinned-Message Load & Gap Audit Module.
+// Extracts PU (Pickup) and DEL (Delivery) dates & times from Telegram pinned messages
+// stored in the Pinned Tracker, compares each load's DEL datetime to the next load's PU datetime,
+// and produces a standalone Day-by-Day Matrix + Gap Report inside Off Days (read-only: never
+// auto-writes to Off Days Weeks or Trucks).
+
+import type { Express, Request, Response } from 'express';
+import { createHash } from 'node:crypto';
+import { UserError, natCompare, normUnit, todayET } from './domain.js';
+import { getPinnedSnapshots, type PinnedSnapshot } from './pinned.js';
+import {
+  addDays,
+  buildWorkbookXlsx,
+  daysInclusive,
+  effectiveEndDate,
+  incidentParties,
+  isYmd,
+  offdaysSnapshot,
+  type OffdayIncident,
+  type OffdayParty,
+} from './offdays.js';
+
+// ───────────────────────── Types ─────────────────────────
+
+export interface ExtractedLoad {
+  chatId: string;
+  chatTitle: string;
+  unit: string;
+  messageId: number;
+  messageUrl: string | null;
+  editDate: number;
+  lastScannedAt: string;
+  isLoad: boolean;
+  loadNumber: string;
+  broker: string;
+  origin: string;
+  destination: string;
+  puDate: string | null; // YYYY-MM-DD
+  puTime: string | null; // HH:mm (24h)
+  puDateTime: string | null; // YYYY-MM-DDTHH:mm
+  delDate: string | null; // YYYY-MM-DD
+  delTime: string | null; // HH:mm (24h)
+  delDateTime: string | null; // YYYY-MM-DDTHH:mm
+  statusNote: string;
+  confidence: 'high' | 'medium' | 'low';
+  rawText: string;
+  extractedBy: 'groq' | 'regex';
+}
+
+export interface LoggedOffdayRef {
+  id: string;
+  parties: OffdayParty[];
+  reasonName: string;
+  startDate: string;
+  endDate: string;
+  ongoing: boolean;
+  note: string;
+}
+
+export type GapStatus = 'ok' | 'overnight' | 'flagged';
+export type GapSeverity = 'none' | 'overnight' | 'minor' | 'major';
+
+export interface LoadGapItem {
+  id: string;
+  unit: string;
+  prevLoad: ExtractedLoad;
+  nextLoad: ExtractedLoad;
+  prevDelDate: string;
+  prevDelTime: string | null;
+  nextPuDate: string;
+  nextPuTime: string | null;
+  gapHours: number;
+  gapDays: number;
+  timeKnown: boolean;
+  status: GapStatus;
+  severity: GapSeverity;
+  explanation: string;
+  spanStartDate: string;
+  spanEndDate: string;
+  loggedOffdays: LoggedOffdayRef[];
+}
+
+export type AuditCellStatus =
+  | 'flagged_major'
+  | 'flagged_minor'
+  | 'overnight'
+  | 'ok_turnaround'
+  | 'on_load'
+  | 'empty';
+
+export interface AuditDayCell {
+  date: string;
+  status: AuditCellStatus;
+  loads: Array<{
+    loadNumber: string;
+    messageId: number;
+    role: 'pu' | 'del' | 'pu_del' | 'transit';
+    puTime: string | null;
+    delTime: string | null;
+  }>;
+  gapIds: string[];
+  maxGapHours: number | null;
+  hasLoggedOffday: boolean;
+  loggedOffdays: LoggedOffdayRef[];
+}
+
+export interface TruckAuditResult {
+  unit: string;
+  driver: string;
+  chatId: string;
+  chatTitle: string;
+  pinnedTotal: number;
+  loadsInRange: ExtractedLoad[];
+  gaps: LoadGapItem[];
+  flaggedCount: number;
+  majorFlaggedCount: number;
+  overnightCount: number;
+  okCount: number;
+  unloggedFlaggedCount: number;
+  totalFlaggedHours: number;
+  cells: AuditDayCell[];
+}
+
+export interface TruckGroupInfo {
+  chatId: string;
+  chatTitle: string;
+  unit: string;
+  driver: string;
+  pinnedCount: number;
+  lastScannedAt: string;
+}
+
+// ───────────────────────── Pure Helpers ─────────────────────────
+
+const NON_TRUCK_CHAT_RE =
+  /\b(buk\s*charges|buk\s*reimb|charges\s*test|reimbursements?\s*test|accounting|billing|payroll|safety\s*dept|hr\s*dept|dispatch\s*team|general|announcements|updates|all\s*drivers)\b|^(notes|test)$/i;
+
+const MONTH_MAP: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+const r1 = (n: number) => Math.round(n * 10) / 10;
+
+function fmtShortDate(ymd: string): string {
+  if (!isYmd(ymd)) return ymd;
+  const m = MONTHS_SHORT[Number(ymd.slice(5, 7)) - 1] ?? '';
+  const d = Number(ymd.slice(8, 10));
+  return `${m} ${d}`;
+}
+
+function fmtGapDuration(hours: number, timeKnown: boolean): string {
+  if (!timeKnown) {
+    const d = Math.max(0, Math.round(hours / 24));
+    return d === 1 ? '~1d (no time)' : `~${d}d (no time)`;
+  }
+  const h = Math.max(0, r1(hours));
+  if (h >= 24) {
+    const d = Math.floor(h / 24);
+    const rem = r1(h - d * 24);
+    return rem > 0 ? `${d}d ${rem}h` : `${d}d`;
+  }
+  return `${h}h`;
+}
+
+function toUtcMs(ymd: string, hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return Date.parse(`${ymd}T00:00:00Z`) + (h * 60 + m) * 60_000;
+}
+
+function parseHour(hhmm: string | null): number | null {
+  if (!hhmm) return null;
+  const m = /^(\d{2}):(\d{2})$/.exec(hhmm);
+  if (!m) return null;
+  return Number(m[1]) + Number(m[2]) / 60;
+}
+
+export function normalizeTime24(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+
+  // 24h HH:mm or H:mm (with optional seconds)
+  const m24 = /^([01]?\d|2[0-3]):([0-5]\d)(?::\d{2})?$/.exec(s);
+  if (m24 && !/[ap]m/i.test(s)) {
+    return `${m24[1].padStart(2, '0')}:${m24[2]}`;
+  }
+
+  // 12h with AM/PM (e.g. "10:00 PM", "10pm", "8:30 a.m.")
+  const m12 = /^(1[0-2]|0?\d)(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)$/i.exec(s);
+  if (m12) {
+    let h = Number(m12[1]);
+    const min = m12[2] ?? '00';
+    const isPm = m12[3].toLowerCase().startsWith('p');
+    if (isPm && h < 12) h += 12;
+    if (!isPm && h === 12) h = 0;
+    return `${String(h).padStart(2, '0')}:${min}`;
+  }
+
+  // Military 4-digit time like 0800 or 2200
+  const mMil = /^([01]\d|2[0-3])([0-5]\d)$/.exec(s);
+  if (mMil) {
+    return `${mMil[1]}:${mMil[2]}`;
+  }
+
+  return null;
+}
+
+export function normalizeDateYmd(raw: unknown, hintYear?: number): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+
+  // Already YYYY-MM-DD (or ISO prefix)
+  const iso = /^(\d{4}-\d{2}-\d{2})/.exec(s);
+  if (iso && isYmd(iso[1])) return iso[1];
+
+  const yFallback = hintYear || Number(todayET().slice(0, 4));
+
+  // MM/DD/YYYY or MM/DD/YY or MM-DD-YYYY
+  const mFull = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})$/.exec(s);
+  if (mFull) {
+    const mo = Number(mFull[1]);
+    const dy = Number(mFull[2]);
+    let yr = Number(mFull[3]);
+    if (yr < 100) yr += 2000;
+    const cand = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    return isYmd(cand) ? cand : null;
+  }
+
+  // MM/DD
+  const mShort = /^(\d{1,2})[\/.-](\d{1,2})$/.exec(s);
+  if (mShort) {
+    const mo = Number(mShort[1]);
+    const dy = Number(mShort[2]);
+    const cand = `${yFallback}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    return isYmd(cand) ? cand : null;
+  }
+
+  // "Dec 4", "Dec 4th, 2026", "4 Dec 2026"
+  const mName1 = /^([A-Za-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(20\d{2}))?$/i.exec(s);
+  if (mName1 && MONTH_MAP[mName1[1].toLowerCase()]) {
+    const mo = MONTH_MAP[mName1[1].toLowerCase()];
+    const dy = Number(mName1[2]);
+    const yr = mName1[3] ? Number(mName1[3]) : yFallback;
+    const cand = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    return isYmd(cand) ? cand : null;
+  }
+
+  const mName2 = /^(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\.?(?:,?\s*(20\d{2}))?$/i.exec(s);
+  if (mName2 && MONTH_MAP[mName2[2].toLowerCase()]) {
+    const dy = Number(mName2[1]);
+    const mo = MONTH_MAP[mName2[2].toLowerCase()];
+    const yr = mName2[3] ? Number(mName2[3]) : yFallback;
+    const cand = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    return isYmd(cand) ? cand : null;
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a truck/unit number from a Telegram group title, cross-checking known fleet units.
+ */
+export function extractUnitFromChatTitle(chatTitle: string, knownUnits?: ReadonlySet<string>): string | null {
+  const t = String(chatTitle ?? '').trim();
+  if (!t || NON_TRUCK_CHAT_RE.test(t)) return null;
+
+  // 1. Explicit truck prefix: "TR 102", "TR-102", "Truck #102", "Unit 126B", "ALTUM 304", "#102"
+  const explicit =
+    /(?:\b(?:TR|TRK|TRUCK|UNIT|ALTUM)\s*[-#]?\s*|#)([A-Za-z0-9]*\d[A-Za-z0-9-]{0,10})\b/i.exec(t);
+  if (explicit) {
+    const u = normUnit(explicit[1]);
+    if (u) return u;
+  }
+
+  // 2. Match against known fleet units as standalone token
+  if (knownUnits && knownUnits.size > 0) {
+    const tokens = t.toUpperCase().match(/[A-Z0-9][A-Z0-9-]{0,11}/g) ?? [];
+    for (const tok of tokens) {
+      const n = normUnit(tok);
+      if (n && knownUnits.has(n)) return n;
+    }
+  }
+
+  // 3. Leading numeric/alphanumeric unit at start of title: "102 - John Doe", "126B Alex"
+  const leading = /^([A-Za-z]?\d{2,5}[A-Za-z]?)(?:\s*[-–:|/]\s*|\s+[A-Za-z])/.exec(t);
+  if (leading) {
+    const u = normUnit(leading[1]);
+    if (u) return u;
+  }
+
+  return null;
+}
+
+export function discoverTruckGroups(
+  snapshots: PinnedSnapshot[],
+  knownUnits: ReadonlySet<string>,
+  driverByUnit: ReadonlyMap<string, string>
+): TruckGroupInfo[] {
+  const byChat = new Map<string, PinnedSnapshot[]>();
+  for (const s of snapshots) {
+    const list = byChat.get(s.chatId) ?? [];
+    list.push(s);
+    byChat.set(s.chatId, list);
+  }
+
+  const out: TruckGroupInfo[] = [];
+  for (const [chatId, snaps] of byChat) {
+    const latest = snaps.reduce((a, b) => ((b.lastScannedAt || '') > (a.lastScannedAt || '') ? b : a), snaps[0]);
+    const unit = extractUnitFromChatTitle(latest.chatTitle, knownUnits);
+    if (!unit) continue;
+    out.push({
+      chatId,
+      chatTitle: latest.chatTitle,
+      unit,
+      driver: driverByUnit.get(unit) ?? '',
+      pinnedCount: snaps.length,
+      lastScannedAt: latest.lastScannedAt || '',
+    });
+  }
+
+  return out.sort((a, b) => natCompare(a.unit, b.unit) || b.pinnedCount - a.pinnedCount);
+}
+
+// ───────────────────────── Regex Fallback Load Extractor ─────────────────────────
+
+function extractDateTimeFromSegment(
+  seg: string,
+  hintYear: number
+): { date: string | null; time: string | null } {
+  const cleanSeg = seg.replace(/\s+/g, ' ').trim();
+  let date: string | null = null;
+  let time: string | null = null;
+
+  const datePatterns = [
+    /\b(20\d{2}-\d{2}-\d{2})\b/,
+    /\b(\d{1,2}\/\d{1,2}\/(?:20)?\d{2})\b/,
+    /\b(\d{1,2}-\d{1,2}-(?:20)?\d{2})\b/,
+    /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*20\d{2})?)\b/i,
+    /\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s*20\d{2})?)\b/i,
+    /\b(\d{1,2}\/\d{1,2})\b/,
+  ];
+
+  for (const re of datePatterns) {
+    const m = re.exec(cleanSeg);
+    if (m) {
+      const parsed = normalizeDateYmd(m[1], hintYear);
+      if (parsed) {
+        date = parsed;
+        break;
+      }
+    }
+  }
+
+  // Time: handle ranges like "08:00-14:00" or single time "10:00 PM", "22:00", "8am"
+  const timeMatch =
+    /\b((?:1[0-2]|0?\d)(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?))\b/i.exec(cleanSeg) ||
+    /\b((?:[01]?\d|2[0-3]):[0-5]\d)\b/.exec(cleanSeg);
+  if (timeMatch) {
+    time = normalizeTime24(timeMatch[1]);
+  }
+
+  return { date, time };
+}
+
+/**
+ * Deterministic fallback parser for pinned load dispatch messages when Groq is unavailable
+ * (also used in offline unit tests).
+ */
+export function extractLoadRegex(
+  snap: Pick<PinnedSnapshot, 'chatId' | 'chatTitle' | 'messageId' | 'text' | 'editDate' | 'messageUrl' | 'lastScannedAt'>,
+  unit: string,
+  hintYear?: number
+): ExtractedLoad {
+  const year =
+    hintYear ||
+    (snap.editDate > 0 ? new Date(snap.editDate * 1000).getUTCFullYear() : 0) ||
+    (snap.lastScannedAt && /^\d{4}/.test(snap.lastScannedAt) ? Number(snap.lastScannedAt.slice(0, 4)) : 0) ||
+    Number(todayET().slice(0, 4));
+
+  const text = snap.text || '';
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  const loadMatch =
+    /\b(?:load|ld|order|trip|ref|pro|bol)\s*[#:]?\s*([A-Za-z0-9-]{4,18})\b/i.exec(text) ||
+    /^#?(\d{5,10})\b/.exec(text.trim());
+  const loadNumber = loadMatch ? loadMatch[1] : '';
+
+  const brokerMatch = /\b(?:broker|customer|shipper\s*broker)\s*[:#-]?\s*([^\n,;]{2,45})/i.exec(text);
+  const broker = brokerMatch ? brokerMatch[1].trim() : '';
+
+  const puCandidates: Array<{ date: string | null; time: string | null; line: string }> = [];
+  const delCandidates: Array<{ date: string | null; time: string | null; line: string }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const nextLn = lines[i + 1] ?? '';
+    const isPu = /\b(?:pu|p\/u|pick\s*up|pickup|shipper|origin)\b/i.test(ln);
+    const isDel = /\b(?:del|d\/l|deliv(?:ery)?|drop|receiver|consignee|dest(?:ination)?)\b/i.test(ln);
+
+    if (isPu && isDel) {
+      // Both on same line: split at DEL keyword
+      const splitIdx = ln.search(/\b(?:del|d\/l|deliv(?:ery)?|drop|receiver|consignee|dest(?:ination)?)\b/i);
+      const puPart = ln.slice(0, splitIdx);
+      const delPart = ln.slice(splitIdx);
+      const pRes = extractDateTimeFromSegment(puPart, year);
+      const dRes = extractDateTimeFromSegment(delPart, year);
+      if (pRes.date) puCandidates.push({ ...pRes, line: puPart });
+      if (dRes.date) delCandidates.push({ ...dRes, line: delPart });
+      continue;
+    }
+
+    if (isPu) {
+      let res = extractDateTimeFromSegment(ln, year);
+      if (!res.date && nextLn && !/\b(?:del|d\/l|deliv|drop|receiver)\b/i.test(nextLn)) {
+        res = extractDateTimeFromSegment(`${ln} ${nextLn}`, year);
+      }
+      if (res.date) puCandidates.push({ ...res, line: ln });
+    } else if (isDel) {
+      let res = extractDateTimeFromSegment(ln, year);
+      if (!res.date && nextLn && !/\b(?:pu|p\/u|pick\s*up|pickup|shipper)\b/i.test(nextLn)) {
+        res = extractDateTimeFromSegment(`${ln} ${nextLn}`, year);
+      }
+      if (res.date) delCandidates.push({ ...res, line: ln });
+    }
+  }
+
+  // First PU, last DEL (multi-stop safe)
+  const firstPu = puCandidates[0] ?? null;
+  const lastDel = delCandidates.length ? delCandidates[delCandidates.length - 1] : null;
+
+  const puDate = firstPu?.date ?? null;
+  const puTime = firstPu?.time ?? null;
+  const delDate = lastDel?.date ?? null;
+  const delTime = lastDel?.time ?? null;
+
+  const isLoad = Boolean((puDate || delDate) && (puCandidates.length > 0 || delCandidates.length > 0 || loadNumber));
+
+  const statusHints: string[] = [];
+  if (/\bcancel(?:led|ed)?\b/i.test(text)) statusHints.push('Cancelled');
+  if (/\breschedul(?:ed|e)\b/i.test(text)) statusHints.push('Rescheduled');
+  if (/\blate\b/i.test(text)) statusHints.push('Late mentioned');
+  if (/\bfcfs\b/i.test(text)) statusHints.push('FCFS');
+  if (/\bdetention|layover\b/i.test(text)) statusHints.push('Detention/Layover');
+
+  return {
+    chatId: snap.chatId,
+    chatTitle: snap.chatTitle,
+    unit,
+    messageId: snap.messageId,
+    messageUrl: snap.messageUrl,
+    editDate: snap.editDate,
+    lastScannedAt: snap.lastScannedAt,
+    isLoad,
+    loadNumber,
+    broker,
+    origin: '',
+    destination: '',
+    puDate,
+    puTime,
+    puDateTime: puDate ? `${puDate}T${puTime ?? '00:00'}` : null,
+    delDate,
+    delTime,
+    delDateTime: delDate ? `${delDate}T${delTime ?? '00:00'}` : null,
+    statusNote: statusHints.join(' · '),
+    confidence: puDate && delDate && puTime && delTime ? 'high' : puDate && delDate ? 'medium' : 'low',
+    rawText: text,
+    extractedBy: 'regex',
+  };
+}
+
+// ───────────────────────── Persistent Google Sheets Tab (`ai_load_audit`) ─────────────────────────
+// Every analyzed pinned message is saved in its own Google Sheet tab (`ai_load_audit`) with readable
+// columns so the user can view it directly in Sheets AND future runs reuse saved rows with 0 AI tokens.
+
+export const LOAD_AUDIT_TAB = 'ai_load_audit';
+
+export interface CachedExtraction {
+  cacheKey: string;
+  unit: string;
+  chatId: string;
+  chatTitle: string;
+  messageId: number;
+  textHash: string;
+  messageUrl: string | null;
+  updatedAt: string;
+  data: Omit<
+    ExtractedLoad,
+    'chatId' | 'chatTitle' | 'unit' | 'messageId' | 'messageUrl' | 'editDate' | 'lastScannedAt' | 'rawText'
+  >;
+}
+
+const MAX_CACHE_ROWS = 5000;
+const loadCache = new Map<string, CachedExtraction>();
+let cacheLoaded = false;
+let cacheDirty = false;
+let cacheRowCount = 0;
+
+const strCell = (v: unknown) => String(v ?? '').trim();
+const boolCell = (v: unknown) => v === true || strCell(v).toUpperCase() === 'TRUE';
+
+function hashText(text: string): string {
+  return createHash('sha256').update(text.trim()).digest('hex').slice(0, 16);
+}
+
+function makeCacheKey(chatId: string, messageId: number, textHash: string): string {
+  return `${chatId}:${messageId}:${textHash}`;
+}
+
+/** Column order matches HEADERS.ai_load_audit in src/sheets.ts */
+export function cachedLoadToRow(c: CachedExtraction): unknown[] {
+  const d = c.data;
+  return [
+    c.unit,
+    c.chatTitle,
+    d.loadNumber,
+    d.puDate ?? '',
+    d.puTime ?? '',
+    d.delDate ?? '',
+    d.delTime ?? '',
+    d.broker,
+    d.origin,
+    d.destination,
+    d.statusNote,
+    d.isLoad,
+    d.confidence,
+    d.extractedBy,
+    c.messageUrl ?? '',
+    c.updatedAt,
+    c.cacheKey,
+    c.chatId,
+    c.messageId,
+    c.textHash,
+  ];
+}
+
+export function cachedLoadFromRow(r: unknown[]): CachedExtraction | null {
+  const cacheKey = strCell(r[16]);
+  const chatId = strCell(r[17]);
+  const messageId = Number(r[18]);
+  const textHash = strCell(r[19]);
+  if (!cacheKey || !chatId || !Number.isFinite(messageId) || !textHash) return null;
+
+  const puDate = strCell(r[3]) || null;
+  const puTime = strCell(r[4]) || null;
+  const delDate = strCell(r[5]) || null;
+  const delTime = strCell(r[6]) || null;
+  const confRaw = strCell(r[12]).toLowerCase();
+  const confidence: ExtractedLoad['confidence'] =
+    confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : 'medium';
+  const extractedBy: ExtractedLoad['extractedBy'] = strCell(r[13]) === 'groq' ? 'groq' : 'regex';
+
+  return {
+    cacheKey,
+    unit: strCell(r[0]),
+    chatTitle: strCell(r[1]),
+    chatId,
+    messageId,
+    textHash,
+    messageUrl: strCell(r[14]) || null,
+    updatedAt: strCell(r[15]),
+    data: {
+      isLoad: boolCell(r[11]),
+      loadNumber: strCell(r[2]),
+      broker: strCell(r[7]),
+      origin: strCell(r[8]),
+      destination: strCell(r[9]),
+      puDate,
+      puTime,
+      puDateTime: puDate ? `${puDate}T${puTime ?? '00:00'}` : null,
+      delDate,
+      delTime,
+      delDateTime: delDate ? `${delDate}T${delTime ?? '00:00'}` : null,
+      statusNote: strCell(r[10]),
+      confidence,
+      extractedBy,
+    },
+  };
+}
+
+/** Loads previously analyzed loads from the Google Sheets `ai_load_audit` tab (call once at startup). */
+export async function initLoadAuditCache(prefetched?: Record<string, unknown[][]>): Promise<void> {
+  try {
+    const rows =
+      prefetched?.[LOAD_AUDIT_TAB] ?? (await (await import('./sheets.js')).readTab(LOAD_AUDIT_TAB));
+    loadCache.clear();
+    cacheRowCount = rows.length;
+    for (const r of rows) {
+      const parsed = cachedLoadFromRow(r);
+      if (parsed) loadCache.set(parsed.cacheKey, parsed);
+    }
+    cacheLoaded = true;
+    cacheDirty = false;
+    console.log(
+      `[LoadAudit] Loaded ${loadCache.size} saved AI load extraction(s) from Google Sheets tab "${LOAD_AUDIT_TAB}".`
+    );
+  } catch (err) {
+    cacheLoaded = true;
+    console.warn(
+      `[LoadAudit] Could not load "${LOAD_AUDIT_TAB}" from Google Sheets (using in-memory cache):`,
+      (err as any)?.message || err
+    );
+  }
+}
+
+async function ensureCacheLoaded(): Promise<void> {
+  if (cacheLoaded) return;
+  await initLoadAuditCache();
+}
+
+/** Immediately writes all cached extractions to the Google Sheets `ai_load_audit` tab. */
+export async function flushLoadAuditCache(): Promise<boolean> {
+  if (!cacheDirty) return true;
+  try {
+    const sheets = await import('./sheets.js');
+    const items = [...loadCache.values()]
+      .sort(
+        (a, b) =>
+          natCompare(a.unit, b.unit) ||
+          (b.data.puDate ?? '').localeCompare(a.data.puDate ?? '') ||
+          b.messageId - a.messageId
+      )
+      .slice(0, MAX_CACHE_ROWS);
+    const rows = items.map(cachedLoadToRow);
+    await sheets.runSerial(async () => {
+      await sheets.replaceRows(LOAD_AUDIT_TAB, rows, cacheRowCount);
+      cacheRowCount = rows.length;
+    });
+    cacheDirty = false;
+    return true;
+  } catch (err) {
+    console.warn(`[LoadAudit] Failed to save to "${LOAD_AUDIT_TAB}":`, (err as any)?.message || err);
+    return false;
+  }
+}
+
+export function getLoadAuditCacheStats(): { totalSaved: number; loadsSaved: number } {
+  let loadsSaved = 0;
+  for (const c of loadCache.values()) {
+    if (c.data.isLoad) loadsSaved++;
+  }
+  return { totalSaved: loadCache.size, loadsSaved };
+}
+
+// ───────────────────────── Groq Batched AI Extractor ─────────────────────────
+
+async function extractBatchWithGroq(
+  items: Array<{ snap: PinnedSnapshot; unit: string; hintYear: number }>
+): Promise<Map<number, ExtractedLoad>> {
+  const groqKey = process.env.GROQ?.trim();
+  const out = new Map<number, ExtractedLoad>();
+  if (!groqKey || !items.length) return out;
+
+  const payload = items.map((it, idx) => ({
+    idx,
+    hintYear: it.hintYear,
+    text: it.snap.text.slice(0, 1800),
+  }));
+
+  const prompt = `You are a trucking fleet dispatch auditor. Extract Pickup (PU) and Delivery (DEL) dates and times from these pinned Telegram messages for a truck group.
+
+Rules:
+1. If a message is NOT a freight load/trip (e.g., driver contact, ELD login, truck specs, fuel pin, company rules, trailer info), set "isLoad": false.
+2. For freight loads, set "isLoad": true and extract:
+   - "loadNumber": load/order/trip/ref number (string, "" if none)
+   - "broker": broker/customer name (string, "" if none)
+   - "origin": pickup city/state (string, "" if none)
+   - "destination": final delivery city/state (string, "" if none)
+   - "puDate": FIRST pickup date in "YYYY-MM-DD" (use hintYear if year is omitted; handle Dec/Jan boundary cleanly), or null
+   - "puTime": FIRST pickup appointment time in 24-hour "HH:mm" (e.g. "08:00", "14:30", "22:00"), or null if no time is stated. If a window like "08:00-14:00" or "FCFS 7am-3pm", use the start time ("08:00") and note the window in statusNote.
+   - "delDate": FINAL delivery date in "YYYY-MM-DD" (if multi-stop, use the LAST delivery stop), or null
+   - "delTime": FINAL delivery appointment time in 24-hour "HH:mm" (e.g. "22:00", "16:30"), or null if no time is stated. If a delivery window like "08:00-14:00", use the end time ("14:00") so we know when delivery finishes, and note the window in statusNote.
+   - If the message shows a rescheduled / updated / actual PU or DEL date/time, prefer the UPDATED/ACTUAL date & time and mention it in statusNote.
+   - "statusNote": brief note (<= 120 chars) for FCFS, rescheduled, cancelled, late PU, detention, or appointment window; "" if normal.
+   - "confidence": "high", "medium", or "low".
+
+Messages JSON:
+${JSON.stringify(payload)}
+
+Respond ONLY with a raw JSON array (no markdown, no backticks) matching each "idx":
+[{"idx":0,"isLoad":true,"loadNumber":"","broker":"","origin":"","destination":"","puDate":"2026-12-04","puTime":"08:00","delDate":"2026-12-04","delTime":"22:00","statusNote":"","confidence":"high"}]`;
+
+  const callGroq = async () =>
+    fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'openai/gpt-oss-120b',
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.05,
+      }),
+    });
+
+  try {
+    let res = await callGroq();
+    let data: any = await res.json();
+    if (res.status === 429 || data?.error?.code === 'rate_limit_exceeded') {
+      await new Promise((r) => setTimeout(r, 1800));
+      res = await callGroq();
+      data = await res.json();
+    }
+    if (data?.error) {
+      console.error('[LoadAudit Groq Error]:', data.error);
+      return out;
+    }
+
+    const raw = String(data?.choices?.[0]?.message?.content ?? '[]').trim();
+    const cleaned = raw.replace(/^```json/i, '').replace(/^```/i, '').replace(/```$/i, '').trim();
+    const startArr = cleaned.indexOf('[');
+    const endArr = cleaned.lastIndexOf(']');
+    const jsonSlice = startArr >= 0 && endArr > startArr ? cleaned.slice(startArr, endArr + 1) : cleaned;
+    const parsed = JSON.parse(jsonSlice);
+    if (!Array.isArray(parsed)) return out;
+
+    for (const row of parsed) {
+      const idx = Number(row?.idx);
+      const item = items[idx];
+      if (!item) continue;
+      const puDate = normalizeDateYmd(row?.puDate, item.hintYear);
+      const puTime = normalizeTime24(row?.puTime);
+      const delDate = normalizeDateYmd(row?.delDate, item.hintYear);
+      const delTime = normalizeTime24(row?.delTime);
+      const isLoad = Boolean(row?.isLoad) && Boolean(puDate || delDate);
+      const confRaw = String(row?.confidence ?? '').toLowerCase();
+      const confidence: ExtractedLoad['confidence'] =
+        confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : puDate && delDate ? 'medium' : 'low';
+
+      out.set(idx, {
+        chatId: item.snap.chatId,
+        chatTitle: item.snap.chatTitle,
+        unit: item.unit,
+        messageId: item.snap.messageId,
+        messageUrl: item.snap.messageUrl,
+        editDate: item.snap.editDate,
+        lastScannedAt: item.snap.lastScannedAt,
+        isLoad,
+        loadNumber: String(row?.loadNumber ?? '').trim().slice(0, 40),
+        broker: String(row?.broker ?? '').trim().slice(0, 60),
+        origin: String(row?.origin ?? '').trim().slice(0, 60),
+        destination: String(row?.destination ?? '').trim().slice(0, 60),
+        puDate,
+        puTime,
+        puDateTime: puDate ? `${puDate}T${puTime ?? '00:00'}` : null,
+        delDate,
+        delTime,
+        delDateTime: delDate ? `${delDate}T${delTime ?? '00:00'}` : null,
+        statusNote: String(row?.statusNote ?? '').trim().slice(0, 140),
+        confidence,
+        rawText: item.snap.text,
+        extractedBy: 'groq',
+      });
+    }
+  } catch (err) {
+    console.error('[LoadAudit Groq Parse Exception]:', err);
+  }
+
+  return out;
+}
+
+export async function extractLoadsForSnapshots(
+  snapshots: PinnedSnapshot[],
+  unit: string,
+  hintYear: number,
+  opts?: { forceReextract?: boolean; cacheOnly?: boolean }
+): Promise<{ loads: ExtractedLoad[]; groqUsed: boolean; cacheHits: number; newlyAnalyzed: number }> {
+  await ensureCacheLoaded();
+
+  const results: ExtractedLoad[] = [];
+  const pending: Array<{ snap: PinnedSnapshot; unit: string; hintYear: number; cacheKey: string; textHash: string }> = [];
+  let cacheHits = 0;
+
+  for (const snap of snapshots) {
+    const textHash = hashText(snap.text);
+    const cacheKey = makeCacheKey(snap.chatId, snap.messageId, textHash);
+    const cached = !opts?.forceReextract ? loadCache.get(cacheKey) : undefined;
+    if (cached) {
+      cacheHits++;
+      results.push({
+        chatId: snap.chatId,
+        chatTitle: snap.chatTitle,
+        unit,
+        messageId: snap.messageId,
+        messageUrl: snap.messageUrl,
+        editDate: snap.editDate,
+        lastScannedAt: snap.lastScannedAt,
+        rawText: snap.text,
+        ...cached.data,
+      });
+      continue;
+    }
+    const y =
+      (snap.editDate > 0 ? new Date(snap.editDate * 1000).getUTCFullYear() : 0) ||
+      hintYear ||
+      Number(todayET().slice(0, 4));
+    if (opts?.cacheOnly) {
+      // Export / read-only mode: never spend AI tokens
+      results.push(extractLoadRegex(snap, unit, y));
+      continue;
+    }
+    pending.push({ snap, unit, hintYear: y, cacheKey, textHash });
+  }
+
+  let groqUsed = false;
+  let newlyAnalyzed = 0;
+  const hasGroq = Boolean(process.env.GROQ?.trim());
+  const BATCH_SIZE = 10;
+
+  for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+    const slice = pending.slice(i, i + BATCH_SIZE);
+    let groqMap = new Map<number, ExtractedLoad>();
+    if (hasGroq) {
+      groqMap = await extractBatchWithGroq(slice);
+      if (groqMap.size > 0) groqUsed = true;
+    }
+    const nowIso = new Date().toISOString();
+    slice.forEach((item, idx) => {
+      const extracted = groqMap.get(idx) ?? extractLoadRegex(item.snap, item.unit, item.hintYear);
+      results.push(extracted);
+      loadCache.set(item.cacheKey, {
+        cacheKey: item.cacheKey,
+        unit: item.unit,
+        chatId: item.snap.chatId,
+        chatTitle: item.snap.chatTitle,
+        messageId: item.snap.messageId,
+        textHash: item.textHash,
+        messageUrl: item.snap.messageUrl,
+        updatedAt: nowIso,
+        data: {
+          isLoad: extracted.isLoad,
+          loadNumber: extracted.loadNumber,
+          broker: extracted.broker,
+          origin: extracted.origin,
+          destination: extracted.destination,
+          puDate: extracted.puDate,
+          puTime: extracted.puTime,
+          puDateTime: extracted.puDateTime,
+          delDate: extracted.delDate,
+          delTime: extracted.delTime,
+          delDateTime: extracted.delDateTime,
+          statusNote: extracted.statusNote,
+          confidence: extracted.confidence,
+          extractedBy: extracted.extractedBy,
+        },
+      });
+      cacheDirty = true;
+      newlyAnalyzed++;
+    });
+  }
+
+  return { loads: results, groqUsed, cacheHits, newlyAnalyzed };
+}
+
+export function buildLoadAuditXlsx(params: {
+  trucks: TruckAuditResult[];
+  fromDate: string;
+  toDate: string;
+  maxGapHours: number;
+}): Buffer {
+  const loadRows: Array<Array<string | number | boolean | null>> = [
+    [
+      'Unit',
+      'Driver',
+      'TG Group',
+      'Load #',
+      'PU Date',
+      'PU Time',
+      'DEL Date',
+      'DEL Time',
+      'Broker',
+      'Origin',
+      'Destination',
+      'Status Note',
+      'Confidence',
+      'Extracted By',
+      'Telegram Link',
+    ],
+  ];
+
+  const gapRows: Array<Array<string | number | boolean | null>> = [
+    [
+      'Unit',
+      'Driver',
+      'Prev Load #',
+      'Prev DEL Date',
+      'Prev DEL Time',
+      'Next Load #',
+      'Next PU Date',
+      'Next PU Time',
+      'Gap (Hours)',
+      'Status',
+      'Severity',
+      'Explanation',
+      'Logged in Off Days',
+      'Prev TG Link',
+      'Next TG Link',
+    ],
+  ];
+
+  for (const t of params.trucks) {
+    for (const l of t.loadsInRange) {
+      loadRows.push([
+        t.unit,
+        t.driver,
+        t.chatTitle,
+        l.loadNumber,
+        l.puDate ?? '',
+        l.puTime ?? '',
+        l.delDate ?? '',
+        l.delTime ?? '',
+        l.broker,
+        l.origin,
+        l.destination,
+        l.statusNote,
+        l.confidence,
+        l.extractedBy,
+        l.messageUrl ?? '',
+      ]);
+    }
+    for (const g of t.gaps) {
+      gapRows.push([
+        t.unit,
+        t.driver,
+        g.prevLoad.loadNumber || `#${g.prevLoad.messageId}`,
+        g.prevDelDate,
+        g.prevDelTime ?? '',
+        g.nextLoad.loadNumber || `#${g.nextLoad.messageId}`,
+        g.nextPuDate,
+        g.nextPuTime ?? '',
+        g.gapHours,
+        g.status.toUpperCase(),
+        g.severity,
+        g.explanation,
+        g.loggedOffdays.length
+          ? g.loggedOffdays.map((o) => `${o.parties.join(' + ')} (${o.reasonName})`).join('; ')
+          : 'Not logged',
+        g.prevLoad.messageUrl ?? '',
+        g.nextLoad.messageUrl ?? '',
+      ]);
+    }
+  }
+
+  return buildWorkbookXlsx([
+    { name: 'AI Analyzed Loads', rows: loadRows },
+    { name: `Load Gaps (${params.maxGapHours}h)`, rows: gapRows },
+  ]);
+}
+
+// ───────────────────────── Pure Gap & Matrix Engine ─────────────────────────
+
+/**
+ * Pure, deterministic gap analyzer & day-by-day matrix builder for one truck over [fromDate, toDate].
+ * - Ideal: DEL -> next PU <= maxGapHours (default 6h)
+ * - Overnight (amber): late-evening DEL (>= 18:00) -> next-morning PU (<= 10:00) with gap <= 15h
+ * - Flagged (red): gap > maxGapHours (not overnight), or multi-day gap / missing times across days
+ * Never mutates Off Days state; only reads logged incidents for read-only cross-reference badges.
+ */
+export function analyzeTruckLoads(params: {
+  unit: string;
+  driver: string;
+  chatId: string;
+  chatTitle: string;
+  pinnedTotal: number;
+  loads: ExtractedLoad[];
+  fromDate: string;
+  toDate: string;
+  maxGapHours?: number;
+  loggedIncidents?: OffdayIncident[];
+  reasonMap?: Map<string, string>;
+  today?: string;
+}): TruckAuditResult {
+  const { unit, driver, chatId, chatTitle, pinnedTotal, fromDate, toDate } = params;
+  const maxGapHours = Math.max(1, Math.min(72, Number(params.maxGapHours) || 6));
+  const today = params.today || todayET();
+  const reasonMap = params.reasonMap ?? new Map<string, string>();
+  const unitOffdays = (params.loggedIncidents ?? []).filter((e) => !e.voided && e.unit === unit);
+
+  const findLoggedInSpan = (start: string, end: string): LoggedOffdayRef[] => {
+    const out: LoggedOffdayRef[] = [];
+    for (const inc of unitOffdays) {
+      const iEnd = effectiveEndDate(inc, today);
+      if (inc.startDate <= end && iEnd >= start) {
+        out.push({
+          id: inc.id,
+          parties: incidentParties(inc),
+          reasonName: reasonMap.get(inc.reasonId) ?? inc.reasonId,
+          startDate: inc.startDate,
+          endDate: inc.ongoing ? '' : inc.endDate || inc.startDate,
+          ongoing: inc.ongoing,
+          note: inc.note,
+        });
+      }
+    }
+    return out;
+  };
+
+  // 1. Keep valid loads sorted chronologically
+  const validLoads = params.loads
+    .filter((l) => l.isLoad && Boolean(l.puDate || l.delDate))
+    .map((l) => {
+      const puD = l.puDate || l.delDate!;
+      const delD = l.delDate || l.puDate!;
+      // Sanity: if delDate < puDate due to typo/year wrap, keep original fields but sort safely
+      return {
+        ...l,
+        puDate: puD,
+        delDate: delD >= puD ? delD : puD,
+        puDateTime: `${puD}T${l.puTime ?? '00:00'}`,
+        delDateTime: `${(delD >= puD ? delD : puD)}T${l.delTime ?? '00:00'}`,
+      };
+    })
+    .sort(
+      (a, b) =>
+        (a.puDateTime ?? '').localeCompare(b.puDateTime ?? '') ||
+        (a.delDateTime ?? '').localeCompare(b.delDateTime ?? '') ||
+        a.messageId - b.messageId
+    );
+
+  // 2. Select loads overlapping [fromDate, toDate] + immediately preceding load (within 7 days)
+  const lookbackStart = addDays(fromDate, -7);
+  const inRangeIds = new Set<number>();
+  for (const l of validLoads) {
+    if (l.puDate! <= toDate && l.delDate! >= fromDate) {
+      inRangeIds.add(l.messageId);
+    }
+  }
+  const loadsInRange = validLoads.filter((l) => inRangeIds.has(l.messageId));
+
+  // Include immediate predecessor load before the first in-range load (if within 7 days of fromDate)
+  const precedingCandidates = validLoads.filter(
+    (l) => !inRangeIds.has(l.messageId) && l.delDate! < fromDate && l.delDate! >= lookbackStart
+  );
+  const anchorPrev = precedingCandidates.length ? precedingCandidates[precedingCandidates.length - 1] : null;
+  const sequence = anchorPrev ? [anchorPrev, ...loadsInRange] : [...loadsInRange];
+
+  // 3. Compare consecutive loads: Prev DEL -> Next PU
+  const gaps: LoadGapItem[] = [];
+  for (let i = 0; i < sequence.length - 1; i++) {
+    const prev = sequence[i];
+    const next = sequence[i + 1];
+    const prevDelDate = prev.delDate!;
+    const nextPuDate = next.puDate!;
+
+    // Skip if transition doesn't touch [fromDate, toDate]
+    const spanStart = prevDelDate <= nextPuDate ? prevDelDate : nextPuDate;
+    const spanEnd = nextPuDate >= prevDelDate ? nextPuDate : prevDelDate;
+    if (spanEnd < fromDate || spanStart > toDate) continue;
+
+    const dayDiff = Math.round((Date.parse(nextPuDate + 'T00:00:00Z') - Date.parse(prevDelDate + 'T00:00:00Z')) / 86_400_000);
+    let gapHours = 0;
+    let timeKnown = false;
+
+    if (prev.delTime && next.puTime) {
+      timeKnown = true;
+      gapHours = r1((toUtcMs(nextPuDate, next.puTime) - toUtcMs(prevDelDate, prev.delTime)) / 3_600_000);
+    } else {
+      timeKnown = false;
+      gapHours = dayDiff <= 0 ? 0 : dayDiff * 24;
+    }
+
+    const delHour = parseHour(prev.delTime);
+    const puHour = parseHour(next.puTime);
+
+    let status: GapStatus = 'ok';
+    let severity: GapSeverity = 'none';
+    let explanation = '';
+
+    const prevLabel = `${fmtShortDate(prevDelDate)}${prev.delTime ? ` ${prev.delTime}` : ''}`;
+    const nextLabel = `${fmtShortDate(nextPuDate)}${next.puTime ? ` ${next.puTime}` : ''}`;
+
+    if (timeKnown) {
+      if (gapHours <= maxGapHours) {
+        status = 'ok';
+        severity = 'none';
+        explanation =
+          gapHours < 0
+            ? `Pre-booked / overlapping transition (${prevLabel} → ${nextLabel})`
+            : `Turnaround ${fmtGapDuration(gapHours, true)} (${prevLabel} → ${nextLabel}) — within ${maxGapHours}h limit`;
+      } else if (
+        dayDiff === 1 &&
+        delHour !== null &&
+        delHour >= 18 &&
+        puHour !== null &&
+        puHour <= 10 &&
+        gapHours <= 15
+      ) {
+        status = 'overnight';
+        severity = 'overnight';
+        explanation = `Overnight ${fmtGapDuration(gapHours, true)} (DEL ${prevLabel} → PU ${nextLabel}) — late delivery to next-morning pickup; verify appointment time`;
+      } else {
+        status = 'flagged';
+        severity = gapHours >= 24 ? 'major' : 'minor';
+        explanation = `Late PU / Gap of ${fmtGapDuration(gapHours, true)} exceeds ${maxGapHours}h limit (DEL ${prevLabel} → PU ${nextLabel})`;
+      }
+    } else {
+      if (dayDiff <= 0) {
+        status = 'ok';
+        severity = 'none';
+        explanation = `Same-day turnaround on ${fmtShortDate(prevDelDate)} (exact times not in pinned messages)`;
+      } else {
+        status = 'flagged';
+        severity = dayDiff >= 2 ? 'major' : 'minor';
+        explanation =
+          dayDiff === 1
+            ? `Next-day pickup (${prevLabel} → ${nextLabel}) — exact times missing; check TG/Email for >${maxGapHours}h gap`
+            : `${dayDiff}-day gap (${prevLabel} → ${nextLabel}, exact times missing) — check TG/Email`;
+      }
+    }
+
+    // For logged off-day cross-reference: if gap spans multiple calendar days, check middle/end dates
+    const logCheckStart = dayDiff >= 2 ? addDays(prevDelDate, 1) : spanStart;
+    const logCheckEnd = dayDiff >= 2 ? addDays(nextPuDate, -1) : spanEnd;
+    const loggedOffdays = findLoggedInSpan(
+      logCheckStart <= logCheckEnd ? logCheckStart : spanStart,
+      logCheckEnd >= logCheckStart ? logCheckEnd : spanEnd
+    );
+
+    gaps.push({
+      id: `${unit}:${prev.messageId}->${next.messageId}`,
+      unit,
+      prevLoad: prev,
+      nextLoad: next,
+      prevDelDate,
+      prevDelTime: prev.delTime,
+      nextPuDate,
+      nextPuTime: next.puTime,
+      gapHours: Math.max(0, gapHours),
+      gapDays: r1(Math.max(0, gapHours) / 24),
+      timeKnown,
+      status,
+      severity,
+      explanation,
+      spanStartDate: spanStart,
+      spanEndDate: spanEnd,
+      loggedOffdays,
+    });
+  }
+
+  // 4. Build Day-by-Day Matrix Cells across [fromDate .. toDate]
+  const totalDays = daysInclusive(fromDate, toDate);
+  const cells: AuditDayCell[] = [];
+  const rankStatus: Record<AuditCellStatus, number> = {
+    empty: 0,
+    on_load: 1,
+    ok_turnaround: 2,
+    overnight: 3,
+    flagged_minor: 4,
+    flagged_major: 5,
+  };
+
+  for (let i = 0; i < totalDays; i++) {
+    const d = addDays(fromDate, i);
+    const dayLoads: AuditDayCell['loads'] = [];
+    for (const l of loadsInRange) {
+      if (d < l.puDate! || d > l.delDate!) continue;
+      const role =
+        d === l.puDate && d === l.delDate
+          ? 'pu_del'
+          : d === l.puDate
+          ? 'pu'
+          : d === l.delDate
+          ? 'del'
+          : 'transit';
+      dayLoads.push({
+        loadNumber: l.loadNumber || `#${l.messageId}`,
+        messageId: l.messageId,
+        role,
+        puTime: d === l.puDate ? l.puTime : null,
+        delTime: d === l.delDate ? l.delTime : null,
+      });
+    }
+
+    let cellStatus: AuditCellStatus = dayLoads.length ? 'on_load' : 'empty';
+    const gapIds: string[] = [];
+    let maxGapHoursForDay: number | null = null;
+
+    for (const g of gaps) {
+      // Which days should display this gap?
+      // - Same-day gap: show on that day
+      // - 1-day gap (Dec 4 -> Dec 5): show on nextPuDate (Dec 5, the delayed pickup day)
+      // - Multi-day gap (Dec 4 -> Dec 7): show on every idle day between AND nextPuDate (Dec 5, 6, 7)
+      const touchesDay =
+        g.prevDelDate === g.nextPuDate
+          ? d === g.nextPuDate
+          : d > g.prevDelDate && d <= g.nextPuDate;
+      if (!touchesDay) continue;
+
+      gapIds.push(g.id);
+      if (g.status !== 'ok') {
+        maxGapHoursForDay =
+          maxGapHoursForDay === null ? g.gapHours : Math.max(maxGapHoursForDay, g.gapHours);
+      }
+
+      const candidate: AuditCellStatus =
+        g.status === 'flagged'
+          ? g.severity === 'major'
+            ? 'flagged_major'
+            : 'flagged_minor'
+          : g.status === 'overnight'
+          ? 'overnight'
+          : 'ok_turnaround';
+      if (rankStatus[candidate] > rankStatus[cellStatus]) {
+        cellStatus = candidate;
+      }
+    }
+
+    const dayLogged = findLoggedInSpan(d, d);
+
+    cells.push({
+      date: d,
+      status: cellStatus,
+      loads: dayLoads,
+      gapIds,
+      maxGapHours: maxGapHoursForDay,
+      hasLoggedOffday: dayLogged.length > 0,
+      loggedOffdays: dayLogged,
+    });
+  }
+
+  const flaggedGaps = gaps.filter((g) => g.status === 'flagged');
+  const majorFlaggedCount = flaggedGaps.filter((g) => g.severity === 'major').length;
+  const overnightCount = gaps.filter((g) => g.status === 'overnight').length;
+  const okCount = gaps.filter((g) => g.status === 'ok').length;
+  const unloggedFlaggedCount = flaggedGaps.filter((g) => g.loggedOffdays.length === 0).length;
+  const totalFlaggedHours = r1(flaggedGaps.reduce((a, g) => a + g.gapHours, 0));
+
+  return {
+    unit,
+    driver,
+    chatId,
+    chatTitle,
+    pinnedTotal,
+    loadsInRange,
+    gaps,
+    flaggedCount: flaggedGaps.length,
+    majorFlaggedCount,
+    overnightCount,
+    okCount,
+    unloggedFlaggedCount,
+    totalFlaggedHours,
+    cells,
+  };
+}
+
+// ───────────────────────── Express Routes ─────────────────────────
+
+type Handler = (req: Request, res: Response) => Promise<unknown> | unknown;
+const h = (fn: Handler) => async (req: Request, res: Response) => {
+  try {
+    await fn(req, res);
+  } catch (e) {
+    if (e instanceof UserError) {
+      return void res.status(e.status).json({ error: e.message, errors: e.errors });
+    }
+    console.error('[LoadAudit]', e);
+    res.status(502).json({ error: (e as Error)?.message || 'AI Load Audit failed' });
+  }
+};
+
+async function getFleetLookup(): Promise<{ knownUnits: Set<string>; driverByUnit: Map<string, string> }> {
+  const sheets = await import('./sheets.js');
+  const main = sheets.snapshot();
+  const od = offdaysSnapshot();
+  const knownUnits = new Set<string>();
+  const driverByUnit = new Map<string, string>();
+
+  for (const a of main.archived) {
+    knownUnits.add(a.unit);
+    if (a.driver) driverByUnit.set(a.unit, a.driver);
+  }
+  for (const u of main.units) {
+    knownUnits.add(u.unit);
+    if (u.driver) driverByUnit.set(u.unit, u.driver);
+  }
+  for (const f of od.fleet) {
+    knownUnits.add(f.unit);
+  }
+  for (const inc of od.latest.values()) {
+    knownUnits.add(inc.unit);
+    if (inc.driver && !driverByUnit.has(inc.unit)) driverByUnit.set(inc.unit, inc.driver);
+  }
+  return { knownUnits, driverByUnit };
+}
+
+export function registerLoadAudit(app: Express): void {
+  // List all Telegram groups mapped to truck units from the Pinned Tracker
+  app.get(
+    '/api/offdays/ai-audit/groups',
+    h(async (_req, res) => {
+      const { knownUnits, driverByUnit } = await getFleetLookup();
+      const snapshots = getPinnedSnapshots();
+      const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+      res.json({
+        today: todayET(),
+        groqConfigured: Boolean(process.env.GROQ?.trim()),
+        totalSnapshots: snapshots.length,
+        groups,
+      });
+    })
+  );
+
+  // Run AI Load & Gap Audit for a single truck OR all trucks over [fromDate, toDate]
+  app.post(
+    '/api/offdays/ai-audit/analyze',
+    h(async (req, res) => {
+      const scope = req.body?.scope === 'all' ? 'all' : 'single';
+      const fromDate = String(req.body?.fromDate ?? '').trim();
+      const toDate = String(req.body?.toDate ?? '').trim();
+      const maxGapHours = Math.max(1, Math.min(72, Number(req.body?.maxGapHours) || 6));
+      const refreshTelegram = Boolean(req.body?.refreshTelegram);
+      const forceReextract = Boolean(req.body?.forceReextract);
+
+      if (!isYmd(fromDate) || !isYmd(toDate)) {
+        throw new UserError('Select valid From and To dates (YYYY-MM-DD)');
+      }
+      if (toDate < fromDate) {
+        throw new UserError('To date cannot be before From date');
+      }
+      const spanDays = daysInclusive(fromDate, toDate);
+      if (spanDays > 62) {
+        throw new UserError('Date range cannot exceed 62 days per audit');
+      }
+
+      const { knownUnits, driverByUnit } = await getFleetLookup();
+      let snapshots = getPinnedSnapshots();
+      let groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+
+      let targetGroups: TruckGroupInfo[] = [];
+      if (scope === 'all') {
+        targetGroups = groups;
+      } else {
+        const reqChatId = String(req.body?.chatId ?? '').trim();
+        const reqUnit = normUnit(req.body?.unit);
+        if (!reqChatId && !reqUnit) {
+          throw new UserError('Select a truck / Telegram group to analyze');
+        }
+        const matched = groups.filter(
+          (g) => (reqChatId && g.chatId === reqChatId) || (reqUnit && g.unit === reqUnit)
+        );
+        if (!matched.length) {
+          throw new UserError(
+            reqUnit
+              ? `No Telegram group found in Pinned Tracker for Unit ${reqUnit}. Run "Scan Pinned Messages" first or pick a group from the list.`
+              : 'Selected Telegram group has no pinned messages in Pinned Tracker.'
+          );
+        }
+        targetGroups = matched;
+      }
+
+      if (!targetGroups.length) {
+        throw new UserError(
+          'No truck Telegram groups found in Pinned Tracker yet. Make sure Telegram is connected and pinned messages have been scanned.'
+        );
+      }
+
+      let telegramRefreshed = false;
+      let telegramRefreshNote = '';
+      if (refreshTelegram) {
+        try {
+          const tg = await import('./telegram.js');
+          const syncRes = await tg.syncChatPinnedHistory(
+            targetGroups.map((g) => g.chatId),
+            { limit: scope === 'single' ? 120 : 60 }
+          );
+          if (syncRes.ok) {
+            telegramRefreshed = true;
+            telegramRefreshNote = `Refreshed ${syncRes.pinnedFetched} pinned message(s) across ${syncRes.chatsRefreshed} group(s)`;
+            snapshots = getPinnedSnapshots();
+            groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+            const targetIds = new Set(targetGroups.map((g) => g.chatId));
+            targetGroups = groups.filter((g) => targetIds.has(g.chatId));
+          } else {
+            telegramRefreshNote = syncRes.error || 'Telegram offline — used cached Pinned Tracker data';
+          }
+        } catch (err: any) {
+          telegramRefreshNote = err?.message || 'Telegram refresh skipped — used cached Pinned Tracker data';
+        }
+      }
+
+      const snapsByChat = new Map<string, PinnedSnapshot[]>();
+      for (const s of snapshots) {
+        const arr = snapsByChat.get(s.chatId) ?? [];
+        arr.push(s);
+        snapsByChat.set(s.chatId, arr);
+      }
+
+      const od = offdaysSnapshot();
+      const allLiveIncidents = [...od.latest.values()].filter((e) => !e.voided);
+      const reasonMap = new Map(od.reasons.map((r) => [r.id, r.name]));
+      const hintYear = Number(toDate.slice(0, 4));
+      const today = todayET();
+
+      const truckResults: TruckAuditResult[] = [];
+      let anyGroqUsed = false;
+      let totalCacheHits = 0;
+      let totalNewlyAnalyzed = 0;
+      let totalPinnedScanned = 0;
+
+      for (const grp of targetGroups) {
+        const chatSnaps = snapsByChat.get(grp.chatId) ?? [];
+        totalPinnedScanned += chatSnaps.length;
+        const { loads, groqUsed, cacheHits, newlyAnalyzed } = await extractLoadsForSnapshots(
+          chatSnaps,
+          grp.unit,
+          hintYear,
+          { forceReextract }
+        );
+        if (groqUsed) anyGroqUsed = true;
+        totalCacheHits += cacheHits;
+        totalNewlyAnalyzed += newlyAnalyzed;
+
+        const analyzed = analyzeTruckLoads({
+          unit: grp.unit,
+          driver: grp.driver,
+          chatId: grp.chatId,
+          chatTitle: grp.chatTitle,
+          pinnedTotal: chatSnaps.length,
+          loads,
+          fromDate,
+          toDate,
+          maxGapHours,
+          loggedIncidents: allLiveIncidents,
+          reasonMap,
+          today,
+        });
+        truckResults.push(analyzed);
+      }
+
+      // Immediately save newly analyzed loads to Google Sheets tab `ai_load_audit` so AI tokens are never spent twice
+      const savedToSheet = totalNewlyAnalyzed > 0 ? await flushLoadAuditCache() : true;
+      const cacheStats = getLoadAuditCacheStats();
+
+      // Build calendar header dates
+      const dates: string[] = [];
+      for (let i = 0; i < spanDays; i++) dates.push(addDays(fromDate, i));
+
+      const summary = {
+        trucksAnalyzed: truckResults.length,
+        pinnedMessagesScanned: totalPinnedScanned,
+        loadsInRange: truckResults.reduce((a, t) => a + t.loadsInRange.length, 0),
+        flaggedGaps: truckResults.reduce((a, t) => a + t.flaggedCount, 0),
+        majorFlaggedGaps: truckResults.reduce((a, t) => a + t.majorFlaggedCount, 0),
+        overnightTransitions: truckResults.reduce((a, t) => a + t.overnightCount, 0),
+        okTransitions: truckResults.reduce((a, t) => a + t.okCount, 0),
+        unloggedFlaggedGaps: truckResults.reduce((a, t) => a + t.unloggedFlaggedCount, 0),
+        totalFlaggedHours: r1(truckResults.reduce((a, t) => a + t.totalFlaggedHours, 0)),
+      };
+
+      res.json({
+        scope,
+        fromDate,
+        toDate,
+        maxGapHours,
+        today,
+        dates,
+        groqConfigured: Boolean(process.env.GROQ?.trim()),
+        groqUsed: anyGroqUsed,
+        cacheHits: totalCacheHits,
+        newlyAnalyzed: totalNewlyAnalyzed,
+        savedToSheet,
+        sheetTab: LOAD_AUDIT_TAB,
+        totalSavedInSheet: cacheStats.totalSaved,
+        telegramRefreshed,
+        telegramRefreshNote,
+        summary,
+        trucks: truckResults,
+      });
+    })
+  );
+
+  // Export analyzed loads + detected gaps as a multi-sheet .xlsx workbook (0 AI tokens — reads saved cache)
+  app.get(
+    '/api/offdays/ai-audit/export.xlsx',
+    h(async (req, res) => {
+      const scope = req.query.scope === 'all' ? 'all' : 'single';
+      const fromDate = String(req.query.fromDate ?? '').trim();
+      const toDate = String(req.query.toDate ?? '').trim();
+      const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || 6));
+
+      if (!isYmd(fromDate) || !isYmd(toDate) || toDate < fromDate) {
+        throw new UserError('Provide valid fromDate and toDate (YYYY-MM-DD)');
+      }
+
+      const { knownUnits, driverByUnit } = await getFleetLookup();
+      const snapshots = getPinnedSnapshots();
+      const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+
+      let targetGroups: TruckGroupInfo[] = groups;
+      if (scope === 'single') {
+        const reqChatId = String(req.query.chatId ?? '').trim();
+        const reqUnit = normUnit(req.query.unit);
+        targetGroups = groups.filter(
+          (g) => (reqChatId && g.chatId === reqChatId) || (reqUnit && g.unit === reqUnit)
+        );
+      }
+
+      const snapsByChat = new Map<string, PinnedSnapshot[]>();
+      for (const s of snapshots) {
+        const arr = snapsByChat.get(s.chatId) ?? [];
+        arr.push(s);
+        snapsByChat.set(s.chatId, arr);
+      }
+
+      const od = offdaysSnapshot();
+      const allLiveIncidents = [...od.latest.values()].filter((e) => !e.voided);
+      const reasonMap = new Map(od.reasons.map((r) => [r.id, r.name]));
+      const hintYear = Number(toDate.slice(0, 4));
+      const today = todayET();
+
+      const truckResults: TruckAuditResult[] = [];
+      for (const grp of targetGroups) {
+        const chatSnaps = snapsByChat.get(grp.chatId) ?? [];
+        const { loads } = await extractLoadsForSnapshots(chatSnaps, grp.unit, hintYear, { cacheOnly: true });
+        truckResults.push(
+          analyzeTruckLoads({
+            unit: grp.unit,
+            driver: grp.driver,
+            chatId: grp.chatId,
+            chatTitle: grp.chatTitle,
+            pinnedTotal: chatSnaps.length,
+            loads,
+            fromDate,
+            toDate,
+            maxGapHours,
+            loggedIncidents: allLiveIncidents,
+            reasonMap,
+            today,
+          })
+        );
+      }
+
+      const xlsxBuf = buildLoadAuditXlsx({ trucks: truckResults, fromDate, toDate, maxGapHours });
+      const slug = scope === 'single' && targetGroups[0] ? `TR-${targetGroups[0].unit}` : 'all-trucks';
+      const fname = `ai-load-audit-${slug}-${fromDate}_to_${toDate}.xlsx`;
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+      res.send(xlsxBuf);
+    })
+  );
+}

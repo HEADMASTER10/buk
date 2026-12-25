@@ -702,3 +702,114 @@ describe('Off Days — Real Excel Import & Native .xlsx Export', () => {
     assert.equal(sheets[0].rows[1].cells.K, 'Transmission & cooler fix <urgent>');
   });
 });
+
+describe('Off Days — Multi-Tag Equal Split (Zero Double-Counting)', () => {
+  it('splits a 1-day Shop/Truck + Dispatch incident into 0.5d each while keeping total lost days = 1.0d', () => {
+    const fleet = makeFleet(10, '2026-12-01');
+    const incidents = [
+      makeIncident({
+        id: 'mt-1',
+        unit: '101',
+        startDate: '2026-12-08',
+        endDate: '2026-12-08',
+        party: 'Shop/Truck',
+        parties: ['Shop/Truck', 'Dispatch'],
+        reasonId: 'shp_engine',
+      }),
+    ];
+
+    const res = computeOffdaysAnalytics({
+      month: '2026-12',
+      today: '2026-12-10',
+      incidents,
+      fleet,
+      reasons: REASONS,
+      freeHomeDaysPerMonth: 4,
+    });
+
+    // Total lost days MUST be 1.0 (never 2.0!)
+    assert.equal(res.current.rawOffDays, 1);
+    assert.equal(res.current.offDays, 1);
+    assert.equal(res.current.byParty['Shop/Truck'], 0.5);
+    assert.equal(res.current.byParty['Dispatch'], 0.5);
+
+    // Causes shares sum to 100% and adjustedDays sum to 1.0
+    const shp = res.causes.find((c) => c.party === 'Shop/Truck');
+    const dsp = res.causes.find((c) => c.party === 'Dispatch');
+    assert.equal(shp?.adjustedDays, 0.5);
+    assert.equal(dsp?.adjustedDays, 0.5);
+    assert.equal(shp?.sharePct, 50);
+    assert.equal(dsp?.sharePct, 50);
+
+    // Week 2 (Dec 7–13) reflects exact same equal split with zero double-counting
+    const w2 = res.weeks.find((w) => w.startDate === '2026-12-07');
+    assert.ok(w2);
+    assert.equal(w2.rawLostDays, 1);
+    assert.equal(w2.adjustedLostDays, 1);
+    assert.equal(w2.byParty['Shop/Truck'], 0.5);
+    assert.equal(w2.byParty['Dispatch'], 0.5);
+  });
+
+  it('applies free Home time allowance only to the Home time share of a multi-tag incident', () => {
+    const incidents = [
+      makeIncident({
+        id: 'mt-home',
+        unit: '101',
+        driver: 'Alice',
+        startDate: '2026-12-05',
+        endDate: '2026-12-06', // 2 days: 1d Home time (free) + 1d Shop/Truck (billable)
+        party: 'Home time',
+        parties: ['Home time', 'Shop/Truck'],
+        reasonId: 'hom_scheduled',
+      }),
+    ];
+
+    const slices = expandIncidentsByDay(incidents, '2026-12-10', 4);
+    assert.equal(slices.length, 2);
+    const totalRaw = slices.reduce((a, s) => a + s.weight, 0);
+    const totalFree = slices.reduce((a, s) => a + s.freeWeight, 0);
+    const totalBillable = slices.reduce((a, s) => a + s.billableWeight, 0);
+    assert.equal(totalRaw, 2);
+    assert.equal(totalFree, 1);
+    assert.equal(totalBillable, 1);
+    for (const s of slices) {
+      const homeW = s.partyWeights.find((x) => x.party === 'Home time');
+      const shopW = s.partyWeights.find((x) => x.party === 'Shop/Truck');
+      assert.equal(homeW?.free, 0.5);
+      assert.equal(homeW?.billable, 0);
+      assert.equal(shopW?.free, 0);
+      assert.equal(shopW?.billable, 0.5);
+    }
+  });
+
+  it('validates multi-tag inputs and accepts a reason belonging to any selected party tag', () => {
+    const ok = validateOffdayInput(
+      {
+        unit: '102',
+        startDate: '2026-12-04',
+        endDate: '2026-12-04',
+        parties: ['Shop/Truck', 'Dispatch'],
+        reasonId: 'dsp_delay', // belongs to 2nd selected tag
+        note: 'Shop delay plus dispatch miscommunication',
+      },
+      { reasons: REASONS, existing: [], today: '2026-12-10' }
+    );
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.deepEqual(ok.value.parties, ['Shop/Truck', 'Dispatch']);
+      assert.equal(ok.value.party, 'Shop/Truck');
+    }
+
+    const bad = validateOffdayInput(
+      {
+        unit: '102',
+        startDate: '2026-12-04',
+        endDate: '2026-12-04',
+        parties: ['Shop/Truck', 'Dispatch'],
+        reasonId: 'brk_cancelled', // Broker not selected!
+      },
+      { reasons: REASONS, existing: [], today: '2026-12-10' }
+    );
+    assert.equal(bad.ok, false);
+  });
+});

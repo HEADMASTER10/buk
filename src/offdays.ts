@@ -35,6 +35,7 @@ export interface OffdayIncident {
   ongoing: boolean;
   hoursLost: number | null; // null = full-day range; (0, 24) = partial day counted as hoursLost / 24
   party: OffdayParty;
+  parties?: OffdayParty[]; // When >1 tag, lost time is split equally across all parties (zero double-counting)
   reasonId: string;
   loadNo: string;
   note: string;
@@ -70,7 +71,8 @@ export interface OffdayInput {
   endDate?: unknown;
   ongoing?: unknown;
   hoursLost?: unknown;
-  party: unknown;
+  party?: unknown;
+  parties?: unknown;
   reasonId: unknown;
   loadNo?: unknown;
   note?: unknown;
@@ -85,6 +87,7 @@ export interface ValidatedOffdayFields {
   ongoing: boolean;
   hoursLost: number | null;
   party: OffdayParty;
+  parties: OffdayParty[];
   reasonId: string;
   loadNo: string;
   note: string;
@@ -96,12 +99,20 @@ export const MAX_NOTE_WORDS = 400;
 
 export type UptimeBand = 'Excellent' | 'Good' | 'Weak' | 'Critical';
 
+export interface DayPartyWeight {
+  party: OffdayParty;
+  raw: number;
+  free: number;
+  billable: number;
+}
+
 export interface DaySlice {
   date: string;
   month: string;
   weight: number;
   freeWeight: number;
   billableWeight: number;
+  partyWeights: DayPartyWeight[];
   incident: OffdayIncident;
 }
 
@@ -173,6 +184,7 @@ export interface WeekMetrics {
     unit: string;
     driver: string;
     party: OffdayParty;
+    parties: OffdayParty[];
     reasonName: string;
     days: number;
     note: string;
@@ -292,6 +304,7 @@ export interface OverviewAnalytics {
     unit: string;
     driver: string;
     party: OffdayParty;
+    parties: OffdayParty[];
     reasonName: string;
     startDate: string;
     daysSoFar: number;
@@ -414,6 +427,56 @@ export const countWords = (text: string): number => {
 export const isOffdayParty = (v: unknown): v is OffdayParty =>
   (OFFDAY_PARTIES as readonly string[]).includes(String(v ?? ''));
 
+/** Normalized, deduplicated party tags for an incident (always length >= 1). */
+export function incidentParties(inc: Pick<OffdayIncident, 'party' | 'parties'>): OffdayParty[] {
+  const out: OffdayParty[] = [];
+  if (Array.isArray(inc.parties)) {
+    for (const p of inc.parties) {
+      if (isOffdayParty(p) && !out.includes(p)) out.push(p);
+    }
+  }
+  if (!out.length && isOffdayParty(inc.party)) out.push(inc.party);
+  return out.length ? out : ['Driver'];
+}
+
+export function formatPartiesLabel(parties: readonly OffdayParty[]): string {
+  return parties.join(' + ');
+}
+
+function parsePartiesList(partiesRaw: unknown, partyRaw?: unknown): { parties: OffdayParty[]; invalid: string[] } {
+  const tokens: string[] = [];
+  if (Array.isArray(partiesRaw)) {
+    for (const item of partiesRaw) {
+      const s = String(item ?? '').trim();
+      if (s) tokens.push(s);
+    }
+  } else if (typeof partiesRaw === 'string' && partiesRaw.trim()) {
+    for (const part of partiesRaw.split(/[,|]/)) {
+      const s = part.trim();
+      if (s) tokens.push(s);
+    }
+  }
+  if (!tokens.length && partyRaw !== undefined && partyRaw !== null) {
+    const s = String(partyRaw).trim();
+    if (s) {
+      for (const part of s.split(/[,|]/)) {
+        const p = part.trim();
+        if (p) tokens.push(p);
+      }
+    }
+  }
+  const parties: OffdayParty[] = [];
+  const invalid: string[] = [];
+  for (const t of tokens) {
+    if (isOffdayParty(t)) {
+      if (!parties.includes(t)) parties.push(t);
+    } else {
+      invalid.push(t);
+    }
+  }
+  return { parties, invalid };
+}
+
 /** Effective inclusive end date of an incident, given `today` in America/New_York. */
 export function effectiveEndDate(
   inc: Pick<OffdayIncident, 'startDate' | 'endDate' | 'ongoing' | 'hoursLost'>,
@@ -531,6 +594,12 @@ export function expandIncidentsByDay(
   today: string,
   freeHomeDaysPerMonth: number
 ): DaySlice[] {
+  const makePartyWeights = (inc: OffdayIncident, weight: number): DayPartyWeight[] => {
+    const ps = incidentParties(inc);
+    const share = weight / ps.length;
+    return ps.map((party) => ({ party, raw: share, free: 0, billable: share }));
+  };
+
   const slices: DaySlice[] = [];
   for (const inc of incidents) {
     if (inc.voided || !isYmd(inc.startDate)) continue;
@@ -543,6 +612,7 @@ export function expandIncidentsByDay(
         weight: w,
         freeWeight: 0,
         billableWeight: w,
+        partyWeights: makePartyWeights(inc, w),
         incident: inc,
       });
     } else {
@@ -555,6 +625,7 @@ export function expandIncidentsByDay(
           weight: 1,
           freeWeight: 0,
           billableWeight: 1,
+          partyWeights: makePartyWeights(inc, 1),
           incident: inc,
         });
       }
@@ -562,9 +633,10 @@ export function expandIncidentsByDay(
   }
 
   // Apply free Home time allowance per (month, driver) in chronological date order
+  // When Home time is combined with other tags, the free allowance applies ONLY to the Home time share.
   const homeGroups = new Map<string, DaySlice[]>();
   for (const s of slices) {
-    if (s.incident.party !== 'Home time') continue;
+    if (!s.partyWeights.some((pw) => pw.party === 'Home time')) continue;
     const drvKey = s.incident.driver.trim().toLowerCase() || `unit:${s.incident.unit}`;
     const k = `${s.month}|${drvKey}`;
     const list = homeGroups.get(k) ?? [];
@@ -583,7 +655,11 @@ export function expandIncidentsByDay(
     let rem = allowance;
     for (const s of list) {
       if (rem <= 0) break;
-      const free = Math.min(s.weight, rem);
+      const homePw = s.partyWeights.find((pw) => pw.party === 'Home time');
+      if (!homePw) continue;
+      const free = Math.min(homePw.raw, rem);
+      homePw.free = free;
+      homePw.billable = homePw.raw - free;
       s.freeWeight = free;
       s.billableWeight = s.weight - free;
       rem -= free;
@@ -677,7 +753,9 @@ export function calcMonthSummary(
     raw += s.weight;
     free += s.freeWeight;
     adj += s.billableWeight;
-    byParty[s.incident.party] += s.billableWeight;
+    for (const pw of s.partyWeights) {
+      byParty[pw.party] += pw.billable;
+    }
   }
   for (const p of OFFDAY_PARTIES) byParty[p] = r2(byParty[p]);
 
@@ -976,7 +1054,7 @@ export function calcMonthForecast(
       const ongoingUnitDayUsed = new Set<string>();
       for (const inc of incList) {
         if (inc.voided || !inc.ongoing || !isYmd(inc.startDate) || inc.startDate > today) continue;
-        const horizonEnd = LONG_HORIZON_PARTIES.has(inc.party)
+        const horizonEnd = incidentParties(inc).some((p) => LONG_HORIZON_PARTIES.has(p))
           ? mEnd
           : (() => {
               const h = addDays(today, ONGOING_SHORT_HORIZON_DAYS);
@@ -997,7 +1075,7 @@ export function calcMonthForecast(
     // 3. Apply per-driver monthly free Home time allowance strictly chronologically across the full month
     const homeByDriver = new Map<string, ForecastSlice[]>();
     for (const s of monthSlices) {
-      if (s.incident.party !== 'Home time') continue;
+      if (!incidentParties(s.incident).includes('Home time')) continue;
       const drvKey = s.incident.driver.trim().toLowerCase() || `unit:${s.incident.unit}`;
       const list = homeByDriver.get(drvKey) ?? [];
       list.push(s);
@@ -1013,7 +1091,8 @@ export function calcMonthForecast(
       let rem = freeHomeAllowance;
       for (const s of list) {
         if (rem <= 0) break;
-        const free = Math.min(s.weight, rem);
+        const homeShare = s.weight / incidentParties(s.incident).length;
+        const free = Math.min(homeShare, rem);
         s.billableWeight = s.weight - free;
         rem -= free;
       }
@@ -1055,7 +1134,7 @@ export function calcMonthForecast(
     if (s.kind === 'scheduled') {
       cur.schedRaw += s.weight;
       cur.schedBillable += s.billableWeight;
-    } else if (LONG_HORIZON_PARTIES.has(s.incident.party)) {
+    } else if (incidentParties(s.incident).some((p) => LONG_HORIZON_PARTIES.has(p))) {
       cur.longOngoingRaw += s.weight;
       cur.longOngoingBillable += s.billableWeight;
       cur.longOngoingIds.add(s.incident.id);
@@ -1433,14 +1512,16 @@ export function computeOffdaysAnalytics(params: {
     });
   }
   for (const s of mSlices) {
-    const st = causeStats.get(s.incident.party)!;
-    st.adj += s.billableWeight;
-    st.raw += s.weight;
-    st.free += s.freeWeight;
-    st.incIds.add(s.incident.id);
     const rName = reasonMap.get(s.incident.reasonId) ?? s.incident.reasonId;
-    st.byReason.set(rName, (st.byReason.get(rName) ?? 0) + s.billableWeight);
-    st.byUnit.set(s.incident.unit, (st.byUnit.get(s.incident.unit) ?? 0) + s.billableWeight);
+    for (const pw of s.partyWeights) {
+      const st = causeStats.get(pw.party)!;
+      st.adj += pw.billable;
+      st.raw += pw.raw;
+      st.free += pw.free;
+      st.incIds.add(s.incident.id);
+      st.byReason.set(rName, (st.byReason.get(rName) ?? 0) + pw.billable);
+      st.byUnit.set(s.incident.unit, (st.byUnit.get(s.incident.unit) ?? 0) + pw.billable);
+    }
   }
 
   const totalAdj = current.offDays;
@@ -1486,17 +1567,21 @@ export function computeOffdaysAnalytics(params: {
   // Still off now (ongoing live incidents)
   const stillOffNow = incidents
     .filter((e) => !e.voided && e.ongoing)
-    .map((e) => ({
-      id: e.id,
-      unit: e.unit,
-      driver: e.driver,
-      party: e.party,
-      reasonName: reasonMap.get(e.reasonId) ?? e.reasonId,
-      startDate: e.startDate,
-      daysSoFar: daysInclusive(e.startDate, today >= e.startDate ? today : e.startDate),
-      note: e.note,
-      version: e.version,
-    }))
+    .map((e) => {
+      const ps = incidentParties(e);
+      return {
+        id: e.id,
+        unit: e.unit,
+        driver: e.driver,
+        party: ps[0],
+        parties: ps,
+        reasonName: reasonMap.get(e.reasonId) ?? e.reasonId,
+        startDate: e.startDate,
+        daysSoFar: daysInclusive(e.startDate, today >= e.startDate ? today : e.startDate),
+        note: e.note,
+        version: e.version,
+      };
+    })
     .sort((a, b) => b.daysSoFar - a.daysSoFar || natCompare(a.unit, b.unit));
 
   // Top 5 repeat drivers in selected month
@@ -1526,7 +1611,9 @@ export function computeOffdaysAnalytics(params: {
     cur.incIds.add(s.incident.id);
     cur.adj += s.billableWeight;
     cur.raw += s.weight;
-    cur.byParty.set(s.incident.party, (cur.byParty.get(s.incident.party) ?? 0) + s.weight);
+    for (const pw of s.partyWeights) {
+      cur.byParty.set(pw.party, (cur.byParty.get(pw.party) ?? 0) + pw.raw);
+    }
     driverAgg.set(key, cur);
   }
   const topRepeatDrivers = [...driverAgg.entries()]
@@ -1629,7 +1716,9 @@ export function computeOffdaysAnalytics(params: {
     const byInc = new Map<string, { inc: OffdayIncident; days: number }>();
     const slicesByDate = new Map<string, DaySlice[]>();
     for (const s of w.slices) {
-      byParty[s.incident.party] += s.billableWeight;
+      for (const pw of s.partyWeights) {
+        byParty[pw.party] += pw.billable;
+      }
       affectedUnits.add(s.incident.unit);
       const prevI = byInc.get(s.incident.id) ?? { inc: s.incident, days: 0 };
       prevI.days += s.weight;
@@ -1669,15 +1758,19 @@ export function computeOffdaysAnalytics(params: {
 
     const biggestEntry = [...byInc.values()].sort((a, b) => b.days - a.days)[0];
     const biggestSingleLoss = biggestEntry
-      ? {
-          id: biggestEntry.inc.id,
-          unit: biggestEntry.inc.unit,
-          driver: biggestEntry.inc.driver,
-          party: biggestEntry.inc.party,
-          reasonName: reasonMap.get(biggestEntry.inc.reasonId) ?? biggestEntry.inc.reasonId,
-          days: r2(biggestEntry.days),
-          note: biggestEntry.inc.note,
-        }
+      ? (() => {
+          const ps = incidentParties(biggestEntry.inc);
+          return {
+            id: biggestEntry.inc.id,
+            unit: biggestEntry.inc.unit,
+            driver: biggestEntry.inc.driver,
+            party: ps[0],
+            parties: ps,
+            reasonName: reasonMap.get(biggestEntry.inc.reasonId) ?? biggestEntry.inc.reasonId,
+            days: r2(biggestEntry.days),
+            note: biggestEntry.inc.note,
+          };
+        })()
       : null;
 
     // Plain-English summary
@@ -1696,7 +1789,7 @@ export function computeOffdaysAnalytics(params: {
         ? ` Top cause: ${topCause.party} (${fmtD(topCause.days)}d).`
         : ' Zero billable off days.';
       const bigTxt = biggestSingleLoss
-        ? ` Biggest single loss: Unit ${biggestSingleLoss.unit} (${fmtD(biggestSingleLoss.days)}d, ${biggestSingleLoss.party}).`
+        ? ` Biggest single loss: Unit ${biggestSingleLoss.unit} (${fmtD(biggestSingleLoss.days)}d, ${formatPartiesLabel(biggestSingleLoss.parties)}).`
         : '';
       summary = `${statusPrefix}${w.availabilityPct.toFixed(1)}% uptime (${w.band}, ${w.downtimePct?.toFixed(1)}% downtime)${deltaTxt}.${causeTxt}${bigTxt}`;
     } else if (w.status !== 'upcoming') {
@@ -1718,7 +1811,7 @@ export function computeOffdaysAnalytics(params: {
       `Lost Days: ${fmtD(w.adjustedLostDays)}d billable (${fmtD(w.rawLostDays)}d total, ${fmtD(w.freeHomeDays)}d free home time) / ${w.capacity} truck-days`,
       topCause ? `Top Cause: ${topCause.party} (${fmtD(topCause.days)}d)` : 'Top Cause: None',
       biggestSingleLoss
-        ? `Biggest Loss: Unit ${biggestSingleLoss.unit}${biggestSingleLoss.driver ? ` (${biggestSingleLoss.driver})` : ''} — ${fmtD(biggestSingleLoss.days)}d (${biggestSingleLoss.party}: ${biggestSingleLoss.reasonName})`
+        ? `Biggest Loss: Unit ${biggestSingleLoss.unit}${biggestSingleLoss.driver ? ` (${biggestSingleLoss.driver})` : ''} — ${fmtD(biggestSingleLoss.days)}d (${formatPartiesLabel(biggestSingleLoss.parties)}: ${biggestSingleLoss.reasonName})`
         : 'Biggest Loss: None',
       `Summary: ${summary}`,
     ].join('\n');
@@ -1802,7 +1895,7 @@ export function computeOffdaysAnalytics(params: {
           const incCreatedDay = (inc.createdAt || '').slice(0, 10);
           // In backtest mode, only treat Home time logged in advance (created before the week) as pre-scheduled
           const isBacktestPreScheduled =
-            inc.party === 'Home time' && isYmd(incCreatedDay) && incCreatedDay <= predAnchor;
+            incidentParties(inc).includes('Home time') && isYmd(incCreatedDay) && incCreatedDay <= predAnchor;
 
           if (inc.hoursLost !== null) {
             const mo = inc.startDate.slice(0, 7);
@@ -1862,7 +1955,7 @@ export function computeOffdaysAnalytics(params: {
               : inc.ongoing;
           if (!carriesIn) continue;
 
-          const horizonEnd = LONG_HORIZON_PARTIES.has(inc.party)
+          const horizonEnd = incidentParties(inc).some((p) => LONG_HORIZON_PARTIES.has(p))
             ? predEnd
             : (() => {
                 const h = addDays(predAnchor, ONGOING_SHORT_HORIZON_DAYS);
@@ -1882,7 +1975,7 @@ export function computeOffdaysAnalytics(params: {
         // Apply per-driver per-month free Home time allowance strictly chronologically
         const homeGroups = new Map<string, WSlice[]>();
         for (const s of wSlices) {
-          if (s.incident.party !== 'Home time') continue;
+          if (!incidentParties(s.incident).includes('Home time')) continue;
           const drvKey = s.incident.driver.trim().toLowerCase() || `unit:${s.incident.unit}`;
           const k = `${s.month}|${drvKey}`;
           const list = homeGroups.get(k) ?? [];
@@ -1900,7 +1993,8 @@ export function computeOffdaysAnalytics(params: {
           let rem = allowance;
           for (const s of list) {
             if (rem <= 0) break;
-            const free = Math.min(s.weight, rem);
+            const homeShare = s.weight / incidentParties(s.incident).length;
+            const free = Math.min(homeShare, rem);
             s.billableWeight = s.weight - free;
             rem -= free;
           }
@@ -1919,7 +2013,7 @@ export function computeOffdaysAnalytics(params: {
           if (s.kind === 'scheduled') {
             cur.schedRaw += s.weight;
             cur.schedBillable += s.billableWeight;
-          } else if (LONG_HORIZON_PARTIES.has(s.incident.party)) {
+          } else if (incidentParties(s.incident).some((p) => LONG_HORIZON_PARTIES.has(p))) {
             cur.longOngoingRaw += s.weight;
             cur.longOngoingBillable += s.billableWeight;
             cur.longOngoingIds.add(s.incident.id);
@@ -2201,9 +2295,11 @@ export function validateOffdayInput(
     }
   }
 
-  const partyRaw = String(raw?.party ?? '').trim();
-  if (!isOffdayParty(partyRaw)) {
-    errors.push(`Party must be one of: ${OFFDAY_PARTIES.join(', ')}`);
+  const { parties, invalid: invalidParties } = parsePartiesList(raw?.parties, raw?.party);
+  if (invalidParties.length) {
+    errors.push(`Unknown party tag(s): ${invalidParties.join(', ')}. Allowed: ${OFFDAY_PARTIES.join(', ')}`);
+  } else if (!parties.length) {
+    errors.push(`Select at least one party (${OFFDAY_PARTIES.join(', ')})`);
   }
 
   const reasonId = String(raw?.reasonId ?? '').trim();
@@ -2211,8 +2307,8 @@ export function validateOffdayInput(
   if (!reasonId || !reason) {
     errors.push('Select a valid reason');
   } else {
-    if (isOffdayParty(partyRaw) && reason.party !== partyRaw) {
-      errors.push(`Reason "${reason.name}" does not belong to party "${partyRaw}"`);
+    if (parties.length && !parties.includes(reason.party)) {
+      errors.push(`Reason "${reason.name}" does not belong to selected party tag(s): ${parties.join(', ')}`);
     }
     if (!reason.active && reason.id !== opts.allowHiddenReasonId) {
       errors.push(`Reason "${reason.name}" is hidden. Pick an active reason.`);
@@ -2246,7 +2342,7 @@ export function validateOffdayInput(
         : o.startDate === o.endDate
         ? o.startDate
         : `${o.startDate} – ${o.endDate}`;
-      errors.push(`Truck ${unit} already has an overlapping ${o.party} entry on ${oSpan}`);
+      errors.push(`Truck ${unit} already has an overlapping ${formatPartiesLabel(incidentParties(o))} entry on ${oSpan}`);
     }
   }
 
@@ -2261,7 +2357,8 @@ export function validateOffdayInput(
       endDate,
       ongoing,
       hoursLost,
-      party: partyRaw as OffdayParty,
+      party: parties[0],
+      parties,
       reasonId,
       loadNo,
       note,
@@ -2572,6 +2669,79 @@ function buildWorksheetXml(rows: Array<Array<string | number | boolean | null>>)
   );
 }
 
+export function buildWorkbookXlsx(
+  sheets: Array<{ name: string; rows: Array<Array<string | number | boolean | null>> }>
+): Buffer {
+  const safeSheets = sheets.map((s, idx) => ({
+    name: s.name.replace(/[\\/?*[\]:]/g, ' ').trim().slice(0, 31) || `Sheet${idx + 1}`,
+    rows: s.rows,
+  }));
+
+  const contentTypes =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+    `<Default Extension="xml" ContentType="application/xml"/>` +
+    `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+    safeSheets
+      .map(
+        (_, i) =>
+          `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+      )
+      .join('') +
+    `</Types>`;
+
+  const rootRels =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+    `</Relationships>`;
+
+  const workbook =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    `<sheets>` +
+    safeSheets
+      .map((s, i) => `<sheet name="${encodeXml(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
+      .join('') +
+    `</sheets></workbook>`;
+
+  const wbRels =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    safeSheets
+      .map(
+        (_, i) =>
+          `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`
+      )
+      .join('') +
+    `<Relationship Id="rId${safeSheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+    `</Relationships>`;
+
+  const styles =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+    `<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>` +
+    `<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>` +
+    `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>` +
+    `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+    `<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>` +
+    `</styleSheet>`;
+
+  return buildZip([
+    { name: '[Content_Types].xml', data: Buffer.from(contentTypes, 'utf8') },
+    { name: '_rels/.rels', data: Buffer.from(rootRels, 'utf8') },
+    { name: 'xl/workbook.xml', data: Buffer.from(workbook, 'utf8') },
+    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(wbRels, 'utf8') },
+    { name: 'xl/styles.xml', data: Buffer.from(styles, 'utf8') },
+    ...safeSheets.map((s, i) => ({
+      name: `xl/worksheets/sheet${i + 1}.xml`,
+      data: Buffer.from(buildWorksheetXml(s.rows), 'utf8'),
+    })),
+  ]);
+}
+
 export function buildOffdaysXlsx(params: {
   incidents: OffdayIncident[];
   reasonMap: Map<string, string>;
@@ -2605,7 +2775,7 @@ export function buildOffdaysXlsx(params: {
       e.ongoing ? 'Yes' : 'No',
       e.hoursLost,
       r2(incidentTotalDays(e, params.today)),
-      e.party,
+      formatPartiesLabel(incidentParties(e)),
       params.reasonMap.get(e.reasonId) ?? e.reasonId,
       e.loadNo,
       e.note,
@@ -2631,57 +2801,9 @@ export function buildOffdaysXlsx(params: {
     ]),
   ];
 
-  const contentTypes =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-    `<Default Extension="xml" ContentType="application/xml"/>` +
-    `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
-    `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-    `<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-    `</Types>`;
-
-  const rootRels =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
-    `</Relationships>`;
-
-  const workbook =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-    `<sheets>` +
-    `<sheet name="Incidents" sheetId="1" r:id="rId1"/>` +
-    `<sheet name="Monthly Summary" sheetId="2" r:id="rId2"/>` +
-    `</sheets></workbook>`;
-
-  const wbRels =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-    `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>` +
-    `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
-    `</Relationships>`;
-
-  const styles =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-    `<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>` +
-    `<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>` +
-    `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>` +
-    `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
-    `<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>` +
-    `</styleSheet>`;
-
-  return buildZip([
-    { name: '[Content_Types].xml', data: Buffer.from(contentTypes, 'utf8') },
-    { name: '_rels/.rels', data: Buffer.from(rootRels, 'utf8') },
-    { name: 'xl/workbook.xml', data: Buffer.from(workbook, 'utf8') },
-    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(wbRels, 'utf8') },
-    { name: 'xl/styles.xml', data: Buffer.from(styles, 'utf8') },
-    { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(buildWorksheetXml(incRows), 'utf8') },
-    { name: 'xl/worksheets/sheet2.xml', data: Buffer.from(buildWorksheetXml(sumRows), 'utf8') },
+  return buildWorkbookXlsx([
+    { name: 'Incidents', rows: incRows },
+    { name: 'Monthly Summary', rows: sumRows },
   ]);
 }
 
@@ -3257,26 +3379,30 @@ let odState: OffdaysState = {
 
 export const offdaysSnapshot = () => odState;
 
-const incidentToRow = (e: OffdayIncident): unknown[] => [
-  e.id,
-  e.version,
-  e.unit,
-  e.driver,
-  e.startDate,
-  e.endDate,
-  e.ongoing,
-  e.hoursLost === null ? '' : e.hoursLost,
-  e.party,
-  e.reasonId,
-  e.loadNo,
-  e.note,
-  e.source,
-  e.createdAt,
-  e.createdBy,
-  e.savedAt,
-  e.voided,
-  e.voidReason,
-];
+const incidentToRow = (e: OffdayIncident): unknown[] => {
+  const ps = incidentParties(e);
+  return [
+    e.id,
+    e.version,
+    e.unit,
+    e.driver,
+    e.startDate,
+    e.endDate,
+    e.ongoing,
+    e.hoursLost === null ? '' : e.hoursLost,
+    ps[0],
+    e.reasonId,
+    e.loadNo,
+    e.note,
+    e.source,
+    e.createdAt,
+    e.createdBy,
+    e.savedAt,
+    e.voided,
+    e.voidReason,
+    ps.length > 1 ? ps.join(', ') : '',
+  ];
+};
 
 const reasonToRow = (r: OffdayReason): unknown[] => [r.id, r.party, r.name, r.active];
 const fleetToRow = (f: OffdayFleetRow): unknown[] => [f.unit, f.activeFrom, f.activeTo];
@@ -3289,7 +3415,10 @@ function parseIncidentRow(r: unknown[]): OffdayIncident | null {
   const version = Number(r[1]);
   if (!id || !Number.isInteger(version)) return null;
   const partyRaw = str(r[8]).trim();
-  const party: OffdayParty = isOffdayParty(partyRaw) ? partyRaw : 'Driver';
+  const partiesCol = str(r[18]).trim();
+  const parsedP = parsePartiesList(partiesCol, partyRaw);
+  const parties: OffdayParty[] = parsedP.parties.length ? parsedP.parties : ['Driver'];
+  const party: OffdayParty = parties[0];
   const rawHours = str(r[7]).trim();
   const parsedHours = rawHours === '' ? null : Number(rawHours);
   return {
@@ -3302,6 +3431,7 @@ function parseIncidentRow(r: unknown[]): OffdayIncident | null {
     ongoing: bool(r[6]),
     hoursLost: parsedHours !== null && Number.isFinite(parsedHours) && parsedHours > 0 ? parsedHours : null,
     party,
+    parties,
     reasonId: str(r[9]).trim(),
     loadNo: str(r[10]).trim(),
     note: str(r[11]),
@@ -3572,6 +3702,7 @@ export async function markTruckStandingHR(params: {
       ongoing: true,
       hoursLost: null,
       party: 'HR/No driver',
+      parties: ['HR/No driver'],
       reasonId,
       loadNo: '',
       note: noteText,
@@ -3829,7 +3960,8 @@ export function registerOffdays(app: Express): void {
 
       let items = [...odState.latest.values()].filter((e) => {
         if (!includeVoided && e.voided) return false;
-        if (party && e.party !== party) return false;
+        const ps = incidentParties(e);
+        if (party && !ps.includes(party as OffdayParty)) return false;
         if (reasonId && e.reasonId !== reasonId) return false;
         if (unit && e.unit !== unit) return false;
         if (ongoingOnly && !e.ongoing) return false;
@@ -3839,7 +3971,7 @@ export function registerOffdays(app: Express): void {
         }
         if (q) {
           const rName = reasonMap.get(e.reasonId)?.name ?? '';
-          const hay = `${e.unit} ${e.driver} ${e.party} ${rName} ${e.loadNo} ${e.note}`.toLowerCase();
+          const hay = `${e.unit} ${e.driver} ${ps.join(' ')} ${rName} ${e.loadNo} ${e.note}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -3849,13 +3981,18 @@ export function registerOffdays(app: Express): void {
 
       res.json({
         today,
-        items: items.map((e) => ({
-          ...e,
-          reasonName: reasonMap.get(e.reasonId)?.name ?? e.reasonId,
-          reasonActive: reasonMap.get(e.reasonId)?.active ?? false,
-          totalDays: Number(incidentTotalDays(e, today).toFixed(2)),
-          effectiveEndDate: effectiveEndDate(e, today),
-        })),
+        items: items.map((e) => {
+          const ps = incidentParties(e);
+          return {
+            ...e,
+            party: ps[0],
+            parties: ps,
+            reasonName: reasonMap.get(e.reasonId)?.name ?? e.reasonId,
+            reasonActive: reasonMap.get(e.reasonId)?.active ?? false,
+            totalDays: Number(incidentTotalDays(e, today).toFixed(2)),
+            effectiveEndDate: effectiveEndDate(e, today),
+          };
+        }),
       });
     })
   );
@@ -3916,6 +4053,12 @@ export function registerOffdays(app: Express): void {
           ongoing: req.body.ongoing !== undefined ? req.body.ongoing : cur.ongoing,
           hoursLost: req.body.hoursLost !== undefined ? req.body.hoursLost : cur.hoursLost,
           party: req.body.party !== undefined ? req.body.party : cur.party,
+          parties:
+            req.body.parties !== undefined
+              ? req.body.parties
+              : req.body.party !== undefined
+              ? undefined
+              : incidentParties(cur),
           reasonId: req.body.reasonId !== undefined ? req.body.reasonId : cur.reasonId,
           loadNo: req.body.loadNo !== undefined ? req.body.loadNo : cur.loadNo,
           note: req.body.note !== undefined ? req.body.note : cur.note,
@@ -3983,10 +4126,15 @@ export function registerOffdays(app: Express): void {
       if (!vs?.length) throw new UserError('Incident not found', 404);
       const reasonMap = new Map(odState.reasons.map((r) => [r.id, r.name]));
       res.json(
-        vs.map((v) => ({
-          ...v,
-          reasonName: reasonMap.get(v.reasonId) ?? v.reasonId,
-        }))
+        vs.map((v) => {
+          const ps = incidentParties(v);
+          return {
+            ...v,
+            party: ps[0],
+            parties: ps,
+            reasonName: reasonMap.get(v.reasonId) ?? v.reasonId,
+          };
+        })
       );
     })
   );
@@ -4305,6 +4453,7 @@ export function registerOffdays(app: Express): void {
         const active = activeTrucksOnDate(odState.fleet, date).has(unit);
         const hits = slicesByUnitDate.get(`${unit}|${date}`) ?? [];
         const top = hits[0];
+        const topParties = top ? incidentParties(top.incident) : [];
         return {
           hits,
           cell: {
@@ -4312,7 +4461,8 @@ export function registerOffdays(app: Express): void {
             date,
             active,
             future,
-            party: top ? top.incident.party : null,
+            party: topParties[0] ?? null,
+            parties: topParties,
             freeHome: Boolean(top && top.freeWeight > 0 && top.billableWeight === 0),
             hoursLost: top ? top.incident.hoursLost : null,
             incidentId: top ? top.incident.id : null,
@@ -4330,6 +4480,7 @@ export function registerOffdays(app: Express): void {
             active: boolean;
             future: boolean;
             party: OffdayParty | null;
+            parties: OffdayParty[];
             freeHome: boolean;
             hoursLost: number | null;
             incidentId: string | null;
@@ -4356,12 +4507,17 @@ export function registerOffdays(app: Express): void {
             weekCells.push(cell);
           }
 
-          const mapInc = (e: OffdayIncident) => ({
-            ...e,
-            reasonName: reasonMap.get(e.reasonId) ?? e.reasonId,
-            totalDays: r2(incidentTotalDays(e, today)),
-            effectiveEndDate: effectiveEndDate(e, today),
-          });
+          const mapInc = (e: OffdayIncident) => {
+            const ps = incidentParties(e);
+            return {
+              ...e,
+              party: ps[0],
+              parties: ps,
+              reasonName: reasonMap.get(e.reasonId) ?? e.reasonId,
+              totalDays: r2(incidentTotalDays(e, today)),
+              effectiveEndDate: effectiveEndDate(e, today),
+            };
+          };
 
           const unitIncidents = allLive
             .filter((e) => {
@@ -4426,7 +4582,8 @@ export function registerOffdays(app: Express): void {
       const filtered = [...odState.latest.values()]
         .filter((e) => {
           if (!includeVoided && e.voided) return false;
-          if (party && e.party !== party) return false;
+          const ps = incidentParties(e);
+          if (party && !ps.includes(party as OffdayParty)) return false;
           if (reasonId && e.reasonId !== reasonId) return false;
           if (unit && e.unit !== unit) return false;
           if (ongoingOnly && !e.ongoing) return false;
@@ -4436,7 +4593,7 @@ export function registerOffdays(app: Express): void {
           }
           if (q) {
             const rName = reasonMap.get(e.reasonId) ?? '';
-            const hay = `${e.unit} ${e.driver} ${e.party} ${rName} ${e.loadNo} ${e.note}`.toLowerCase();
+            const hay = `${e.unit} ${e.driver} ${ps.join(' ')} ${rName} ${e.loadNo} ${e.note}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;

@@ -1844,3 +1844,267 @@ html[data-theme="dark"] .od-drawer {
   flex-direction: column;
   gap: 12px;
 }
+
+/* ───────── Multi-Tag Pills & Split Indicator ───────── */
+.od-party-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.od-split-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--s2);
+  color: var(--mut);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.od-split-note {
+  background: color-mix(in srgb, var(--acc) 9%, var(--s1));
+  border: 1px solid color-mix(in srgb, var(--acc) 28%, var(--line));
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* ───────── AI Load Audit Tab & Standalone Matrix ───────── */
+.od-ai-controls {
+  padding: 18px 20px;
+}
+
+.od-ai-form-grid {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.od-ai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 140px;
+}
+
+.od-ai-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.od-ai-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+
+.od-ai-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  vertical-align: middle;
+  margin-right: 5px;
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.od-ai-swatch.on_load { background: #2563eb; }
+.od-ai-swatch.ok_turnaround { background: #16a34a; }
+.od-ai-swatch.overnight { background: #f59e0b; }
+.od-ai-swatch.flagged_minor { background: #ef4444; }
+.od-ai-swatch.flagged_major { background: #991b1b; }
+.od-ai-swatch.logged_dot { background: #0f172a; color: #ffffff; }
+
+.od-ai-matrix td {
+  padding: 3px 2px;
+  text-align: center;
+}
+
+.od-ai-cell {
+  position: relative;
+  width: 34px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease, filter 0.12s ease;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-ai-cell:hover {
+  transform: scale(1.08);
+  filter: brightness(1.06);
+  z-index: 2;
+}
+
+.od-ai-cell.empty {
+  background: var(--s2);
+  border-color: var(--line-soft);
+  color: var(--mut);
+  opacity: 0.55;
+}
+
+.od-ai-cell.on_load {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1e40af;
+}
+
+.od-ai-cell.ok_turnaround {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.od-ai-cell.overnight {
+  background: #f59e0b;
+  color: #ffffff;
+}
+
+.od-ai-cell.flagged_minor {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.od-ai-cell.flagged_major {
+  background: #991b1b;
+  color: #ffffff;
+  box-shadow: 0 0 0 1px rgba(153, 27, 27, 0.35);
+}
+
+.od-ai-logged-mark {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #0f172a;
+  color: #ffffff;
+  font-style: normal;
+  font-size: 8.5px;
+  line-height: 13px;
+  text-align: center;
+  border: 1.5px solid #ffffff;
+}
+
+.od-ai-gap-banner {
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  border: 1px solid var(--line);
+}
+
+.od-ai-gap-banner.bad {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.od-ai-gap-banner.warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.od-ai-gap-banner.ok {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #166534;
+}
+
+.od-ai-msg-card {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.od-ai-msg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.od-ai-msg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.od-ai-raw-text {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--s1);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 210px;
+  overflow-y: auto;
+  color: var(--ink);
+}
+
+html[data-theme="dark"] .od-ai-cell.on_load {
+  background: rgba(59, 130, 246, 0.25);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #bfdbfe;
+}
+
+html[data-theme="dark"] .od-ai-gap-banner.bad {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fecaca;
+}
+
+html[data-theme="dark"] .od-ai-gap-banner.warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+
+html[data-theme="dark"] .od-ai-gap-banner.ok {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.35);
+  color: #bbf7d0;
+}
+
+html[data-theme="dark"] .od-ai-logged-mark {
+  border-color: #0d141e;
+}

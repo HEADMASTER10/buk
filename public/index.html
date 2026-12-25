@@ -2650,7 +2650,7 @@ function renderBreadcrumbs(a, b, c) {
     crumbs.push({ label: 'Accounting', href: '#/accounting' });
     crumbs.push({ label: 'Pinned Messages Tracker' });
   } else if (a === 'offdays') {
-    const tabLabels = { overview: 'Overview', weeks: 'Weeks', incidents: 'Incidents', trucks: 'Trucks', settings: 'Settings' };
+    const tabLabels = { overview: 'Overview', weeks: 'Weeks', incidents: 'Incidents', trucks: 'Trucks', 'ai-audit': 'AI Load Audit', settings: 'Settings' };
     crumbs.push({ label: 'Accounting', href: '#/accounting' });
     crumbs.push({ label: 'Off Days', href: b ? '#/offdays/overview' : null });
     if (b && tabLabels[b]) crumbs.push({ label: tabLabels[b] });

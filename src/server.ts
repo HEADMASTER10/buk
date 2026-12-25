@@ -71,6 +71,12 @@ import {
   registerOffdays,
   removeOrDeactivateOffdayTruck,
 } from './offdays.js';
+import {
+  LOAD_AUDIT_TAB,
+  flushLoadAuditCache,
+  initLoadAuditCache,
+  registerLoadAudit,
+} from './loadAudit.js';
 
 // ───────── Auth: embedded login form + signed HttpOnly session cookie ─────────
 const users = (process.env.APP_USERS ?? '')
@@ -318,6 +324,7 @@ const me = (res: Response) => res.locals.user as string;
 registerSlice3(app);
 // Off Days & Downtime routes
 registerOffdays(app);
+registerLoadAudit(app);
 
 // ───────── Helpers ─────────
 const all = () => [...snapshot().latest.values()];
@@ -1032,7 +1039,7 @@ app.get(
 );
 
 const ALL_POLL_TABS = [...CORE_TABS, ...OFFDAY_TABS] as const;
-const STARTUP_TABS = [...ALL_POLL_TABS, ACCESS_LOG_TAB] as const;
+const STARTUP_TABS = [...ALL_POLL_TABS, ACCESS_LOG_TAB, LOAD_AUDIT_TAB] as const;
 
 await ensureHeaders();
 await initPinnedStore(); // load pinned-message history from Google Sheets (must finish before the Telegram listener starts)
@@ -1040,6 +1047,7 @@ const initialTabs = await readTabs(STARTUP_TABS);
 await refresh(initialTabs);
 await initOffdays(initialTabs);
 await initAccessLog(initialTabs);
+await initLoadAuditCache(initialTabs);
 await rollEscrow().catch((e) => console.error('escrow roll failed (next poll retries)', e));
 
 // Every 30s (configurable via SHEET_POLL_MS, min 10s): fetch all 8 tabs in ONE batchGet (2 reads/min instead of 32/min),
@@ -1086,6 +1094,11 @@ const shutdown = async (signal: string) => {
     await flushAccessLog(); // save any queued access log events to Google Sheets
   } catch (e) {
     console.error('[AccessLog] Error saving during shutdown:', e);
+  }
+  try {
+    await flushLoadAuditCache(); // save any newly analyzed AI pinned loads to Google Sheets
+  } catch (e) {
+    console.error('[LoadAudit] Error saving during shutdown:', e);
   }
   try {
     await disconnectTelegram();
