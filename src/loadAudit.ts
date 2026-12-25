@@ -1357,18 +1357,220 @@ async function getFleetLookup(): Promise<{ knownUnits: Set<string>; driverByUnit
 }
 
 export function registerLoadAudit(app: Express): void {
-  // List all Telegram groups mapped to truck units from the Pinned Tracker
+  const buildSavedStatsByChat = () => {
+    const byChat = new Map<
+      string,
+      { savedCount: number; savedLoadsCount: number; lastAuditedAt: string; unit: string; chatTitle: string }
+    >();
+    for (const c of loadCache.values()) {
+      const cur = byChat.get(c.chatId) ?? {
+        savedCount: 0,
+        savedLoadsCount: 0,
+        lastAuditedAt: '',
+        unit: c.unit,
+        chatTitle: c.chatTitle,
+      };
+      cur.savedCount++;
+      if (c.data.isLoad) cur.savedLoadsCount++;
+      if (c.updatedAt > cur.lastAuditedAt) cur.lastAuditedAt = c.updatedAt;
+      byChat.set(c.chatId, cur);
+    }
+    return byChat;
+  };
+
+  // List all Telegram groups mapped to truck units + which ones are already saved in `ai_load_audit`
   app.get(
     '/api/offdays/ai-audit/groups',
     h(async (_req, res) => {
+      await ensureCacheLoaded();
       const { knownUnits, driverByUnit } = await getFleetLookup();
       const snapshots = getMergedAuditSnapshots();
-      const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+      const baseGroups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+      const savedByChat = buildSavedStatsByChat();
+
+      const groups = baseGroups.map((g) => {
+        const st = savedByChat.get(g.chatId);
+        return {
+          ...g,
+          savedCount: st?.savedCount ?? 0,
+          savedLoadsCount: st?.savedLoadsCount ?? 0,
+          lastAuditedAt: st?.lastAuditedAt ?? '',
+        };
+      });
+
+      // Also include any saved truck whose snapshots aren't currently in memory
+      const groupChatIds = new Set(groups.map((g) => g.chatId));
+      for (const [chatId, st] of savedByChat) {
+        if (groupChatIds.has(chatId) || !st.unit) continue;
+        groups.push({
+          chatId,
+          chatTitle: st.chatTitle,
+          unit: st.unit,
+          driver: driverByUnit.get(st.unit) ?? '',
+          pinnedCount: st.savedCount,
+          lastScannedAt: st.lastAuditedAt,
+          savedCount: st.savedCount,
+          savedLoadsCount: st.savedLoadsCount,
+          lastAuditedAt: st.lastAuditedAt,
+        });
+      }
+      groups.sort((a, b) => natCompare(a.unit, b.unit));
+
+      const savedTrucks = groups
+        .filter((g) => g.savedCount > 0)
+        .map((g) => ({
+          unit: g.unit,
+          driver: g.driver,
+          chatId: g.chatId,
+          chatTitle: g.chatTitle,
+          savedCount: g.savedCount,
+          savedLoadsCount: g.savedLoadsCount,
+          pinnedCount: g.pinnedCount,
+          lastAuditedAt: g.lastAuditedAt,
+        }));
+
       res.json({
         today: todayET(),
         groqConfigured: Boolean(process.env.GROQ?.trim()),
         totalSnapshots: snapshots.length,
+        sheetTab: LOAD_AUDIT_TAB,
         groups,
+        savedTrucks,
+      });
+    })
+  );
+
+  // Instant 0-AI-token view of previously analyzed truck(s) directly from Google Sheets `ai_load_audit`
+  app.get(
+    '/api/offdays/ai-audit/saved',
+    h(async (req, res) => {
+      await ensureCacheLoaded();
+      const scope = req.query.scope === 'single' ? 'single' : 'all';
+      const today = todayET();
+      const fromDate =
+        typeof req.query.fromDate === 'string' && isYmd(req.query.fromDate.trim())
+          ? req.query.fromDate.trim()
+          : `${today.slice(0, 7)}-01`;
+      const toDate =
+        typeof req.query.toDate === 'string' && isYmd(req.query.toDate.trim())
+          ? req.query.toDate.trim()
+          : today;
+      const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || 6));
+
+      if (toDate < fromDate) {
+        throw new UserError('To date cannot be before From date');
+      }
+      const spanDays = daysInclusive(fromDate, toDate);
+      if (spanDays > 62) {
+        throw new UserError('Date range cannot exceed 62 days');
+      }
+
+      const { driverByUnit } = await getFleetLookup();
+      const snapshots = getMergedAuditSnapshots();
+      const snapByChatMsg = new Map<string, PinnedSnapshot>();
+      for (const s of snapshots) snapByChatMsg.set(`${s.chatId}:${s.messageId}`, s);
+
+      // Group all saved extractions in `ai_load_audit` by chatId (keep latest entry per chatId:messageId)
+      const savedByChatMsg = new Map<string, CachedExtraction>();
+      for (const c of loadCache.values()) {
+        const k = `${c.chatId}:${c.messageId}`;
+        const prev = savedByChatMsg.get(k);
+        if (!prev || c.updatedAt > prev.updatedAt) savedByChatMsg.set(k, c);
+      }
+
+      const reqChatId = String(req.query.chatId ?? '').trim();
+      const reqUnit = normUnit(req.query.unit);
+
+      const byChat = new Map<string, { unit: string; chatTitle: string; items: CachedExtraction[] }>();
+      for (const c of savedByChatMsg.values()) {
+        if (!c.unit) continue;
+        if (scope === 'single') {
+          const matchChat = reqChatId && c.chatId === reqChatId;
+          const matchUnit = reqUnit && c.unit === reqUnit;
+          if (!matchChat && !matchUnit) continue;
+        }
+        const cur = byChat.get(c.chatId) ?? { unit: c.unit, chatTitle: c.chatTitle, items: [] };
+        cur.items.push(c);
+        byChat.set(c.chatId, cur);
+      }
+
+      const od = offdaysSnapshot();
+      const allLiveIncidents = [...od.latest.values()].filter((e) => !e.voided);
+      const reasonMap = new Map(od.reasons.map((r) => [r.id, r.name]));
+
+      const truckResults: TruckAuditResult[] = [];
+      let totalSavedItems = 0;
+
+      for (const [chatId, entry] of [...byChat.entries()].sort((a, b) => natCompare(a[1].unit, b[1].unit))) {
+        totalSavedItems += entry.items.length;
+        const loads: ExtractedLoad[] = entry.items.map((c) => {
+          const snap = snapByChatMsg.get(`${c.chatId}:${c.messageId}`);
+          return {
+            chatId: c.chatId,
+            chatTitle: snap?.chatTitle || c.chatTitle,
+            unit: c.unit,
+            messageId: c.messageId,
+            messageUrl: snap?.messageUrl ?? c.messageUrl,
+            editDate: snap?.editDate ?? 0,
+            lastScannedAt: snap?.lastScannedAt ?? c.updatedAt,
+            rawText: snap?.text ?? '(Saved in Google Sheet ai_load_audit)',
+            ...c.data,
+          };
+        });
+
+        truckResults.push(
+          analyzeTruckLoads({
+            unit: entry.unit,
+            driver: driverByUnit.get(entry.unit) ?? '',
+            chatId,
+            chatTitle: entry.chatTitle,
+            pinnedTotal: entry.items.length,
+            loads,
+            fromDate,
+            toDate,
+            maxGapHours,
+            loggedIncidents: allLiveIncidents,
+            reasonMap,
+            today,
+          })
+        );
+      }
+
+      const dates: string[] = [];
+      for (let i = 0; i < spanDays; i++) dates.push(addDays(fromDate, i));
+
+      const cacheStats = getLoadAuditCacheStats();
+      const summary = {
+        trucksAnalyzed: truckResults.length,
+        pinnedMessagesScanned: totalSavedItems,
+        loadsInRange: truckResults.reduce((a, t) => a + t.loadsInRange.length, 0),
+        flaggedGaps: truckResults.reduce((a, t) => a + t.flaggedCount, 0),
+        majorFlaggedGaps: truckResults.reduce((a, t) => a + t.majorFlaggedCount, 0),
+        overnightTransitions: truckResults.reduce((a, t) => a + t.overnightCount, 0),
+        okTransitions: truckResults.reduce((a, t) => a + t.okCount, 0),
+        unloggedFlaggedGaps: truckResults.reduce((a, t) => a + t.unloggedFlaggedCount, 0),
+        totalFlaggedHours: r1(truckResults.reduce((a, t) => a + t.totalFlaggedHours, 0)),
+      };
+
+      res.json({
+        scope,
+        fromDate,
+        toDate,
+        maxGapHours,
+        today,
+        dates,
+        groqConfigured: Boolean(process.env.GROQ?.trim()),
+        groqUsed: false,
+        cacheHits: totalSavedItems,
+        newlyAnalyzed: 0,
+        savedToSheet: true,
+        sheetTab: LOAD_AUDIT_TAB,
+        totalSavedInSheet: cacheStats.totalSaved,
+        telegramRefreshed: false,
+        telegramRefreshNote: '',
+        fromSavedOnly: true,
+        summary,
+        trucks: truckResults,
       });
     })
   );

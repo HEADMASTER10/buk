@@ -4917,18 +4917,100 @@
     return time ? `${fmtDateShort(date)} ${time}` : `${fmtDateShort(date)} (no time)`;
   }
 
+  const AI_PREFS_KEY = 'od_ai_audit_prefs_v1';
+
+  function loadAiAuditPrefs() {
+    try {
+      const raw = localStorage.getItem(AI_PREFS_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  function saveAiAuditPrefs() {
+    try {
+      const ai = state.aiAudit;
+      localStorage.setItem(
+        AI_PREFS_KEY,
+        JSON.stringify({
+          scope: ai.scope,
+          unit: ai.unit,
+          chatId: ai.chatId,
+          fromDate: ai.fromDate,
+          toDate: ai.toDate,
+          maxGapHours: ai.maxGapHours,
+        })
+      );
+    } catch {}
+  }
+
+  async function loadSavedAiAudit(container, opts = {}) {
+    const ai = state.aiAudit;
+    const savedTrucks = ai.groups?.savedTrucks || [];
+    if (!savedTrucks.length) return false;
+
+    const useScope = opts.scope || ai.scope;
+    const useUnit = opts.unit !== undefined ? opts.unit : ai.unit;
+    const useChatId = opts.chatId !== undefined ? opts.chatId : ai.chatId;
+
+    // If viewing single truck, only auto-load from saved cache if that truck has saved rows
+    if (useScope === 'single') {
+      const isSaved = savedTrucks.some((t) => (useChatId && t.chatId === useChatId) || (useUnit && t.unit === useUnit));
+      if (!isSaved) return false;
+    }
+
+    const qs = new URLSearchParams({
+      scope: useScope,
+      fromDate: ai.fromDate,
+      toDate: ai.toDate,
+      maxGapHours: String(ai.maxGapHours || 6),
+    });
+    if (useScope === 'single') {
+      if (useUnit) qs.set('unit', useUnit);
+      if (useChatId) qs.set('chatId', useChatId);
+    }
+
+    try {
+      const out = await api(`/offdays/ai-audit/saved?${qs.toString()}`);
+      if (out && out.trucks && out.trucks.length) {
+        ai.result = out;
+        if (out.summary.flaggedGaps === 0 && out.summary.overnightTransitions > 0) {
+          ai.gapFilter = 'flagged_overnight';
+        } else if (out.summary.flaggedGaps === 0 && out.summary.overnightTransitions === 0) {
+          ai.gapFilter = 'all';
+        } else {
+          ai.gapFilter = 'flagged';
+        }
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
   async function renderAiAudit(container) {
     const ai = state.aiAudit;
     const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
 
-    // Initialize default date range (1st of current selected month -> today or 30th)
+    // Restore last used scope / truck / date range from localStorage
     if (!ai.fromDate || !ai.toDate) {
-      const ym = state.month || today.slice(0, 7);
-      const [y, m] = ym.split('-').map(Number);
-      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
-      const endOfMo = `${ym}-${String(lastDay).padStart(2, '0')}`;
-      ai.fromDate = `${ym}-01`;
-      ai.toDate = ym === today.slice(0, 7) ? today : endOfMo;
+      const prefs = loadAiAuditPrefs();
+      if (prefs?.fromDate && prefs?.toDate) {
+        ai.fromDate = prefs.fromDate;
+        ai.toDate = prefs.toDate;
+        if (prefs.scope === 'single' || prefs.scope === 'all') ai.scope = prefs.scope;
+        if (prefs.unit) ai.unit = prefs.unit;
+        if (prefs.chatId) ai.chatId = prefs.chatId;
+        if (Number(prefs.maxGapHours) >= 1) ai.maxGapHours = Number(prefs.maxGapHours);
+      } else {
+        const ym = state.month || today.slice(0, 7);
+        const [y, m] = ym.split('-').map(Number);
+        const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const endOfMo = `${ym}-${String(lastDay).padStart(2, '0')}`;
+        ai.fromDate = `${ym}-01`;
+        ai.toDate = ym === today.slice(0, 7) ? today : endOfMo;
+      }
     }
 
     if (!ai.groups && !ai.loadingGroups) {
@@ -4936,9 +5018,22 @@
       container.innerHTML = `<div class="od-loading"><div class="od-skel" style="height:140px"></div><div class="od-skel" style="height:260px"></div></div>`;
       try {
         ai.groups = await api('/offdays/ai-audit/groups');
-        if (!ai.unit && ai.groups.groups?.length) {
-          ai.unit = ai.groups.groups[0].unit;
-          ai.chatId = ai.groups.groups[0].chatId;
+        const savedTrucks = ai.groups.savedTrucks || [];
+        const allGroups = ai.groups.groups || [];
+        // Prefer restoring a saved truck if none selected yet
+        if (!ai.unit) {
+          const pick = savedTrucks[0] || allGroups[0];
+          if (pick) {
+            ai.unit = pick.unit;
+            ai.chatId = pick.chatId;
+          }
+        }
+        // Automatically show previously saved AI audit results (0 AI tokens!)
+        if (!ai.result && savedTrucks.length) {
+          const loaded = await loadSavedAiAudit(container);
+          if (!loaded) {
+            await loadSavedAiAudit(container, { scope: 'all' });
+          }
         }
       } catch (err) {
         ai.error = err.message || 'Could not load Telegram pinned groups';
@@ -4988,6 +5083,9 @@
     });
 
     const curYm = (ai.fromDate || today).slice(0, 7);
+    const savedTrucks = groupsData?.savedTrucks || [];
+    const selectedGroup = groups.find((g) => g.chatId === ai.chatId || (ai.unit && g.unit === ai.unit)) || null;
+    const selectedFullySaved = Boolean(selectedGroup && selectedGroup.savedCount > 0 && selectedGroup.savedCount >= selectedGroup.pinnedCount);
 
     container.innerHTML = `
       <!-- Controls Card -->
@@ -4996,7 +5094,7 @@
           <div>
             <h3 class="od-card-title">AI Pinned-Message Load &amp; Gap Audit</h3>
             <p class="od-card-sub">
-              Reads pinned loads from Telegram groups, extracts PU &amp; DEL dates/times, and flags gaps exceeding your hour threshold.
+              Extracts PU &amp; DEL dates/times once and saves them in Google Sheets (<code>ai_load_audit</code>). Re-opening or changing dates uses <strong>0 AI tokens</strong>.
               <strong>Read-only:</strong> nothing is added to Weeks or Trucks unless you click <em>+ Log Off-Day</em>.
             </p>
           </div>
@@ -5004,9 +5102,28 @@
             <span class="pill ${groupsData?.groqConfigured ? 'ok' : ''}" style="font-size:11.5px">
               ${groupsData?.groqConfigured ? '● Groq AI Ready' : 'Regex Parser (No GROQ key)'}
             </span>
-            <span class="pill" style="font-size:11.5px">${groups.length} truck group${groups.length === 1 ? '' : 's'} tracked</span>
+            <span class="pill" style="font-size:11.5px">${savedTrucks.length} saved · ${groups.length} truck group${groups.length === 1 ? '' : 's'}</span>
           </div>
         </div>
+
+        ${
+          savedTrucks.length
+            ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px;padding:8px 10px;background:var(--s2);border:1px solid var(--line-soft);border-radius:8px">
+                <span class="mut" style="font-size:11.5px;font-weight:600;margin-right:4px">Saved Audits (0 AI tokens):</span>
+                ${
+                  savedTrucks.length > 1
+                    ? `<button type="button" class="od-quick-btn ${ai.scope === 'all' && res?.fromSavedOnly ? 'on' : ''}" data-ai-saved-all="1">All Saved (${savedTrucks.length})</button>`
+                    : ''
+                }
+                ${savedTrucks
+                  .map(
+                    (st) =>
+                      `<button type="button" class="od-quick-btn ${ai.scope === 'single' && ai.chatId === st.chatId ? 'on' : ''}" data-ai-saved-chat="${esc(st.chatId)}" data-ai-saved-unit="${esc(st.unit)}">✓ TR ${esc(st.unit)} <span class="mut">(${st.savedLoadsCount} ld)</span></button>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
 
         <div class="od-ai-form-grid">
           <div class="od-ai-field">
@@ -5027,7 +5144,7 @@
                         ? groups
                             .map(
                               (g) =>
-                                `<option value="${esc(g.chatId)}" data-unit="${esc(g.unit)}" ${g.chatId === ai.chatId ? 'selected' : ''}>TR ${esc(g.unit)}${g.driver ? ` · ${esc(g.driver)}` : ''} (${g.pinnedCount} pinned) — ${esc(g.chatTitle)}</option>`
+                                `<option value="${esc(g.chatId)}" data-unit="${esc(g.unit)}" ${g.chatId === ai.chatId ? 'selected' : ''}>${g.savedCount > 0 ? '✓ ' : ''}TR ${esc(g.unit)}${g.driver ? ` · ${esc(g.driver)}` : ''} (${g.savedCount}/${g.pinnedCount} saved) — ${esc(g.chatTitle)}</option>`
                             )
                             .join('')
                         : `<option value="">No truck groups in Pinned Tracker</option>`
@@ -5069,7 +5186,15 @@
               <span>Refresh from TG</span>
             </label>
             <button type="button" class="pri" id="odAiRunBtn" ${ai.running || !groups.length ? 'disabled' : ''}>
-              ${ai.running ? 'Analyzing pinned loads…' : ai.scope === 'all' ? 'Analyze All Trucks' : `Analyze TR ${esc(ai.unit || '')}`}
+              ${
+                ai.running
+                  ? 'Analyzing pinned loads…'
+                  : ai.scope === 'all'
+                  ? 'Analyze All Trucks'
+                  : selectedFullySaved
+                  ? `Check TR ${esc(ai.unit || '')} for New Pins`
+                  : `Analyze TR ${esc(ai.unit || '')}`
+              }
             </button>
           </div>
         </div>
@@ -5358,37 +5483,80 @@
       }
     `;
 
-    // Wire controls
-    container.querySelectorAll('[data-ai-scope]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        ai.scope = btn.dataset.aiScope;
+    // Wire Saved Audits bar (0 AI tokens!)
+    container.querySelectorAll('[data-ai-saved-chat]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        ai.scope = 'single';
+        ai.chatId = btn.dataset.aiSavedChat;
+        ai.unit = btn.dataset.aiSavedUnit;
+        ai.error = '';
+        saveAiAuditPrefs();
+        await loadSavedAiAudit(container);
         paintAiAudit(container);
       });
     });
 
-    document.getElementById('odAiTruckSel')?.addEventListener('change', (e) => {
+    container.querySelectorAll('[data-ai-saved-all]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        ai.scope = 'all';
+        ai.error = '';
+        saveAiAuditPrefs();
+        await loadSavedAiAudit(container, { scope: 'all' });
+        paintAiAudit(container);
+      });
+    });
+
+    // Wire controls
+    container.querySelectorAll('[data-ai-scope]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        ai.scope = btn.dataset.aiScope;
+        saveAiAuditPrefs();
+        await loadSavedAiAudit(container);
+        paintAiAudit(container);
+      });
+    });
+
+    document.getElementById('odAiTruckSel')?.addEventListener('change', async (e) => {
       const opt = e.target.selectedOptions?.[0];
       ai.chatId = e.target.value;
       ai.unit = opt?.dataset?.unit || '';
+      saveAiAuditPrefs();
+      const loaded = await loadSavedAiAudit(container);
+      if (!loaded) ai.result = null;
       paintAiAudit(container);
     });
 
-    document.getElementById('odAiFrom')?.addEventListener('change', (e) => {
+    document.getElementById('odAiFrom')?.addEventListener('change', async (e) => {
       ai.fromDate = e.target.value;
+      saveAiAuditPrefs();
+      if (ai.fromDate && ai.toDate && ai.toDate >= ai.fromDate) {
+        await loadSavedAiAudit(container);
+        paintAiAudit(container);
+      }
     });
-    document.getElementById('odAiTo')?.addEventListener('change', (e) => {
+    document.getElementById('odAiTo')?.addEventListener('change', async (e) => {
       ai.toDate = e.target.value;
+      saveAiAuditPrefs();
+      if (ai.fromDate && ai.toDate && ai.toDate >= ai.fromDate) {
+        await loadSavedAiAudit(container);
+        paintAiAudit(container);
+      }
     });
-    document.getElementById('odAiMaxHrs')?.addEventListener('change', (e) => {
+    document.getElementById('odAiMaxHrs')?.addEventListener('change', async (e) => {
       const n = Number(e.target.value);
-      if (Number.isFinite(n) && n >= 1 && n <= 72) ai.maxGapHours = n;
+      if (Number.isFinite(n) && n >= 1 && n <= 72) {
+        ai.maxGapHours = n;
+        saveAiAuditPrefs();
+        await loadSavedAiAudit(container);
+        paintAiAudit(container);
+      }
     });
     document.getElementById('odAiRefreshTg')?.addEventListener('change', (e) => {
       ai.refreshTelegram = e.target.checked;
     });
 
     container.querySelectorAll('[data-ai-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const p = btn.dataset.aiPreset;
         const baseYm = curYm || today.slice(0, 7);
         const [y, m] = baseYm.split('-').map(Number);
@@ -5412,6 +5580,8 @@
           ai.fromDate = `${pm}-01`;
           ai.toDate = `${pm}-${String(pLast).padStart(2, '0')}`;
         }
+        saveAiAuditPrefs();
+        await loadSavedAiAudit(container);
         paintAiAudit(container);
       });
     });
@@ -5419,6 +5589,7 @@
     document.getElementById('odAiRunBtn')?.addEventListener('click', async () => {
       ai.error = '';
       ai.running = true;
+      saveAiAuditPrefs();
       paintAiAudit(container);
       try {
         const out = await api('/offdays/ai-audit/analyze', 'POST', {
@@ -5431,6 +5602,10 @@
           refreshTelegram: ai.refreshTelegram,
         });
         ai.result = out;
+        // Refresh savedTrucks list so the newly audited truck appears in the Saved Audits bar immediately
+        try {
+          ai.groups = await api('/offdays/ai-audit/groups');
+        } catch {}
         if (out.summary.flaggedGaps === 0 && out.summary.overnightTransitions > 0) {
           ai.gapFilter = 'flagged_overnight';
         } else if (out.summary.flaggedGaps === 0 && out.summary.overnightTransitions === 0) {
@@ -5438,7 +5613,11 @@
         } else {
           ai.gapFilter = 'flagged';
         }
-        toast(`Audited ${out.summary.trucksAnalyzed} truck(s): ${out.summary.flaggedGaps} flagged gap(s)`);
+        toast(
+          out.newlyAnalyzed > 0
+            ? `Saved ${out.newlyAnalyzed} new load(s) to ai_load_audit · ${out.summary.flaggedGaps} flagged gap(s)`
+            : `Loaded from ai_load_audit (0 AI tokens) · ${out.summary.flaggedGaps} flagged gap(s)`
+        );
       } catch (err) {
         ai.error = err.message || 'AI Load Audit failed';
       } finally {
