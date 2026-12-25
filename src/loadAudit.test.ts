@@ -105,6 +105,57 @@ ELD login: alex102 / pass123`
     );
     const parsedInfo = extractLoadRegex(infoPin, '102', 2026);
     assert.equal(parsedInfo.isLoad, false);
+
+    // Real BUK multi-line format with typo month (077/25/2026) and ASAP pickup
+    const bukPin = makeSnap(
+      49,
+      `Load# 23648211
+PU 4507152242
+=============
+PU# 1 📍
+
+Amcor Rigid Plastics*
+6974 SCHANTZ ROAD
+Allentown, PA 18106
+
+Date/Time: 077/25/2026 8pm
+=============
+DEL# 2📍
+
+Pepsi Bottling Company
+4930 SOUTH WATER
+Wichita, KS 67217
+
+Date/Time: 07/28/26 8am`
+    );
+    const parsedBuk = extractLoadRegex(bukPin, '102', 2026);
+    assert.equal(parsedBuk.isLoad, true);
+    assert.equal(parsedBuk.loadNumber, '23648211');
+    assert.equal(parsedBuk.puDate, '2026-07-25');
+    assert.equal(parsedBuk.puTime, '20:00');
+    assert.equal(parsedBuk.delDate, '2026-07-28');
+    assert.equal(parsedBuk.delTime, '08:00');
+
+    const asapPin = {
+      ...makeSnap(
+        267,
+        `Load# 2444860
+PU# 1 📍
+RADICI PLASTICS
+Date/Time: ASAP
+=============
+DEL# 2📍
+HENGST
+Date/Time: 07/30/2026 8am`
+      ),
+      msgDate: Math.floor(Date.parse('2026-07-29T14:30:00Z') / 1000),
+    };
+    const parsedAsap = extractLoadRegex(asapPin, '102', 2026);
+    assert.equal(parsedAsap.isLoad, true);
+    assert.equal(parsedAsap.puDate, '2026-07-29');
+    assert.equal(parsedAsap.puTime, '14:30');
+    assert.equal(parsedAsap.delDate, '2026-07-30');
+    assert.equal(parsedAsap.delTime, '08:00');
   });
 });
 

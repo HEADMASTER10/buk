@@ -133,7 +133,7 @@ export interface TruckGroupInfo {
 // ───────────────────────── Pure Helpers ─────────────────────────
 
 const NON_TRUCK_CHAT_RE =
-  /\b(buk\s*charges|buk\s*reimb|charges\s*test|reimbursements?\s*test|accounting|billing|payroll|safety\s*dept|hr\s*dept|dispatch\s*team|general|announcements|updates|all\s*drivers)\b|^(notes|test)$/i;
+  /\b(buk\s*charges|buk\s*reimb|buk\s*demo|buk\s*fleet|charges\s*test|reimbursements?\s*test|accounting|billing|payroll|safety\s*dept|hr\s*dept|dispatch\s*team|general|announcements|updates|update\s*team|all\s*drivers|driver\s*chat\s*links)\b|^(notes|test|test\s*bot|inactive\b)/i;
 
 const MONTH_MAP: Record<string, number> = {
   jan: 1,
@@ -241,10 +241,13 @@ export function normalizeDateYmd(raw: unknown, hintYear?: number): string | null
 
   const yFallback = hintYear || Number(todayET().slice(0, 4));
 
-  // MM/DD/YYYY or MM/DD/YY or MM-DD-YYYY
-  const mFull = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})$/.exec(s);
+  // MM/DD/YYYY or MM/DD/YY or MM-DD-YYYY (tolerate minor typo like 077/25/2026 -> 07/25/2026)
+  const mFull = /^(\d{1,3})[\/.-](\d{1,2})[\/.-](\d{2,4})$/.exec(s);
   if (mFull) {
-    const mo = Number(mFull[1]);
+    let moStr = mFull[1];
+    if (moStr.length === 3 && moStr[1] === moStr[2]) moStr = moStr.slice(0, 2);
+    else if (moStr.length === 3 && moStr[0] === '0') moStr = moStr.slice(1);
+    const mo = Number(moStr);
     const dy = Number(mFull[2]);
     let yr = Number(mFull[3]);
     if (yr < 100) yr += 2000;
@@ -290,9 +293,9 @@ export function extractUnitFromChatTitle(chatTitle: string, knownUnits?: Readonl
   const t = String(chatTitle ?? '').trim();
   if (!t || NON_TRUCK_CHAT_RE.test(t)) return null;
 
-  // 1. Explicit truck prefix: "TR 102", "TR-102", "Truck #102", "Unit 126B", "ALTUM 304", "#102"
+  // 1. Explicit truck prefix: "TR 102", "BUK 102", "ALT 304", "Sirius 305", "Unit 126B", "ALTUM 304", "#102"
   const explicit =
-    /(?:\b(?:TR|TRK|TRUCK|UNIT|ALTUM)\s*[-#]?\s*|#)([A-Za-z0-9]*\d[A-Za-z0-9-]{0,10})\b/i.exec(t);
+    /(?:\b(?:TR|TRK|TRUCK|UNIT|ALTUM|ALT|BUK|SIRIUS)\s*[-#]?\s*|#)([A-Za-z0-9]*\d[A-Za-z0-9-]{0,10})\b/i.exec(t);
   if (explicit) {
     const u = normUnit(explicit[1]);
     if (u) return u;
@@ -359,7 +362,7 @@ function extractDateTimeFromSegment(
 
   const datePatterns = [
     /\b(20\d{2}-\d{2}-\d{2})\b/,
-    /\b(\d{1,2}\/\d{1,2}\/(?:20)?\d{2})\b/,
+    /\b(\d{1,3}\/\d{1,2}\/(?:20)?\d{2})\b/,
     /\b(\d{1,2}-\d{1,2}-(?:20)?\d{2})\b/,
     /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*20\d{2})?)\b/i,
     /\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s*20\d{2})?)\b/i,
@@ -393,13 +396,15 @@ function extractDateTimeFromSegment(
  * (also used in offline unit tests).
  */
 export function extractLoadRegex(
-  snap: Pick<PinnedSnapshot, 'chatId' | 'chatTitle' | 'messageId' | 'text' | 'editDate' | 'messageUrl' | 'lastScannedAt'>,
+  snap: Pick<PinnedSnapshot, 'chatId' | 'chatTitle' | 'messageId' | 'text' | 'editDate' | 'msgDate' | 'messageUrl' | 'lastScannedAt'>,
   unit: string,
   hintYear?: number
 ): ExtractedLoad {
+  const postTs = snap.msgDate && snap.msgDate > 0 ? snap.msgDate : snap.editDate > 0 ? snap.editDate : 0;
+  const postIso = postTs > 0 ? new Date(postTs * 1000).toISOString() : '';
   const year =
     hintYear ||
-    (snap.editDate > 0 ? new Date(snap.editDate * 1000).getUTCFullYear() : 0) ||
+    (postTs > 0 ? new Date(postTs * 1000).getUTCFullYear() : 0) ||
     (snap.lastScannedAt && /^\d{4}/.test(snap.lastScannedAt) ? Number(snap.lastScannedAt.slice(0, 4)) : 0) ||
     Number(todayET().slice(0, 4));
 
@@ -417,14 +422,20 @@ export function extractLoadRegex(
   const puCandidates: Array<{ date: string | null; time: string | null; line: string }> = [];
   const delCandidates: Array<{ date: string | null; time: string | null; line: string }> = [];
 
+  // Track section-based blocks (e.g., BUK format: "PU# 1 📍 ... Date/Time: 07/28/2026 08:00 A.M." / "DEL# 2 📍 ... Date/Time: ...")
+  let activeSection: 'none' | 'pu' | 'del' = 'none';
+
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i];
-    const nextLn = lines[i + 1] ?? '';
-    const isPu = /\b(?:pu|p\/u|pick\s*up|pickup|shipper|origin)\b/i.test(ln);
-    const isDel = /\b(?:del|d\/l|deliv(?:ery)?|drop|receiver|consignee|dest(?:ination)?)\b/i.test(ln);
+    if (/^={3,}|^-{3,}|^—{3,}|^DRIVER\s+CHARGES/i.test(ln)) {
+      if (/^DRIVER\s+CHARGES/i.test(ln)) activeSection = 'none';
+      continue;
+    }
 
-    if (isPu && isDel) {
-      // Both on same line: split at DEL keyword
+    const isPuHeader = /\b(?:pu|p\/u|pick\s*up|pickup|shipper|origin)\b/i.test(ln) && !/^\s*pu\s*#?\s*\d{6,}/i.test(ln);
+    const isDelHeader = /\b(?:del|d\/l|deliv(?:ery)?|drop|receiver|consignee|dest(?:ination)?)\b/i.test(ln);
+
+    if (isPuHeader && isDelHeader) {
       const splitIdx = ln.search(/\b(?:del|d\/l|deliv(?:ery)?|drop|receiver|consignee|dest(?:ination)?)\b/i);
       const puPart = ln.slice(0, splitIdx);
       const delPart = ln.slice(splitIdx);
@@ -432,21 +443,36 @@ export function extractLoadRegex(
       const dRes = extractDateTimeFromSegment(delPart, year);
       if (pRes.date) puCandidates.push({ ...pRes, line: puPart });
       if (dRes.date) delCandidates.push({ ...dRes, line: delPart });
+      activeSection = 'none';
       continue;
     }
 
-    if (isPu) {
-      let res = extractDateTimeFromSegment(ln, year);
-      if (!res.date && nextLn && !/\b(?:del|d\/l|deliv|drop|receiver)\b/i.test(nextLn)) {
-        res = extractDateTimeFromSegment(`${ln} ${nextLn}`, year);
-      }
+    if (isPuHeader) {
+      activeSection = 'pu';
+      const res = extractDateTimeFromSegment(ln, year);
       if (res.date) puCandidates.push({ ...res, line: ln });
-    } else if (isDel) {
-      let res = extractDateTimeFromSegment(ln, year);
-      if (!res.date && nextLn && !/\b(?:pu|p\/u|pick\s*up|pickup|shipper)\b/i.test(nextLn)) {
-        res = extractDateTimeFromSegment(`${ln} ${nextLn}`, year);
-      }
+      continue;
+    }
+
+    if (isDelHeader) {
+      activeSection = 'del';
+      const res = extractDateTimeFromSegment(ln, year);
       if (res.date) delCandidates.push({ ...res, line: ln });
+      continue;
+    }
+
+    // Inside a PU or DEL section: capture Date/Time line (including "ASAP" -> posted date/time)
+    if (activeSection !== 'none') {
+      if (/\b(?:date\/time|date|time|appt|appointment)\b/i.test(ln) || /\b\d{1,3}\/\d{1,2}\/\d{2,4}\b/.test(ln)) {
+        let res = extractDateTimeFromSegment(ln, year);
+        if (!res.date && /\basap\b/i.test(ln) && postIso) {
+          res = { date: postIso.slice(0, 10), time: postIso.slice(11, 16) };
+        }
+        if (res.date) {
+          if (activeSection === 'pu') puCandidates.push({ ...res, line: ln });
+          else delCandidates.push({ ...res, line: ln });
+        }
+      }
     }
   }
 
@@ -691,11 +717,16 @@ async function extractBatchWithGroq(
   const out = new Map<number, ExtractedLoad>();
   if (!groqKey || !items.length) return out;
 
-  const payload = items.map((it, idx) => ({
-    idx,
-    hintYear: it.hintYear,
-    text: it.snap.text.slice(0, 1800),
-  }));
+  const payload = items.map((it, idx) => {
+    const ts = it.snap.msgDate && it.snap.msgDate > 0 ? it.snap.msgDate : it.snap.editDate > 0 ? it.snap.editDate : 0;
+    const postedAt = ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 16).replace('T', ' ') : '';
+    return {
+      idx,
+      hintYear: it.hintYear,
+      postedAt,
+      text: it.snap.text.slice(0, 1800),
+    };
+  });
 
   const prompt = `You are a trucking fleet dispatch auditor. Extract Pickup (PU) and Delivery (DEL) dates and times from these pinned Telegram messages for a truck group.
 
@@ -706,10 +737,10 @@ Rules:
    - "broker": broker/customer name (string, "" if none)
    - "origin": pickup city/state (string, "" if none)
    - "destination": final delivery city/state (string, "" if none)
-   - "puDate": FIRST pickup date in "YYYY-MM-DD" (use hintYear if year is omitted; handle Dec/Jan boundary cleanly), or null
-   - "puTime": FIRST pickup appointment time in 24-hour "HH:mm" (e.g. "08:00", "14:30", "22:00"), or null if no time is stated. If a window like "08:00-14:00" or "FCFS 7am-3pm", use the start time ("08:00") and note the window in statusNote.
+   - "puDate": FIRST pickup date in "YYYY-MM-DD" (use hintYear if year is omitted; fix obvious typos like "077/25/2026" -> "2026-07-25"; if PU Date/Time says "ASAP", use the message's postedAt date), or null
+   - "puTime": FIRST pickup appointment time in 24-hour "HH:mm" (e.g. "08:00", "14:30", "22:00"; if PU says "ASAP", use postedAt time), or null if no time is stated. If a window like "08:00-14:00" or "FCFS 8am-4pm", use the start time ("08:00") and note the window in statusNote.
    - "delDate": FINAL delivery date in "YYYY-MM-DD" (if multi-stop, use the LAST delivery stop), or null
-   - "delTime": FINAL delivery appointment time in 24-hour "HH:mm" (e.g. "22:00", "16:30"), or null if no time is stated. If a delivery window like "08:00-14:00", use the end time ("14:00") so we know when delivery finishes, and note the window in statusNote.
+   - "delTime": FINAL delivery appointment time in 24-hour "HH:mm" (e.g. "22:00", "16:30"), or null if no time is stated. If a delivery window like "08:00-14:00" or "FCFS 08:00 A.M. - 14:00 P.M.", use the end time ("14:00") so we know when delivery finishes, and note the window in statusNote.
    - If the message shows a rescheduled / updated / actual PU or DEL date/time, prefer the UPDATED/ACTUAL date & time and mention it in statusNote.
    - "statusNote": brief note (<= 120 chars) for FCFS, rescheduled, cancelled, late PU, detention, or appointment window; "" if normal.
    - "confidence": "high", "medium", or "low".

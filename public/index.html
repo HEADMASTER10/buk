@@ -3110,11 +3110,12 @@ const pinnedUI = {
   search: '',
   group: '',          // chatId
   editor: '',         // senderName
-  kind: 'all',        // 'all' | 'edit' | 'new_pin'
+  kind: 'all',        // 'all' | 'edit' | 'logged_edit' | 'new_pin'
   datePreset: 'all',  // 'all' | 'today' | 'yesterday' | '7d' | '30d' | 'custom'
   dateFrom: '',
   dateTo: '',
   onlyUnread: false,
+  allLimit: 200,
   selectedKey: null,  // 'evt:<id>' or 'snap:<chatId>:<messageId>'
   collapsed: {},
   data: null,
@@ -3180,9 +3181,10 @@ async function pinnedView(initialEventId = null) {
           <option value="">All Editors</option>
         </select>
         <select id="pKind" aria-label="Filter by event type">
-          <option value="all" ${pinnedUI.kind === 'all' ? 'selected' : ''}>All Events</option>
-          <option value="edit" ${pinnedUI.kind === 'edit' ? 'selected' : ''}>Edits Only</option>
-          <option value="new_pin" ${pinnedUI.kind === 'new_pin' ? 'selected' : ''}>New Pins Only</option>
+          <option value="all" ${pinnedUI.kind === 'all' ? 'selected' : ''}>All Pins &amp; Changes</option>
+          <option value="edit" ${pinnedUI.kind === 'edit' ? 'selected' : ''}>Edits Only (Diffs + TG)</option>
+          <option value="logged_edit" ${pinnedUI.kind === 'logged_edit' ? 'selected' : ''}>Tracked Diffs Only</option>
+          <option value="new_pin" ${pinnedUI.kind === 'new_pin' ? 'selected' : ''}>New Pin Alerts Only</option>
         </select>
         <select id="pDatePreset" aria-label="Filter by date range">
           <option value="all" ${pinnedUI.datePreset === 'all' ? 'selected' : ''}>All Dates</option>
@@ -3242,12 +3244,59 @@ async function pinnedView(initialEventId = null) {
     return tokens.every(tok => haystack.includes(tok));
   };
 
-  const getFilteredEdits = () => {
+  const getUnifiedItems = () => {
     const edits = pinnedUI.data?.edits || [];
+    const snaps = pinnedUI.snapshots || [];
+    const seenEventMsgs = new Set();
+    const out = [];
+
+    for (const e of edits) {
+      seenEventMsgs.add(snapKey(e.chatId, e.messageId));
+      out.push({
+        ...e,
+        isEvent: true,
+        openKey: 'evt:' + e.id,
+        sortIso: e.editedAt || e.detectedAt || '',
+      });
+    }
+
+    for (const s of snaps) {
+      const sk = snapKey(s.chatId, s.messageId);
+      if (seenEventMsgs.has(sk)) continue;
+      const iso = snapIso(s);
+      out.push({
+        id: 'snap:' + sk,
+        isEvent: false,
+        openKey: 'snap:' + sk,
+        kind: s.editDate && s.editDate > 0 ? 'snap_edit' : 'snap',
+        chatId: s.chatId,
+        chatTitle: s.chatTitle,
+        senderName: s.senderName || 'Unknown',
+        messageId: s.messageId,
+        messageUrl: s.messageUrl,
+        editedAt: iso,
+        detectedAt: s.lastScannedAt || iso,
+        sortIso: iso,
+        diff: [],
+        preview: (s.text || '').replace(/\s+/g, ' ').slice(0, 160),
+        summary: s.editDate && s.editDate > 0 ? 'Edited in Telegram' : 'Pinned message',
+        read: true,
+        msgDate: s.msgDate,
+        editDate: s.editDate,
+      });
+    }
+
+    return out.sort((a, b) => b.sortIso.localeCompare(a.sortIso) || b.messageId - a.messageId);
+  };
+
+  const getFilteredEdits = () => {
+    const items = getUnifiedItems();
     const { from, to } = getDateBounds();
-    return edits.filter(e => {
-      if (pinnedUI.onlyUnread && e.read) return false;
-      if (pinnedUI.kind !== 'all' && (e.kind || 'edit') !== pinnedUI.kind) return false;
+    return items.filter(e => {
+      if (pinnedUI.onlyUnread && (!e.isEvent || e.read)) return false;
+      if (pinnedUI.kind === 'edit' && e.kind !== 'edit' && e.kind !== 'snap_edit') return false;
+      if (pinnedUI.kind === 'logged_edit' && (!e.isEvent || e.kind !== 'edit')) return false;
+      if (pinnedUI.kind === 'new_pin' && (!e.isEvent || e.kind !== 'new_pin')) return false;
       if (pinnedUI.group && e.chatId !== pinnedUI.group) return false;
       const editorName = (e.senderName || 'Unknown').trim();
       if (pinnedUI.editor && editorName !== pinnedUI.editor) return false;
@@ -3263,7 +3312,7 @@ async function pinnedView(initialEventId = null) {
           editorName,
           `#${e.messageId}`,
           String(e.messageId),
-          e.kind === 'new_pin' ? 'new pin pinned' : 'edit edited',
+          e.kind === 'new_pin' ? 'new pin pinned' : e.kind === 'edit' || e.kind === 'snap_edit' ? 'edit edited' : 'pinned',
           e.summary,
           e.preview || '',
           etDay,
@@ -3373,7 +3422,7 @@ async function pinnedView(initialEventId = null) {
   };
 
   const renderEventRow = (e, opts = {}) => {
-    const key = 'evt:' + e.id;
+    const key = e.openKey || ('evt:' + e.id);
     const isSel = pinnedUI.selectedKey === key;
     const editor = (e.senderName || 'Unknown').trim();
     const removed = (e.diff || []).find(d => d.type === 'removed');
@@ -3385,6 +3434,10 @@ async function pinnedView(initialEventId = null) {
       const snap = pinnedUI.snapMap.get(snapKey(e.chatId, e.messageId));
       const textSnippet = e.preview || (snap?.text || '').replace(/\s+/g, ' ').slice(0, 140);
       previewHtml = `<div class="pt-diff-mini added">+ ${esc(textSnippet || 'New pinned message')}</div>`;
+    } else if (e.kind === 'snap' || e.kind === 'snap_edit') {
+      const snap = pinnedUI.snapMap.get(snapKey(e.chatId, e.messageId));
+      const textSnippet = e.preview || (snap?.text || '').replace(/\s+/g, ' ').slice(0, 140);
+      previewHtml = `<div class="pt-diff-mini neutral">${esc(textSnippet || 'Pinned message')}</div>`;
     } else if (removed || added) {
       previewHtml =
         (removed ? `<div class="pt-diff-mini removed">− ${esc(removed.text)}</div>` : '') +
@@ -3394,19 +3447,24 @@ async function pinnedView(initialEventId = null) {
       previewHtml = `<div class="pt-diff-mini neutral">${esc(e.summary || 'Pinned message updated')}</div>`;
     }
 
+    const badgeCls =
+      e.kind === 'new_pin' ? 'reimbursement' : e.kind === 'edit' ? 'warn' : e.kind === 'snap_edit' ? 'warn' : '';
+    const badgeLbl =
+      e.kind === 'new_pin' ? 'New Pin' : e.kind === 'edit' ? 'Edited' : e.kind === 'snap_edit' ? 'Edited (TG)' : 'Pinned';
+
     const timePrimary = opts.timeOnly ? fmtTimeOnlyET(e.editedAt || e.detectedAt) : fmtShortDateTimeET(e.editedAt || e.detectedAt);
 
     return `
-      <div class="pt-row ${e.read ? '' : 'unread'} ${isSel ? 'active-row' : ''}" data-open-key="${esc(key)}" tabindex="0">
+      <div class="pt-row ${e.isEvent && !e.read ? 'unread' : ''} ${isSel ? 'active-row' : ''}" data-open-key="${esc(key)}" tabindex="0">
         <div class="pt-group-cell">
           <div class="pt-group-name">
-            ${!e.read ? '<span class="pt-unread-dot" title="Unread"></span>' : ''}
+            ${e.isEvent && !e.read ? '<span class="pt-unread-dot" title="Unread"></span>' : ''}
             <span>${esc(e.chatTitle)}</span>
           </div>
           <div class="pt-submeta">
-            <span class="pill ${e.kind === 'new_pin' ? 'reimbursement' : 'warn'}" style="font-size:10.5px;padding:1px 7px">${e.kind === 'new_pin' ? 'New Pin' : 'Edited'}</span>
+            <span class="pill ${badgeCls}" style="font-size:10.5px;padding:1px 7px">${badgeLbl}</span>
             <span>Msg #${e.messageId}</span>
-            ${e.summary && e.kind !== 'new_pin' ? `<span>· ${esc(e.summary)}</span>` : ''}
+            ${e.isEvent && e.summary && e.kind !== 'new_pin' ? `<span>· ${esc(e.summary)}</span>` : ''}
           </div>
         </div>
         <div class="pt-editor-cell" title="${esc(editor)}">
@@ -3420,8 +3478,8 @@ async function pinnedView(initialEventId = null) {
         </div>
         <div class="pt-actions-cell">
           ${e.messageUrl ? `<a href="${esc(e.messageUrl)}" target="_blank" rel="noopener" class="btn sm" title="Open in Telegram" onclick="event.stopPropagation()">↗</a>` : ''}
-          ${!e.read ? `<button type="button" class="sm p-read" data-id="${esc(e.id)}" title="Mark read">✓</button>` : ''}
-          <button type="button" class="sm danger p-del" data-id="${esc(e.id)}" title="Dismiss alert">✕</button>
+          ${e.isEvent && !e.read ? `<button type="button" class="sm p-read" data-id="${esc(e.id)}" title="Mark read">✓</button>` : ''}
+          ${e.isEvent ? `<button type="button" class="sm danger p-del" data-id="${esc(e.id)}" title="Dismiss alert">✕</button>` : ''}
         </div>
       </div>`;
   };
@@ -3429,12 +3487,13 @@ async function pinnedView(initialEventId = null) {
   const renderGroupedSections = (groups, opts = {}) => {
     if (!groups.length) {
       return `<div class="card" style="text-align:center;padding:38px 20px">
-        <p class="mut" style="margin:0">No matching pinned message events for the current filters.</p>
+        <p class="mut" style="margin:0">No matching pinned messages for the current filters.</p>
       </div>`;
     }
-    return groups.map(g => {
-      const isCollapsed = Boolean(pinnedUI.collapsed[g.key]);
-      const unread = g.items.filter(x => !x.read).length;
+    return groups.map((g, idx) => {
+      const hasExplicit = Object.prototype.hasOwnProperty.call(pinnedUI.collapsed, g.key);
+      const isCollapsed = hasExplicit ? Boolean(pinnedUI.collapsed[g.key]) : idx >= 5 && groups.length > 8;
+      const unread = g.items.filter(x => x.isEvent && !x.read).length;
       return `
         <section class="pt-group-section ${isCollapsed ? 'collapsed' : ''}" data-gkey="${esc(g.key)}">
           <div class="pt-group-head" data-toggle-group="${esc(g.key)}">
@@ -3446,7 +3505,7 @@ async function pinnedView(initialEventId = null) {
             </div>
             <div class="pt-group-right">
               ${unread ? `<span class="pill bad">${unread} unread</span>` : ''}
-              <span class="pill">${g.items.length} event${g.items.length === 1 ? '' : 's'}</span>
+              <span class="pill">${g.items.length} item${g.items.length === 1 ? '' : 's'}</span>
               ${g.rightExtra || ''}
             </div>
           </div>
@@ -3463,7 +3522,7 @@ async function pinnedView(initialEventId = null) {
     if (pinnedUI.view === 'pins') {
       return getFilteredSnapshots().map(s => `snap:${s.chatId}:${s.messageId}`);
     }
-    return getFilteredEdits().map(e => 'evt:' + e.id);
+    return getFilteredEdits().map(e => e.openKey || ('evt:' + e.id));
   };
 
   const renderDrawer = () => {
@@ -3667,6 +3726,7 @@ async function pinnedView(initialEventId = null) {
     if (!pinnedUI.data) return;
 
     const allEdits = pinnedUI.data.edits || [];
+    const allUnified = getUnifiedItems();
     const filteredEdits = getFilteredEdits();
     const filteredSnaps = getFilteredSnapshots();
 
@@ -3674,7 +3734,7 @@ async function pinnedView(initialEventId = null) {
     document.querySelectorAll('#pViewTabs .pt-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.pview === pinnedUI.view);
     });
-    if ($('#pCntAll')) $('#pCntAll').textContent = allEdits.length;
+    if ($('#pCntAll')) $('#pCntAll').textContent = allUnified.length;
     if ($('#pCntPins')) $('#pCntPins').textContent = pinnedUI.snapshots.length;
 
     // Show/hide event-only filters when browsing Active Pins
@@ -3692,9 +3752,9 @@ async function pinnedView(initialEventId = null) {
       (!isPins && pinnedUI.onlyUnread)
     );
     const shownCount = isPins ? filteredSnaps.length : filteredEdits.length;
-    const totalCount = isPins ? pinnedUI.snapshots.length : allEdits.length;
+    const totalCount = isPins ? pinnedUI.snapshots.length : allUnified.length;
     $('#pFilterMeta').innerHTML = `
-      <span>Showing <b>${shownCount}</b> of ${totalCount} ${isPins ? 'active pinned messages' : 'logged events'}${pinnedUI.datePreset !== 'all' ? ' · Filtered by US Eastern Date' : ''}</span>
+      <span>Showing <b>${shownCount}</b> of ${totalCount} ${isPins ? 'active pinned messages' : 'pinned messages & changes'}${pinnedUI.datePreset !== 'all' ? ' · Filtered by US Eastern Date' : ''}</span>
       <div style="display:flex;align-items:center;gap:8px">
         ${pinnedUI.view !== 'all' ? '<button type="button" class="ghost sm" id="pExpandAll">Expand all</button><button type="button" class="ghost sm" id="pCollapseAll">Collapse all</button>' : ''}
         ${hasFilter ? '<button type="button" class="sm" id="pResetFilters">Reset filters</button>' : ''}
@@ -3705,20 +3765,26 @@ async function pinnedView(initialEventId = null) {
     if (pinnedUI.view === 'all') {
       if (!filteredEdits.length) {
         container.innerHTML = `<div class="card" style="text-align:center;padding:38px 20px">
-          <p class="mut" style="margin:0">${allEdits.length ? 'No matching pinned message alerts. Try adjusting your search or filters.' : 'No pinned message alerts yet. Click "Scan All Groups Now" to baseline all groups.'}</p>
+          <p class="mut" style="margin:0">${allUnified.length ? 'No matching pinned messages. Try adjusting your search or filters.' : 'No pinned messages yet. Click "Scan All Groups Now" to load all groups.'}</p>
         </div>`;
       } else {
+        const visibleSlice = filteredEdits.slice(0, pinnedUI.allLimit);
+        const remaining = filteredEdits.length - visibleSlice.length;
         container.innerHTML = `
           <div class="pt-list">
             <div class="pt-col-head">
-              <span>Group &amp; Event</span>
+              <span>Group &amp; Status</span>
               <span>Editor / Sender</span>
               <span>Change / Preview</span>
               <span>Time (US Eastern)</span>
               <span style="text-align:right">Actions</span>
             </div>
-            ${filteredEdits.map(e => renderEventRow(e)).join('')}
-          </div>`;
+            ${visibleSlice.map(e => renderEventRow(e)).join('')}
+          </div>
+          ${remaining > 0 ? `<div style="text-align:center;padding:14px;display:flex;justify-content:center;gap:8px">
+            <button type="button" class="sm" id="pShowMore">Show 200 more (${remaining} left)</button>
+            <button type="button" class="ghost sm" id="pShowAll">Show all ${filteredEdits.length}</button>
+          </div>` : ''}`;
       }
     } else if (pinnedUI.view === 'date') {
       const byDate = new Map();
@@ -3920,7 +3986,9 @@ async function pinnedView(initialEventId = null) {
       return;
     }
     if (ev.target.closest('#pExpandAll')) {
-      pinnedUI.collapsed = {};
+      document.querySelectorAll('#pResults .pt-group-section[data-gkey]').forEach(s => {
+        pinnedUI.collapsed[s.dataset.gkey] = false;
+      });
       renderResults();
       return;
     }
@@ -3951,11 +4019,23 @@ async function pinnedView(initialEventId = null) {
       await loadData();
       return;
     }
+    if (ev.target.closest('#pShowMore')) {
+      pinnedUI.allLimit += 200;
+      renderResults();
+      return;
+    }
+    if (ev.target.closest('#pShowAll')) {
+      pinnedUI.allLimit = 10000;
+      renderResults();
+      return;
+    }
     const tog = ev.target.closest('[data-toggle-group]');
     if (tog) {
       const gk = tog.dataset.toggleGroup;
-      pinnedUI.collapsed[gk] = !pinnedUI.collapsed[gk];
-      tog.closest('.pt-group-section')?.classList.toggle('collapsed', pinnedUI.collapsed[gk]);
+      const sec = tog.closest('.pt-group-section');
+      const nextCollapsed = !sec?.classList.contains('collapsed');
+      pinnedUI.collapsed[gk] = nextCollapsed;
+      sec?.classList.toggle('collapsed', nextCollapsed);
       return;
     }
     const row = ev.target.closest('[data-open-key]');
