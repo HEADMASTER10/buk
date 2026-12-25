@@ -517,9 +517,24 @@ export interface CachedExtraction {
 
 const MAX_CACHE_ROWS = 5000;
 const loadCache = new Map<string, CachedExtraction>();
+// Separate in-memory store for deeper pinned messages fetched by AI Load Audit (never touches Pinned Tracker!)
+const auditOnlySnapshots = new Map<string, PinnedSnapshot>();
 let cacheLoaded = false;
 let cacheDirty = false;
 let cacheRowCount = 0;
+
+function getMergedAuditSnapshots(): PinnedSnapshot[] {
+  const merged = new Map<string, PinnedSnapshot>();
+  // Read-only reference from Pinned Tracker snapshots
+  for (const s of getPinnedSnapshots()) {
+    merged.set(`${s.chatId}:${s.messageId}`, s);
+  }
+  // Overlay any deeper messages fetched privately by AI Load Audit
+  for (const [k, s] of auditOnlySnapshots) {
+    merged.set(k, s);
+  }
+  return [...merged.values()];
+}
 
 const strCell = (v: unknown) => String(v ?? '').trim();
 const boolCell = (v: unknown) => v === true || strCell(v).toUpperCase() === 'TRUE';
@@ -1315,7 +1330,7 @@ export function registerLoadAudit(app: Express): void {
     '/api/offdays/ai-audit/groups',
     h(async (_req, res) => {
       const { knownUnits, driverByUnit } = await getFleetLookup();
-      const snapshots = getPinnedSnapshots();
+      const snapshots = getMergedAuditSnapshots();
       const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
       res.json({
         today: todayET(),
@@ -1349,7 +1364,7 @@ export function registerLoadAudit(app: Express): void {
       }
 
       const { knownUnits, driverByUnit } = await getFleetLookup();
-      let snapshots = getPinnedSnapshots();
+      let snapshots = getMergedAuditSnapshots();
       let groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
 
       let targetGroups: TruckGroupInfo[] = [];
@@ -1367,8 +1382,8 @@ export function registerLoadAudit(app: Express): void {
         if (!matched.length) {
           throw new UserError(
             reqUnit
-              ? `No Telegram group found in Pinned Tracker for Unit ${reqUnit}. Run "Scan Pinned Messages" first or pick a group from the list.`
-              : 'Selected Telegram group has no pinned messages in Pinned Tracker.'
+              ? `No Telegram group found for Unit ${reqUnit}. Make sure Telegram is connected or pick a group from the list.`
+              : 'Selected Telegram group has no pinned messages available.'
           );
         }
         targetGroups = matched;
@@ -1376,7 +1391,7 @@ export function registerLoadAudit(app: Express): void {
 
       if (!targetGroups.length) {
         throw new UserError(
-          'No truck Telegram groups found in Pinned Tracker yet. Make sure Telegram is connected and pinned messages have been scanned.'
+          'No truck Telegram groups found yet. Make sure Telegram is connected.'
         );
       }
 
@@ -1385,22 +1400,25 @@ export function registerLoadAudit(app: Express): void {
       if (refreshTelegram) {
         try {
           const tg = await import('./telegram.js');
-          const syncRes = await tg.syncChatPinnedHistory(
+          const syncRes = await tg.fetchAuditPinnedMessages(
             targetGroups.map((g) => g.chatId),
             { limit: scope === 'single' ? 120 : 60 }
           );
           if (syncRes.ok) {
             telegramRefreshed = true;
-            telegramRefreshNote = `Refreshed ${syncRes.pinnedFetched} pinned message(s) across ${syncRes.chatsRefreshed} group(s)`;
-            snapshots = getPinnedSnapshots();
+            for (const m of syncRes.messages) {
+              auditOnlySnapshots.set(`${m.chatId}:${m.messageId}`, m);
+            }
+            telegramRefreshNote = `Read ${syncRes.pinnedFetched} pinned message(s) from Telegram across ${syncRes.chatsRefreshed} group(s) (isolated from Pinned Tracker)`;
+            snapshots = getMergedAuditSnapshots();
             groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
             const targetIds = new Set(targetGroups.map((g) => g.chatId));
             targetGroups = groups.filter((g) => targetIds.has(g.chatId));
           } else {
-            telegramRefreshNote = syncRes.error || 'Telegram offline — used cached Pinned Tracker data';
+            telegramRefreshNote = syncRes.error || 'Telegram offline — used cached snapshots';
           }
         } catch (err: any) {
-          telegramRefreshNote = err?.message || 'Telegram refresh skipped — used cached Pinned Tracker data';
+          telegramRefreshNote = err?.message || 'Telegram refresh skipped — used cached snapshots';
         }
       }
 
@@ -1509,7 +1527,7 @@ export function registerLoadAudit(app: Express): void {
       }
 
       const { knownUnits, driverByUnit } = await getFleetLookup();
-      const snapshots = getPinnedSnapshots();
+      const snapshots = getMergedAuditSnapshots();
       const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
 
       let targetGroups: TruckGroupInfo[] = groups;

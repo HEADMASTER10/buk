@@ -13,6 +13,7 @@ import {
   type ExtractedLoad,
 } from './loadAudit.js';
 import { readXlsxSheets, type OffdayIncident } from './offdays.js';
+import { getPinnedState, initPinnedStore, markChatSeeded, upsertPinnedMessage, type PinnedBackend } from './pinned.js';
 
 function makeSnap(messageId: number, text: string) {
   return {
@@ -280,5 +281,69 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
     assert.equal(sheets[0].rows[1].cells.D, '6596682');
     assert.equal(sheets[1].rows[1].cells.I, '17');
     assert.equal(sheets[1].rows[1].cells.J, 'FLAGGED');
+  });
+});
+
+describe('Pinned Tracker — Isolation & Backfill Alert Guard', () => {
+  it('purges historical backfill new_pin alerts on startup while preserving recent new_pin and edit alerts', async () => {
+    const saved: Record<string, unknown[][]> = {};
+    const mockBe: PinnedBackend = {
+      async read() {
+        return [];
+      },
+      async readMany() {
+        return {
+          pinned_snapshots: [],
+          pinned_events: [
+            // Historical backfill alert: message from 10 days ago detected today -> MUST BE PURGED
+            ['old-backfill', 'new_pin', '-1001', 'TR 102', 'Disp', 10, '', '2026-12-10T10:00:00.000Z', '2026-12-25T18:00:00.000Z', 'New pinned message', 'Old load', '[]', false],
+            // Real recent new_pin: pinned 5 min before detection -> MUST BE KEPT
+            ['real-new', 'new_pin', '-1001', 'TR 102', 'Disp', 50, '', '2026-12-25T17:55:00.000Z', '2026-12-25T18:00:00.000Z', 'New pinned message', 'Fresh load', '[]', false],
+            // Real edit on an old message -> MUST BE KEPT
+            ['real-edit', 'edit', '-1001', 'TR 102', 'Disp', 10, '', '2026-12-25T17:50:00.000Z', '2026-12-25T18:00:00.000Z', '1 added', '', '[]', false],
+          ],
+          pinned_state: [['seeded_chat', '-1001']],
+        };
+      },
+      async replace(tab, rows) {
+        saved[tab] = rows;
+      },
+    };
+
+    await initPinnedStore(mockBe);
+    const st = getPinnedState();
+    assert.deepEqual(
+      st.edits.map((e) => e.id).sort(),
+      ['real-edit', 'real-new']
+    );
+    assert.equal(saved.pinned_events?.length, 2);
+
+    // Periodic scan seeing an old historical message (5 days old) on a seeded chat MUST NOT emit an alert
+    markChatSeeded('-1001');
+    const fiveDaysAgoSec = Math.floor((Date.now() - 5 * 86_400_000) / 1000);
+    const evtOld = upsertPinnedMessage({
+      chatId: '-1001',
+      chatTitle: 'TR 102',
+      messageId: 9,
+      text: 'Old historical load from 5 days ago',
+      editDate: 0,
+      msgDate: fiveDaysAgoSec,
+      messageUrl: null,
+    });
+    assert.equal(evtOld, null);
+
+    // Recent real pin (2 minutes ago) MUST still emit an alert
+    const twoMinAgoSec = Math.floor((Date.now() - 120_000) / 1000);
+    const evtFresh = upsertPinnedMessage({
+      chatId: '-1001',
+      chatTitle: 'TR 102',
+      messageId: 51,
+      text: 'Brand new load just pinned',
+      editDate: 0,
+      msgDate: twoMinAgoSec,
+      messageUrl: null,
+    });
+    assert.ok(evtFresh);
+    assert.equal(evtFresh.kind, 'new_pin');
   });
 });

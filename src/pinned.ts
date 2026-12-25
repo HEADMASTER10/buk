@@ -303,6 +303,23 @@ export async function initPinnedStore(be?: PinnedBackend): Promise<void> {
   store = parseRows(rows);
   loaded = true;
 
+  // One-time self-heal: remove historical backfill `new_pin` alerts where a message older than 24h
+  // was mistakenly emitted as a "New pinned message" (keeps all real new pins and all edit alerts).
+  const beforeEdits = store.edits.length;
+  store.edits = store.edits.filter((e) => {
+    if (e.kind !== 'new_pin') return true;
+    const edMs = Date.parse(e.editedAt);
+    const detMs = Date.parse(e.detectedAt);
+    if (!Number.isFinite(edMs) || !Number.isFinite(detMs)) return true;
+    return detMs - edMs <= 24 * 3600_000;
+  });
+  const purged = beforeEdits - store.edits.length;
+  if (purged > 0) {
+    console.log(`[PinnedTracker] Purged ${purged} historical backfill new-pin alert(s) from pinned_events.`);
+    scheduleFlush(0);
+    await flushPinnedStore();
+  }
+
   const sheetEmpty = !Object.keys(store.snapshots).length && !store.edits.length && !Object.keys(store.seededChats).length;
   if (sheetEmpty) {
     const legacy = readLegacyFile();
@@ -455,6 +472,12 @@ export function upsertPinnedMessage(params: {
           : params.msgDate && params.msgDate > 0
           ? new Date(params.msgDate * 1000).toISOString()
           : now;
+      // Never alert on old historical pinned messages discovered during a scan (only real-time pins or recent <=24h pins)
+      const ageMs = Date.parse(now) - Date.parse(pinnedAt);
+      if (!params.allowNewPinEvent && Number.isFinite(ageMs) && ageMs > 24 * 3600_000) {
+        saveStore();
+        return null;
+      }
       const event: PinnedEditEvent = {
         id: randomUUID(),
         kind: 'new_pin',

@@ -435,7 +435,7 @@ export async function scanPinnedMessages(): Promise<{
       try {
         const pinnedMsgs: any = await tgClient.getMessages(d.entity, {
           filter: new Api.InputMessagesFilterPinned(),
-          limit: 50,
+          limit: 20,
         });
         for (const msg of pinnedMsgs ?? []) {
           if (!msg || !msg.id) continue;
@@ -473,16 +473,38 @@ export async function scanPinnedMessages(): Promise<{
 }
 
 /**
- * Fetches deeper pinned-message history from Telegram for specific chat IDs (or all known groups)
- * and updates the pinned tracker snapshots. Gracefully returns ok:false if Telegram is disconnected.
+ * Read-only pinned-message fetch for AI Load Audit.
+ * Completely isolated from Pinned Tracker: NEVER writes to pinned_snapshots, pinned_events,
+ * or triggers any Pinned Tracker alerts.
  */
-export async function syncChatPinnedHistory(
+export async function fetchAuditPinnedMessages(
   chatIds?: string[],
   opts?: { limit?: number }
-): Promise<{ ok: boolean; chatsRefreshed: number; pinnedFetched: number; error?: string }> {
+): Promise<{
+  ok: boolean;
+  chatsRefreshed: number;
+  pinnedFetched: number;
+  messages: Array<{
+    chatId: string;
+    chatTitle: string;
+    messageId: number;
+    text: string;
+    editDate: number;
+    senderName?: string;
+    messageUrl: string | null;
+    lastScannedAt: string;
+  }>;
+  error?: string;
+}> {
   const connected = await ensureTelegramConnected();
   if (!connected || !tgClient) {
-    return { ok: false, chatsRefreshed: 0, pinnedFetched: 0, error: lastTelegramError || 'Telegram not connected' };
+    return {
+      ok: false,
+      chatsRefreshed: 0,
+      pinnedFetched: 0,
+      messages: [],
+      error: lastTelegramError || 'Telegram not connected',
+    };
   }
 
   const limit = Math.max(20, Math.min(200, Number(opts?.limit) || 100));
@@ -495,13 +517,30 @@ export async function syncChatPinnedHistory(
         }
       }
     } catch (err: any) {
-      return { ok: false, chatsRefreshed: 0, pinnedFetched: 0, error: err?.message || String(err) };
+      return {
+        ok: false,
+        chatsRefreshed: 0,
+        pinnedFetched: 0,
+        messages: [],
+        error: err?.message || String(err),
+      };
     }
   }
 
   const targetIds = chatIds?.length ? chatIds : [...allGroupDialogs.keys()];
+  const nowIso = new Date().toISOString();
   let chatsRefreshed = 0;
   let pinnedFetched = 0;
+  const messages: Array<{
+    chatId: string;
+    chatTitle: string;
+    messageId: number;
+    text: string;
+    editDate: number;
+    senderName?: string;
+    messageUrl: string | null;
+    lastScannedAt: string;
+  }> = [];
 
   for (const chatId of targetIds) {
     const meta = allGroupDialogs.get(chatId);
@@ -523,16 +562,14 @@ export async function syncChatPinnedHistory(
           const text = String(msg.message ?? msg.text ?? '').trim();
           if (!text) continue;
           pinnedFetched++;
-          const senderName = await resolveSenderName(msg, meta.title);
-          upsertPinnedMessage({
+          messages.push({
             chatId,
             chatTitle: meta.title,
             messageId: msg.id,
             text,
             editDate: Number(msg.editDate ?? 0),
-            msgDate: Number(msg.date ?? 0),
-            senderName,
             messageUrl: buildTelegramMessageUrl(meta.entity, chatId, msg.id),
+            lastScannedAt: nowIso,
           });
         }
         fetchedForChat += batch.length;
@@ -540,16 +577,14 @@ export async function syncChatPinnedHistory(
         offsetId = batch[batch.length - 1].id;
         await new Promise((r) => setTimeout(r, 250));
       }
-      markChatSeeded(chatId);
       chatsRefreshed++;
       if (targetIds.length > 1) await new Promise((r) => setTimeout(r, 200));
     } catch (chatErr) {
-      console.warn(`[LoadAudit] Could not refresh pinned messages for "${meta.title}":`, (chatErr as any)?.message || chatErr);
+      console.warn(`[LoadAudit] Could not read pinned messages for "${meta.title}":`, (chatErr as any)?.message || chatErr);
     }
   }
 
-  if (chatsRefreshed > 0) setLastPinnedScanAt();
-  return { ok: true, chatsRefreshed, pinnedFetched };
+  return { ok: true, chatsRefreshed, pinnedFetched, messages };
 }
 
 export function getTelegramStatus() {
