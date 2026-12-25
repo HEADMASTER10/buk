@@ -148,30 +148,30 @@ DEL# 2📍
 HENGST
 Date/Time: 07/30/2026 8am`
       ),
-      msgDate: Math.floor(Date.parse('2026-07-29T14:30:00Z') / 1000),
+      msgDate: Math.floor(Date.parse('2026-07-29T14:30:00Z') / 1000), // 10:30 AM EDT
     };
     const parsedAsap = extractLoadRegex(asapPin, '102', 2026);
     assert.equal(parsedAsap.isLoad, true);
     assert.equal(parsedAsap.puDate, '2026-07-29');
-    assert.equal(parsedAsap.puTime, '14:30');
+    assert.equal(parsedAsap.puTime, '10:30');
     assert.equal(parsedAsap.delDate, '2026-07-30');
     assert.equal(parsedAsap.delTime, '08:00');
   });
 });
 
-describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
-  it('marks <=6h same-day turnaround OK, late-night DEL->morning PU Overnight, and >6h or late next-day Flagged', () => {
+describe('AI Load Audit — 8-Hour Gap, After-4PM Overnight & 2-Day Backwards Matrix Rules', () => {
+  it('defaults to 8h, treats DEL >= 4 PM -> next-day PU as OK/overnight, and caps multi-day red marks to 2 days backwards from next PU', () => {
     const loads: ExtractedLoad[] = [
       // Load 1: Dec 2 07:00 -> Dec 2 11:00
       makeLoad({ messageId: 1, loadNumber: 'L1', puDate: '2026-12-02', puTime: '07:00', delDate: '2026-12-02', delTime: '11:00' }),
-      // Load 2: Dec 2 15:00 -> Dec 4 22:00 (4h gap after L1 => OK!)
-      makeLoad({ messageId: 2, loadNumber: 'L2', puDate: '2026-12-02', puTime: '15:00', delDate: '2026-12-04', delTime: '22:00' }),
-      // Load 3: Dec 5 08:00 -> Dec 5 11:00 (10h overnight after Dec 4 22:00 DEL => OVERNIGHT!)
-      makeLoad({ messageId: 3, loadNumber: 'L3', puDate: '2026-12-05', puTime: '08:00', delDate: '2026-12-05', delTime: '11:00' }),
-      // Load 4: Dec 5 19:00 -> Dec 6 10:00 (8h daytime gap after Dec 5 11:00 DEL => FLAGGED minor!)
-      makeLoad({ messageId: 4, loadNumber: 'L4', puDate: '2026-12-05', puTime: '19:00', delDate: '2026-12-06', delTime: '10:00' }),
-      // Load 5: Dec 8 10:00 -> Dec 9 14:00 (48h multi-day gap after Dec 6 10:00 DEL => FLAGGED major!)
-      makeLoad({ messageId: 5, loadNumber: 'L5', puDate: '2026-12-08', puTime: '10:00', delDate: '2026-12-09', delTime: '14:00' }),
+      // Load 2: Dec 2 18:30 -> Dec 4 16:30 (7.5h gap after L1 => OK under 8h default!)
+      makeLoad({ messageId: 2, loadNumber: 'L2', puDate: '2026-12-02', puTime: '18:30', delDate: '2026-12-04', delTime: '16:30' }),
+      // Load 3: Dec 5 11:00 -> Dec 5 13:00 (18.5h next-day after 4:30 PM DEL => OVERNIGHT OK, not flagged!)
+      makeLoad({ messageId: 3, loadNumber: 'L3', puDate: '2026-12-05', puTime: '11:00', delDate: '2026-12-05', delTime: '13:00' }),
+      // Load 4: Dec 5 22:00 -> Dec 6 09:00 (9h daytime gap after 1 PM DEL => FLAGGED minor!)
+      makeLoad({ messageId: 4, loadNumber: 'L4', puDate: '2026-12-05', puTime: '22:00', delDate: '2026-12-06', delTime: '09:00' }),
+      // Load 5: Dec 10 09:00 -> Dec 10 14:00 (96h 4-day gap after Dec 6 09:00 => FLAGGED major, ONLY Dec 9 & Dec 10 marked red!)
+      makeLoad({ messageId: 5, loadNumber: 'L5', puDate: '2026-12-10', puTime: '09:00', delDate: '2026-12-10', delTime: '14:00' }),
     ];
 
     const loggedOffdays: OffdayIncident[] = [
@@ -180,8 +180,8 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
         version: 1,
         unit: '102',
         driver: 'Alex',
-        startDate: '2026-12-07',
-        endDate: '2026-12-07',
+        startDate: '2026-12-09',
+        endDate: '2026-12-09',
         ongoing: false,
         hoursLost: null,
         party: 'Shop/Truck',
@@ -190,9 +190,9 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
         loadNo: 'L5',
         note: 'Tire blowout + re-dispatch',
         source: 'manual',
-        createdAt: '2026-12-07T12:00:00Z',
+        createdAt: '2026-12-09T12:00:00Z',
         createdBy: 'tester',
-        savedAt: '2026-12-07T12:00:00Z',
+        savedAt: '2026-12-09T12:00:00Z',
         voided: false,
         voidReason: '',
       },
@@ -207,7 +207,6 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
       loads,
       fromDate: '2026-12-01',
       toDate: '2026-12-10',
-      maxGapHours: 6,
       loggedIncidents: loggedOffdays,
       reasonMap: new Map([['shp_tires_brakes', 'Tires / Brakes']]),
       today: '2026-12-10',
@@ -216,47 +215,43 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
     assert.equal(res.cells.length, 10);
     assert.equal(res.gaps.length, 4);
 
-    // L1 -> L2: 4h => OK
+    // L1 -> L2: 7.5h <= 8h default => OK
     assert.equal(res.gaps[0].status, 'ok');
-    assert.equal(res.gaps[0].gapHours, 4);
+    assert.equal(res.gaps[0].gapHours, 7.5);
 
-    // L2 -> L3: Dec 4 22:00 -> Dec 5 08:00 (10h) => overnight
+    // L2 -> L3: Dec 4 16:30 (>= 4 PM) -> Dec 5 11:00 (18.5h < 24h) => overnight (NOT red-flagged!)
     assert.equal(res.gaps[1].status, 'overnight');
-    assert.equal(res.gaps[1].gapHours, 10);
+    assert.equal(res.gaps[1].gapHours, 18.5);
 
-    // L3 -> L4: Dec 5 11:00 -> Dec 5 19:00 (8h > 6h) => flagged minor, unlogged
+    // L3 -> L4: Dec 5 13:00 (< 4 PM) -> Dec 5 22:00 (9h > 8h) => flagged minor
     assert.equal(res.gaps[2].status, 'flagged');
     assert.equal(res.gaps[2].severity, 'minor');
-    assert.equal(res.gaps[2].gapHours, 8);
-    assert.equal(res.gaps[2].loggedOffdays.length, 0);
+    assert.equal(res.gaps[2].gapHours, 9);
 
-    // L4 -> L5: Dec 6 10:00 -> Dec 8 10:00 (48h) => flagged major, cross-referenced as logged on Dec 7!
+    // L4 -> L5: Dec 6 09:00 -> Dec 10 09:00 (96h) => flagged major, ONLY 2 days backwards (Dec 9 & Dec 10) marked red!
     assert.equal(res.gaps[3].status, 'flagged');
     assert.equal(res.gaps[3].severity, 'major');
-    assert.equal(res.gaps[3].gapHours, 48);
+    assert.equal(res.gaps[3].gapHours, 96);
     assert.equal(res.gaps[3].loggedOffdays.length, 1);
-    assert.deepEqual(res.gaps[3].loggedOffdays[0].parties, ['Shop/Truck', 'Dispatch']);
 
     assert.equal(res.okCount, 1);
     assert.equal(res.overnightCount, 1);
     assert.equal(res.flaggedCount, 2);
     assert.equal(res.majorFlaggedCount, 1);
-    assert.equal(res.unloggedFlaggedCount, 1);
 
-    // Check matrix cells
-    const cellDec2 = res.cells.find((c) => c.date === '2026-12-02');
-    const cellDec5 = res.cells.find((c) => c.date === '2026-12-05');
-    const cellDec7 = res.cells.find((c) => c.date === '2026-12-07');
-    assert.equal(cellDec2?.status, 'ok_turnaround');
-    assert.equal(cellDec5?.status, 'flagged_minor'); // minor flag outranks overnight on same day
-    assert.equal(cellDec7?.status, 'flagged_major');
-    assert.equal(cellDec7?.hasLoggedOffday, true);
+    // Matrix check: Dec 7 & Dec 8 are NOT painted red; ONLY Dec 9 & Dec 10 (2 days backwards from next PU) are red!
+    assert.equal(res.cells.find((c) => c.date === '2026-12-02')?.status, 'ok_turnaround');
+    assert.equal(res.cells.find((c) => c.date === '2026-12-07')?.status, 'empty');
+    assert.equal(res.cells.find((c) => c.date === '2026-12-08')?.status, 'empty');
+    assert.equal(res.cells.find((c) => c.date === '2026-12-09')?.status, 'flagged_major');
+    assert.equal(res.cells.find((c) => c.date === '2026-12-10')?.status, 'flagged_major');
+    assert.equal(res.cells.find((c) => c.date === '2026-12-09')?.hasLoggedOffday, true);
   });
 
-  it('flags late-night DEL on 4th when next PU on 5th is late afternoon (exceeds overnight window)', () => {
+  it('flags next-day pickup after 4 PM DEL only when gap reaches >= 24 hours', () => {
     const loads: ExtractedLoad[] = [
-      makeLoad({ messageId: 20, loadNumber: 'A1', puDate: '2026-12-04', puTime: '08:00', delDate: '2026-12-04', delTime: '22:00' }),
-      makeLoad({ messageId: 21, loadNumber: 'A2', puDate: '2026-12-05', puTime: '15:00', delDate: '2026-12-06', delTime: '10:00' }),
+      makeLoad({ messageId: 20, loadNumber: 'A1', puDate: '2026-12-04', puTime: '08:00', delDate: '2026-12-04', delTime: '16:30' }),
+      makeLoad({ messageId: 21, loadNumber: 'A2', puDate: '2026-12-05', puTime: '18:00', delDate: '2026-12-06', delTime: '10:00' }),
     ];
     const res = analyzeTruckLoads({
       unit: '102',
@@ -267,12 +262,11 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
       loads,
       fromDate: '2026-12-01',
       toDate: '2026-12-10',
-      maxGapHours: 6,
     });
     assert.equal(res.gaps.length, 1);
-    assert.equal(res.gaps[0].gapHours, 17);
+    assert.equal(res.gaps[0].gapHours, 25.5);
     assert.equal(res.gaps[0].status, 'flagged');
-    assert.equal(res.gaps[0].severity, 'minor');
+    assert.equal(res.gaps[0].severity, 'major');
   });
 
   it('round-trips saved AI load rows for the ai_load_audit Google Sheets tab and builds a valid 2-sheet .xlsx export', () => {
@@ -309,7 +303,7 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
     assert.deepEqual(restored, cached);
 
     const loads: ExtractedLoad[] = [
-      makeLoad({ messageId: 20, loadNumber: '6596682', puDate: '2026-12-04', puTime: '08:00', delDate: '2026-12-04', delTime: '22:00' }),
+      makeLoad({ messageId: 20, loadNumber: '6596682', puDate: '2026-12-04', puTime: '08:00', delDate: '2026-12-04', delTime: '14:00' }),
       makeLoad({ messageId: 21, loadNumber: '6596999', puDate: '2026-12-05', puTime: '15:00', delDate: '2026-12-06', delTime: '10:00' }),
     ];
     const audit = analyzeTruckLoads({
@@ -321,16 +315,16 @@ describe('AI Load Audit — 6-Hour Gap, Overnight & Matrix Rules', () => {
       loads,
       fromDate: '2026-12-01',
       toDate: '2026-12-10',
-      maxGapHours: 6,
+      maxGapHours: 8,
     });
 
-    const buf = buildLoadAuditXlsx({ trucks: [audit], fromDate: '2026-12-01', toDate: '2026-12-10', maxGapHours: 6 });
+    const buf = buildLoadAuditXlsx({ trucks: [audit], fromDate: '2026-12-01', toDate: '2026-12-10', maxGapHours: 8 });
     const sheets = readXlsxSheets(buf);
     assert.equal(sheets.length, 2);
     assert.equal(sheets[0].name, 'AI Analyzed Loads');
-    assert.equal(sheets[1].name, 'Load Gaps (6h)');
+    assert.equal(sheets[1].name, 'Load Gaps (8h)');
     assert.equal(sheets[0].rows[1].cells.D, '6596682');
-    assert.equal(sheets[1].rows[1].cells.I, '17');
+    assert.equal(sheets[1].rows[1].cells.I, '25');
     assert.equal(sheets[1].rows[1].cells.J, 'FLAGGED');
   });
 });

@@ -87,7 +87,7 @@
       chatId: '',
       fromDate: '',
       toDate: '',
-      maxGapHours: 6,
+      maxGapHours: 8,
       refreshTelegram: false,
       running: false,
       error: '',
@@ -4917,13 +4917,17 @@
     return time ? `${fmtDateShort(date)} ${time}` : `${fmtDateShort(date)} (no time)`;
   }
 
-  const AI_PREFS_KEY = 'od_ai_audit_prefs_v1';
+  const AI_PREFS_KEY = 'od_ai_audit_prefs_v2';
 
   function loadAiAuditPrefs() {
     try {
       const raw = localStorage.getItem(AI_PREFS_KEY);
-      if (!raw) return null;
-      return JSON.parse(raw);
+      if (raw) return JSON.parse(raw);
+      // Migrate v1 prefs while upgrading default maxGapHours from 6 -> 8
+      const v1 = localStorage.getItem('od_ai_audit_prefs_v1');
+      if (!v1) return null;
+      const parsed = JSON.parse(v1);
+      return { ...parsed, maxGapHours: parsed.maxGapHours === 6 ? 8 : parsed.maxGapHours || 8 };
     } catch {
       return null;
     }
@@ -4965,7 +4969,7 @@
       scope: useScope,
       fromDate: ai.fromDate,
       toDate: ai.toDate,
-      maxGapHours: String(ai.maxGapHours || 6),
+      maxGapHours: String(ai.maxGapHours || 8),
     });
     if (useScope === 'single') {
       if (useUnit) qs.set('unit', useUnit);
@@ -5229,9 +5233,9 @@
           <span class="od-kpi-meaning">Flagged gaps not yet logged in Off Days</span>
         </div>
         <div class="od-kpi">
-          <span class="od-kpi-lbl">Overnight (Check Appt)</span>
+          <span class="od-kpi-lbl">After 4 PM DEL (OK)</span>
           <span class="od-kpi-val" style="color:var(--warn)">${res.summary.overnightTransitions}</span>
-          <span class="od-kpi-meaning">Late-evening DEL → next-morning PU</span>
+          <span class="od-kpi-meaning">DEL ≥ 4:00 PM → next-day PU (not flagged)</span>
         </div>
         <div class="od-kpi">
           <span class="od-kpi-lbl">On-Time (≤${res.maxGapHours}h)</span>
@@ -5270,7 +5274,7 @@
         <div class="od-hm-legend">
           <span><span class="od-ai-swatch on_load"></span>On load (PU→DEL)</span>
           <span><span class="od-ai-swatch ok_turnaround"></span>Turnaround ≤${res.maxGapHours}h</span>
-          <span><span class="od-ai-swatch overnight"></span>Overnight (check appt)</span>
+          <span><span class="od-ai-swatch overnight"></span>After 4 PM DEL (next-day OK)</span>
           <span><span class="od-ai-swatch flagged_minor"></span>Late gap (&gt;${res.maxGapHours}h)</span>
           <span><span class="od-ai-swatch flagged_major"></span>Major gap (≥24h)</span>
           <span><span class="od-ai-swatch logged_dot">✓</span>Already in Off Days</span>

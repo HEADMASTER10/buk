@@ -187,6 +187,64 @@ function fmtGapDuration(hours: number, timeKnown: boolean): string {
   return `${h}h`;
 }
 
+export const DEFAULT_MAX_GAP_HOURS = 8;
+export const LATE_DELIVERY_CUTOFF_HOUR = 16; // 4:00 PM — deliveries at/after 4 PM with next-day PU are treated as OK/overnight
+
+export function unixSecToETDateTime(sec: number | undefined): { date: string; time: string } | null {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return null;
+  const d = new Date(sec * 1000);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  const date = `${get('year')}-${get('month')}-${get('day')}`;
+  const time = `${get('hour')}:${get('minute')}`;
+  return isYmd(date) ? { date, time } : null;
+}
+
+export function hasAsapPickupInText(text: string): boolean {
+  if (!text) return false;
+  // Slice between the PICK UP section header and the DELIVERY section header (ignoring header lines like "Delivery Ref#")
+  const puStart = text.search(/(?:^|\n)\s*(?:📍\s*)?(?:pick\s*up|pu\s*#?\s*\d)/i);
+  const fromPu = puStart >= 0 ? text.slice(puStart) : text;
+  const delSplit = fromPu.search(
+    /(?:^|\n)\s*(?:🏁\s*)?(?:del(?:ivery)?(?:\s*#?\s*\d)?\b|d\/l\b|receiver\b|consignee\b)/i
+  );
+  const puSection = delSplit > 0 ? fromPu.slice(0, delSplit) : fromPu;
+  return /\b(?:asap|ready(?:\s+now)?|available\s+now|pick\s*up\s+now)\b/i.test(puSection);
+}
+
+/**
+ * If a pinned load has "ASAP" / "Ready" / "Ready now" pickup (so puTime is missing),
+ * resolves the pickup date & time from the Telegram message's post timestamp in US Eastern Time.
+ */
+export function applyAsapPickupFromPostDate(
+  load: ExtractedLoad,
+  msgDateSec?: number
+): ExtractedLoad {
+  if (!load.isLoad || load.puTime) return load;
+  if (!hasAsapPickupInText(load.rawText)) return load;
+  const postET = unixSecToETDateTime(msgDateSec || load.editDate);
+  if (!postET) return load;
+  if (load.delDate && postET.date > load.delDate) return load;
+  const nextPuDate = !load.puDate || load.puDate === load.delDate || load.puDate > postET.date ? postET.date : load.puDate;
+  const nextPuTime = postET.time;
+  const noteExtra = load.statusNote.toLowerCase().includes('asap') ? '' : 'PU ASAP (from post time)';
+  return {
+    ...load,
+    puDate: nextPuDate,
+    puTime: nextPuTime,
+    puDateTime: `${nextPuDate}T${nextPuTime}`,
+    statusNote: [load.statusNote, noteExtra].filter(Boolean).join(' · '),
+  };
+}
+
 function toUtcMs(ymd: string, hhmm: string): number {
   const [h, m] = hhmm.split(':').map(Number);
   return Date.parse(`${ymd}T00:00:00Z`) + (h * 60 + m) * 60_000;
@@ -401,10 +459,10 @@ export function extractLoadRegex(
   hintYear?: number
 ): ExtractedLoad {
   const postTs = snap.msgDate && snap.msgDate > 0 ? snap.msgDate : snap.editDate > 0 ? snap.editDate : 0;
-  const postIso = postTs > 0 ? new Date(postTs * 1000).toISOString() : '';
+  const postET = unixSecToETDateTime(postTs);
   const year =
     hintYear ||
-    (postTs > 0 ? new Date(postTs * 1000).getUTCFullYear() : 0) ||
+    (postET ? Number(postET.date.slice(0, 4)) : 0) ||
     (snap.lastScannedAt && /^\d{4}/.test(snap.lastScannedAt) ? Number(snap.lastScannedAt.slice(0, 4)) : 0) ||
     Number(todayET().slice(0, 4));
 
@@ -461,12 +519,12 @@ export function extractLoadRegex(
       continue;
     }
 
-    // Inside a PU or DEL section: capture Date/Time line (including "ASAP" -> posted date/time)
+    // Inside a PU or DEL section: capture Date/Time line (including "ASAP" / "Ready" / "Ready now" -> ET post date/time)
     if (activeSection !== 'none') {
-      if (/\b(?:date\/time|date|time|appt|appointment)\b/i.test(ln) || /\b\d{1,3}\/\d{1,2}\/\d{2,4}\b/.test(ln)) {
+      if (/\b(?:date\/time|date|time|appt|appointment|asap|ready)\b/i.test(ln) || /\b\d{1,3}\/\d{1,2}\/\d{2,4}\b/.test(ln)) {
         let res = extractDateTimeFromSegment(ln, year);
-        if (!res.date && /\basap\b/i.test(ln) && postIso) {
-          res = { date: postIso.slice(0, 10), time: postIso.slice(11, 16) };
+        if (/\b(?:asap|ready(?:\s+now)?|available\s+now)\b/i.test(ln) && postET) {
+          res = { date: res.date || postET.date, time: res.time || postET.time };
         }
         if (res.date) {
           if (activeSection === 'pu') puCandidates.push({ ...res, line: ln });
@@ -719,11 +777,12 @@ async function extractBatchWithGroq(
 
   const payload = items.map((it, idx) => {
     const ts = it.snap.msgDate && it.snap.msgDate > 0 ? it.snap.msgDate : it.snap.editDate > 0 ? it.snap.editDate : 0;
-    const postedAt = ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 16).replace('T', ' ') : '';
+    const postET = unixSecToETDateTime(ts);
+    const postedAtET = postET ? `${postET.date} ${postET.time}` : '';
     return {
       idx,
       hintYear: it.hintYear,
-      postedAt,
+      postedAtET,
       text: it.snap.text.slice(0, 1800),
     };
   });
@@ -737,8 +796,8 @@ Rules:
    - "broker": broker/customer name (string, "" if none)
    - "origin": pickup city/state (string, "" if none)
    - "destination": final delivery city/state (string, "" if none)
-   - "puDate": FIRST pickup date in "YYYY-MM-DD" (use hintYear if year is omitted; fix obvious typos like "077/25/2026" -> "2026-07-25"; if PU Date/Time says "ASAP", use the message's postedAt date), or null
-   - "puTime": FIRST pickup appointment time in 24-hour "HH:mm" (e.g. "08:00", "14:30", "22:00"; if PU says "ASAP", use postedAt time), or null if no time is stated. If a window like "08:00-14:00" or "FCFS 8am-4pm", use the start time ("08:00") and note the window in statusNote.
+   - "puDate": FIRST pickup date in "YYYY-MM-DD" (use hintYear if year is omitted; fix obvious typos like "077/25/2026" -> "2026-07-25"; if PU TIME says "ASAP", "Ready", or "Ready now", use postedAtET date), or null
+   - "puTime": FIRST pickup appointment time in 24-hour "HH:mm" (e.g. "08:00", "14:30", "22:00"; if PU says "ASAP", "Ready", or "Ready now", use postedAtET time), or null if no time is stated. If a window like "08:00-14:00" or "FCFS 8am-4pm", use the start time ("08:00") and note the window in statusNote.
    - "delDate": FINAL delivery date in "YYYY-MM-DD" (if multi-stop, use the LAST delivery stop), or null
    - "delTime": FINAL delivery appointment time in 24-hour "HH:mm" (e.g. "22:00", "16:30"), or null if no time is stated. If a delivery window like "08:00-14:00" or "FCFS 08:00 A.M. - 14:00 P.M.", use the end time ("14:00") so we know when delivery finishes, and note the window in statusNote.
    - If the message shows a rescheduled / updated / actual PU or DEL date/time, prefer the UPDATED/ACTUAL date & time and mention it in statusNote.
@@ -849,17 +908,21 @@ export async function extractLoadsForSnapshots(
     const cached = !opts?.forceReextract ? loadCache.get(cacheKey) : undefined;
     if (cached) {
       cacheHits++;
-      results.push({
-        chatId: snap.chatId,
-        chatTitle: snap.chatTitle,
-        unit,
-        messageId: snap.messageId,
-        messageUrl: snap.messageUrl,
-        editDate: snap.editDate,
-        lastScannedAt: snap.lastScannedAt,
-        rawText: snap.text,
-        ...cached.data,
-      });
+      const restored = applyAsapPickupFromPostDate(
+        {
+          chatId: snap.chatId,
+          chatTitle: snap.chatTitle,
+          unit,
+          messageId: snap.messageId,
+          messageUrl: snap.messageUrl,
+          editDate: snap.editDate,
+          lastScannedAt: snap.lastScannedAt,
+          rawText: snap.text,
+          ...cached.data,
+        },
+        snap.msgDate
+      );
+      results.push(restored);
       continue;
     }
     const y =
@@ -889,7 +952,8 @@ export async function extractLoadsForSnapshots(
     }
     const nowIso = new Date().toISOString();
     slice.forEach((item, idx) => {
-      const extracted = groqMap.get(idx) ?? extractLoadRegex(item.snap, item.unit, item.hintYear);
+      const rawExtracted = groqMap.get(idx) ?? extractLoadRegex(item.snap, item.unit, item.hintYear);
+      const extracted = applyAsapPickupFromPostDate(rawExtracted, item.snap.msgDate);
       results.push(extracted);
       loadCache.set(item.cacheKey, {
         cacheKey: item.cacheKey,
@@ -1044,7 +1108,7 @@ export function analyzeTruckLoads(params: {
   today?: string;
 }): TruckAuditResult {
   const { unit, driver, chatId, chatTitle, pinnedTotal, fromDate, toDate } = params;
-  const maxGapHours = Math.max(1, Math.min(72, Number(params.maxGapHours) || 6));
+  const maxGapHours = Math.max(1, Math.min(72, Number(params.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
   const today = params.today || todayET();
   const reasonMap = params.reasonMap ?? new Map<string, string>();
   const unitOffdays = (params.loggedIncidents ?? []).filter((e) => !e.voided && e.unit === unit);
@@ -1153,14 +1217,13 @@ export function analyzeTruckLoads(params: {
       } else if (
         dayDiff === 1 &&
         delHour !== null &&
-        delHour >= 18 &&
-        puHour !== null &&
-        puHour <= 10 &&
-        gapHours <= 15
+        delHour >= LATE_DELIVERY_CUTOFF_HOUR &&
+        gapHours < 24
       ) {
+        // Delivered at/after 4:00 PM -> next-day booking is normal/okay (NOT a red flag)
         status = 'overnight';
         severity = 'overnight';
-        explanation = `Overnight ${fmtGapDuration(gapHours, true)} (DEL ${prevLabel} → PU ${nextLabel}) — late delivery to next-morning pickup; verify appointment time`;
+        explanation = `Next-day after 4 PM DEL (${fmtGapDuration(gapHours, true)}: DEL ${prevLabel} → PU ${nextLabel}) — normal overnight booking`;
       } else {
         status = 'flagged';
         severity = gapHours >= 24 ? 'major' : 'minor';
@@ -1171,6 +1234,10 @@ export function analyzeTruckLoads(params: {
         status = 'ok';
         severity = 'none';
         explanation = `Same-day turnaround on ${fmtShortDate(prevDelDate)} (exact times not in pinned messages)`;
+      } else if (dayDiff === 1 && delHour !== null && delHour >= LATE_DELIVERY_CUTOFF_HOUR) {
+        status = 'overnight';
+        severity = 'overnight';
+        explanation = `Next-day after 4 PM DEL (${prevLabel} → ${nextLabel}) — normal overnight booking`;
       } else {
         status = 'flagged';
         severity = dayDiff >= 2 ? 'major' : 'minor';
@@ -1249,14 +1316,14 @@ export function analyzeTruckLoads(params: {
     let maxGapHoursForDay: number | null = null;
 
     for (const g of gaps) {
-      // Which days should display this gap?
-      // - Same-day gap: show on that day
-      // - 1-day gap (Dec 4 -> Dec 5): show on nextPuDate (Dec 5, the delayed pickup day)
-      // - Multi-day gap (Dec 4 -> Dec 7): show on every idle day between AND nextPuDate (Dec 5, 6, 7)
+      // Which days should display this gap on the matrix?
+      // Never paint the whole road red: for multi-day gaps, mark at most 2 days backwards from nextPuDate
+      // (while showing the exact full gap duration inside the cell label & tooltip).
+      const earliestMarkDay = addDays(g.nextPuDate, -1);
       const touchesDay =
         g.prevDelDate === g.nextPuDate
           ? d === g.nextPuDate
-          : d > g.prevDelDate && d <= g.nextPuDate;
+          : d > g.prevDelDate && d <= g.nextPuDate && d >= earliestMarkDay;
       if (!touchesDay) continue;
 
       gapIds.push(g.id);
@@ -1455,7 +1522,7 @@ export function registerLoadAudit(app: Express): void {
         typeof req.query.toDate === 'string' && isYmd(req.query.toDate.trim())
           ? req.query.toDate.trim()
           : today;
-      const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || 6));
+      const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
 
       if (toDate < fromDate) {
         throw new UserError('To date cannot be before From date');
@@ -1505,17 +1572,20 @@ export function registerLoadAudit(app: Express): void {
         totalSavedItems += entry.items.length;
         const loads: ExtractedLoad[] = entry.items.map((c) => {
           const snap = snapByChatMsg.get(`${c.chatId}:${c.messageId}`);
-          return {
-            chatId: c.chatId,
-            chatTitle: snap?.chatTitle || c.chatTitle,
-            unit: c.unit,
-            messageId: c.messageId,
-            messageUrl: snap?.messageUrl ?? c.messageUrl,
-            editDate: snap?.editDate ?? 0,
-            lastScannedAt: snap?.lastScannedAt ?? c.updatedAt,
-            rawText: snap?.text ?? '(Saved in Google Sheet ai_load_audit)',
-            ...c.data,
-          };
+          return applyAsapPickupFromPostDate(
+            {
+              chatId: c.chatId,
+              chatTitle: snap?.chatTitle || c.chatTitle,
+              unit: c.unit,
+              messageId: c.messageId,
+              messageUrl: snap?.messageUrl ?? c.messageUrl,
+              editDate: snap?.editDate ?? 0,
+              lastScannedAt: snap?.lastScannedAt ?? c.updatedAt,
+              rawText: snap?.text ?? '(Saved in Google Sheet ai_load_audit)',
+              ...c.data,
+            },
+            snap?.msgDate
+          );
         });
 
         truckResults.push(
@@ -1582,7 +1652,7 @@ export function registerLoadAudit(app: Express): void {
       const scope = req.body?.scope === 'all' ? 'all' : 'single';
       const fromDate = String(req.body?.fromDate ?? '').trim();
       const toDate = String(req.body?.toDate ?? '').trim();
-      const maxGapHours = Math.max(1, Math.min(72, Number(req.body?.maxGapHours) || 6));
+      const maxGapHours = Math.max(1, Math.min(72, Number(req.body?.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
       const refreshTelegram = Boolean(req.body?.refreshTelegram);
       const forceReextract = Boolean(req.body?.forceReextract);
 
@@ -1754,7 +1824,7 @@ export function registerLoadAudit(app: Express): void {
       const scope = req.query.scope === 'all' ? 'all' : 'single';
       const fromDate = String(req.query.fromDate ?? '').trim();
       const toDate = String(req.query.toDate ?? '').trim();
-      const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || 6));
+      const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
 
       if (!isYmd(fromDate) || !isYmd(toDate) || toDate < fromDate) {
         throw new UserError('Provide valid fromDate and toDate (YYYY-MM-DD)');
