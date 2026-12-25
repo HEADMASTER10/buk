@@ -3,6 +3,7 @@ import { StringSession } from 'telegram/sessions/index.js';
 import { NewMessage } from 'telegram/events/index.js';
 import {
   buildTelegramMessageUrl,
+  getMaxPinnedMessageId,
   hasPinnedSnapshot,
   markChatSeeded,
   setLastPinnedScanAt,
@@ -433,33 +434,56 @@ export async function scanPinnedMessages(): Promise<{
       groupsScanned++;
 
       try {
-        const pinnedMsgs: any = await tgClient.getMessages(d.entity, {
-          filter: new Api.InputMessagesFilterPinned(),
-          limit: 20,
-        });
-        for (const msg of pinnedMsgs ?? []) {
-          if (!msg || !msg.id) continue;
-          const text = String(msg.message ?? msg.text ?? '').trim();
-          if (!text) continue;
-          pinnedFound++;
-          const senderName = await resolveSenderName(msg, title);
-          const evt = upsertPinnedMessage({
-            chatId,
-            chatTitle: title,
-            messageId: msg.id,
-            text,
-            editDate: Number(msg.editDate ?? 0),
-            msgDate: Number(msg.date ?? 0),
-            senderName,
-            messageUrl: buildTelegramMessageUrl(d.entity, chatId, msg.id),
-          });
-          if (evt) {
-            newEdits++;
-            console.log(`[PinnedTracker] ${evt.kind === 'new_pin' ? 'New pin' : 'Edit'} detected in "${title}" (msg #${msg.id}): ${evt.summary}`);
+        // Capture pre-scan watermark so deeper historical pins are stored in snapshots silently
+        // (visible in Active Pins & AI Load Audit) without EVER flagging them as "New pinned message" alerts.
+        const prevMaxId = getMaxPinnedMessageId(chatId);
+        const MAX_PINS_PER_CHAT = 250;
+        const PAGE_SIZE = 50;
+        let fetchedForChat = 0;
+        let offsetId = 0;
+
+        while (fetchedForChat < MAX_PINS_PER_CHAT) {
+          const reqLimit = Math.min(PAGE_SIZE, MAX_PINS_PER_CHAT - fetchedForChat);
+          const getParams: any = {
+            filter: new Api.InputMessagesFilterPinned(),
+            limit: reqLimit,
+          };
+          if (offsetId > 0) getParams.offsetId = offsetId;
+
+          const pinnedMsgs: any = await tgClient.getMessages(d.entity, getParams);
+          if (!pinnedMsgs || !pinnedMsgs.length) break;
+
+          for (const msg of pinnedMsgs) {
+            if (!msg || !msg.id) continue;
+            const text = String(msg.message ?? msg.text ?? '').trim();
+            if (!text) continue;
+            pinnedFound++;
+            const senderName = await resolveSenderName(msg, title);
+            const evt = upsertPinnedMessage({
+              chatId,
+              chatTitle: title,
+              messageId: msg.id,
+              text,
+              editDate: Number(msg.editDate ?? 0),
+              msgDate: Number(msg.date ?? 0),
+              senderName,
+              messageUrl: buildTelegramMessageUrl(d.entity, chatId, msg.id),
+              prevMaxMessageId: prevMaxId,
+            });
+            if (evt) {
+              newEdits++;
+              console.log(`[PinnedTracker] ${evt.kind === 'new_pin' ? 'New pin' : 'Edit'} detected in "${title}" (msg #${msg.id}): ${evt.summary}`);
+            }
           }
+
+          fetchedForChat += pinnedMsgs.length;
+          if (pinnedMsgs.length < reqLimit) break;
+          offsetId = pinnedMsgs[pinnedMsgs.length - 1].id;
+          await new Promise((r) => setTimeout(r, 250));
         }
+
         markChatSeeded(chatId);
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 300));
       } catch (chatErr) {
         console.warn(`[PinnedTracker] Could not read pinned messages for "${title}":`, (chatErr as any)?.message || chatErr);
       }
@@ -507,7 +531,7 @@ export async function fetchAuditPinnedMessages(
     };
   }
 
-  const limit = Math.max(20, Math.min(200, Number(opts?.limit) || 100));
+  const limit = Math.max(20, Math.min(300, Number(opts?.limit) || 250));
   if (!allGroupDialogs.size) {
     try {
       const dialogs = await tgClient.getDialogs({ limit: 200 });

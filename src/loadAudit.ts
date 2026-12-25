@@ -849,6 +849,7 @@ export async function extractLoadsForSnapshots(
   const BATCH_SIZE = 10;
 
   for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+    if (i > 0 && hasGroq) await new Promise((r) => setTimeout(r, 250));
     const slice = pending.slice(i, i + BATCH_SIZE);
     let groqMap = new Map<number, ExtractedLoad>();
     if (hasGroq) {
@@ -1402,7 +1403,7 @@ export function registerLoadAudit(app: Express): void {
           const tg = await import('./telegram.js');
           const syncRes = await tg.fetchAuditPinnedMessages(
             targetGroups.map((g) => g.chatId),
-            { limit: scope === 'single' ? 120 : 60 }
+            { limit: scope === 'single' ? 250 : 120 }
           );
           if (syncRes.ok) {
             telegramRefreshed = true;

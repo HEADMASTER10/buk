@@ -436,6 +436,14 @@ export function isChatSeeded(chatId: string): boolean {
   return Boolean(store.seededChats[chatId]);
 }
 
+export function getMaxPinnedMessageId(chatId: string): number {
+  let maxId = 0;
+  for (const s of Object.values(store.snapshots)) {
+    if (s.chatId === chatId && s.messageId > maxId) maxId = s.messageId;
+  }
+  return maxId;
+}
+
 export function upsertPinnedMessage(params: {
   chatId: string;
   chatTitle: string;
@@ -446,6 +454,7 @@ export function upsertPinnedMessage(params: {
   senderName?: string;
   messageUrl: string | null;
   allowNewPinEvent?: boolean;
+  prevMaxMessageId?: number;
 }): PinnedEditEvent | null {
   const k = keyOf(params.chatId, params.messageId);
   const now = new Date().toISOString();
@@ -453,6 +462,9 @@ export function upsertPinnedMessage(params: {
   const nextText = params.text.trim();
 
   if (!prev) {
+    const existingMaxId =
+      params.prevMaxMessageId !== undefined ? params.prevMaxMessageId : getMaxPinnedMessageId(params.chatId);
+
     store.snapshots[k] = {
       chatId: params.chatId,
       chatTitle: params.chatTitle,
@@ -472,9 +484,12 @@ export function upsertPinnedMessage(params: {
           : params.msgDate && params.msgDate > 0
           ? new Date(params.msgDate * 1000).toISOString()
           : now;
-      // Never alert on old historical pinned messages discovered during a scan (only real-time pins or recent <=24h pins)
+      // During scans (not real-time pin events), store older historical pins silently without flagging as "new pin":
+      // 1) Any messageId <= previous highest tracked messageId in this chat is an older historical backfill pin
+      // 2) Any message older than 24h is historical, not a fresh new pin
+      const isOlderBackfillId = existingMaxId > 0 && params.messageId <= existingMaxId;
       const ageMs = Date.parse(now) - Date.parse(pinnedAt);
-      if (!params.allowNewPinEvent && Number.isFinite(ageMs) && ageMs > 24 * 3600_000) {
+      if (!params.allowNewPinEvent && (isOlderBackfillId || (Number.isFinite(ageMs) && ageMs > 24 * 3600_000))) {
         saveStore();
         return null;
       }

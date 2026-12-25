@@ -13,7 +13,7 @@ import {
   type ExtractedLoad,
 } from './loadAudit.js';
 import { readXlsxSheets, type OffdayIncident } from './offdays.js';
-import { getPinnedState, initPinnedStore, markChatSeeded, upsertPinnedMessage, type PinnedBackend } from './pinned.js';
+import { getMaxPinnedMessageId, getPinnedSnapshots, getPinnedState, initPinnedStore, markChatSeeded, upsertPinnedMessage, type PinnedBackend } from './pinned.js';
 
 function makeSnap(messageId: number, text: string) {
   return {
@@ -332,8 +332,9 @@ describe('Pinned Tracker — Isolation & Backfill Alert Guard', () => {
     });
     assert.equal(evtOld, null);
 
-    // Recent real pin (2 minutes ago) MUST still emit an alert
+    // Recent real pin (2 minutes ago) with higher messageId MUST still emit an alert
     const twoMinAgoSec = Math.floor((Date.now() - 120_000) / 1000);
+    const prevMax = getMaxPinnedMessageId('-1001');
     const evtFresh = upsertPinnedMessage({
       chatId: '-1001',
       chatTitle: 'TR 102',
@@ -342,8 +343,28 @@ describe('Pinned Tracker — Isolation & Backfill Alert Guard', () => {
       editDate: 0,
       msgDate: twoMinAgoSec,
       messageUrl: null,
+      prevMaxMessageId: prevMax,
     });
     assert.ok(evtFresh);
     assert.equal(evtFresh.kind, 'new_pin');
+
+    // Backfilling an older historical pin (messageId <= prevMax, even if recent) MUST save in snapshots silently with NO alert
+    const watermark = getMaxPinnedMessageId('-1001');
+    assert.equal(watermark, 51);
+    const evtOlderBackfill = upsertPinnedMessage({
+      chatId: '-1001',
+      chatTitle: 'TR 102',
+      messageId: 40,
+      text: 'Older historical pin #40 backfilled during deep scan',
+      editDate: 0,
+      msgDate: twoMinAgoSec,
+      messageUrl: null,
+      prevMaxMessageId: watermark,
+    });
+    assert.equal(evtOlderBackfill, null);
+    assert.ok(
+      getPinnedSnapshots().some((s) => s.chatId === '-1001' && s.messageId === 40),
+      'Historical pin must still be stored in snapshots so Active Pins & AI Audit see all pins'
+    );
   });
 });
