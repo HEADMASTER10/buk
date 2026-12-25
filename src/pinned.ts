@@ -13,6 +13,7 @@ export interface PinnedSnapshot {
   messageId: number;
   text: string;
   editDate: number;
+  msgDate?: number;
   senderName?: string;
   messageUrl: string | null;
   lastScannedAt: string;
@@ -47,7 +48,7 @@ interface PinnedStore {
 // this file read and write; changes are flushed to the sheet in batches (debounced) to respect Sheets write quotas.
 // The old local file is only read once, to migrate existing data into the sheet.
 const LEGACY_FILE = path.resolve('.pinned-tracker.json');
-const MAX_EDITS = 300;
+const MAX_EDITS = 2000;
 const MAX_DIFF_LINES = 14;
 const MAX_CELL = 49_000; // Google Sheets cell limit is 50,000 characters
 
@@ -81,18 +82,21 @@ const snapshotRow = (s: PinnedSnapshot): unknown[] => [
   s.senderName ?? '',
   s.messageUrl ?? '',
   s.lastScannedAt,
+  s.msgDate ?? 0,
 ];
 
 function snapshotFromRow(r: unknown[]): PinnedSnapshot | null {
   const chatId = str(r[0]).trim();
   const messageId = Number(r[1]);
   if (!chatId || !Number.isFinite(messageId)) return null;
+  const msgDateNum = Number(r[8]) || 0;
   return {
     chatId,
     messageId,
     chatTitle: str(r[2]),
     text: str(r[3]),
     editDate: Number(r[4]) || 0,
+    msgDate: msgDateNum > 0 ? msgDateNum : undefined,
     senderName: str(r[5]) || undefined,
     messageUrl: str(r[6]) || null,
     lastScannedAt: str(r[7]),
@@ -471,6 +475,7 @@ export function upsertPinnedMessage(params: {
       messageId: params.messageId,
       text: nextText,
       editDate: params.editDate,
+      msgDate: params.msgDate && params.msgDate > 0 ? params.msgDate : undefined,
       senderName: params.senderName,
       messageUrl: params.messageUrl,
       lastScannedAt: now,
@@ -519,15 +524,17 @@ export function upsertPinnedMessage(params: {
 
   const textChanged = prev.text !== nextText;
   const editDateChanged = params.editDate > 0 && params.editDate !== prev.editDate;
+  const msgDateBackfilled = Boolean(params.msgDate && params.msgDate > 0 && prev.msgDate !== params.msgDate);
 
   prev.chatTitle = params.chatTitle;
   if (params.senderName) prev.senderName = params.senderName;
+  if (params.msgDate && params.msgDate > 0) prev.msgDate = params.msgDate;
   prev.messageUrl = params.messageUrl ?? prev.messageUrl;
   prev.lastScannedAt = now;
 
   if (!textChanged) {
     if (editDateChanged) prev.editDate = params.editDate;
-    saveStore(false);
+    saveStore(msgDateBackfilled || editDateChanged);
     return null;
   }
 
@@ -583,8 +590,9 @@ export function getPinnedState() {
 }
 
 export function getPinnedSnapshots(): PinnedSnapshot[] {
+  const tsOf = (s: PinnedSnapshot) => Math.max(s.editDate || 0, s.msgDate || 0);
   return Object.values(store.snapshots).sort(
-    (a, b) => (b.editDate || 0) - (a.editDate || 0) || a.chatTitle.localeCompare(b.chatTitle) || b.messageId - a.messageId
+    (a, b) => tsOf(b) - tsOf(a) || a.chatTitle.localeCompare(b.chatTitle) || b.messageId - a.messageId
   );
 }
 

@@ -107,6 +107,7 @@ const HEADERS = {
     'sender_name',
     'message_url',
     'last_scanned_at',
+    'msg_date',
   ],
   pinned_events: [
     'event_id',
