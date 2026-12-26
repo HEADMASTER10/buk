@@ -2108,3 +2108,93 @@ html[data-theme="dark"] .od-ai-gap-banner.ok {
 html[data-theme="dark"] .od-ai-logged-mark {
   border-color: #0d141e;
 }
+
+/* Multi-Group Picker inside AI Load Audit */
+.od-ai-picker-box {
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.od-ai-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.od-ai-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+  max-height: 196px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.od-ai-g-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--s1);
+  cursor: pointer;
+  font-size: 12px;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.od-ai-g-item:hover {
+  border-color: var(--acc);
+}
+
+.od-ai-g-item.on {
+  border-color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 9%, var(--s1));
+}
+
+.od-ai-g-item input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.od-ai-g-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.od-ai-g-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.od-ai-g-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--mut);
+}
+
+.od-ai-g-saved {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.od-ai-g-cnt {
+  color: var(--mut);
+}

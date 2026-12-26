@@ -126,6 +126,8 @@ export interface TruckGroupInfo {
   chatTitle: string;
   unit: string;
   driver: string;
+  inactive: boolean;
+  isTruckGroup: boolean;
   pinnedCount: number;
   lastScannedAt: string;
 }
@@ -133,7 +135,7 @@ export interface TruckGroupInfo {
 // ───────────────────────── Pure Helpers ─────────────────────────
 
 const NON_TRUCK_CHAT_RE =
-  /\b(buk\s*charges|buk\s*reimb|buk\s*demo|buk\s*fleet|charges\s*test|reimbursements?\s*test|accounting|billing|payroll|safety\s*dept|hr\s*dept|dispatch\s*team|general|announcements|updates|update\s*team|all\s*drivers|driver\s*chat\s*links)\b|^(notes|test|test\s*bot|inactive\b)/i;
+  /\b(buk\s*charges|buk\s*reimb|buk\s*demo|buk\s*fleet|charges\s*test|reimbursements?\s*test|accounting|billing|payroll|safety\s*dept|hr\s*dept|dispatch\s*team|general|announcements|updates|update\s*team|all\s*drivers|driver\s*chat\s*links)\b|^(notes|test|test\s*bot)$/i;
 
 const MONTH_MAP: Record<string, number> = {
   jan: 1,
@@ -381,7 +383,8 @@ export function extractUnitFromChatTitle(chatTitle: string, knownUnits?: Readonl
 export function discoverTruckGroups(
   snapshots: PinnedSnapshot[],
   knownUnits: ReadonlySet<string>,
-  driverByUnit: ReadonlyMap<string, string>
+  driverByUnit: ReadonlyMap<string, string>,
+  activeUnits?: ReadonlySet<string>
 ): TruckGroupInfo[] {
   const byChat = new Map<string, PinnedSnapshot[]>();
   for (const s of snapshots) {
@@ -393,19 +396,34 @@ export function discoverTruckGroups(
   const out: TruckGroupInfo[] = [];
   for (const [chatId, snaps] of byChat) {
     const latest = snaps.reduce((a, b) => ((b.lastScannedAt || '') > (a.lastScannedAt || '') ? b : a), snaps[0]);
-    const unit = extractUnitFromChatTitle(latest.chatTitle, knownUnits);
-    if (!unit) continue;
+    const title = latest.chatTitle || `Group ${chatId}`;
+    const extractedUnit = extractUnitFromChatTitle(title, knownUnits);
+    const isTruckGroup = Boolean(extractedUnit);
+    const titleMarkedInactive = /\binactive\b/i.test(title);
+    const inactive =
+      titleMarkedInactive ||
+      Boolean(extractedUnit && activeUnits && activeUnits.size > 0 && !activeUnits.has(extractedUnit));
     out.push({
       chatId,
-      chatTitle: latest.chatTitle,
-      unit,
-      driver: driverByUnit.get(unit) ?? '',
+      chatTitle: title,
+      unit: extractedUnit || '',
+      driver: extractedUnit ? driverByUnit.get(extractedUnit) ?? '' : '',
+      inactive,
+      isTruckGroup,
       pinnedCount: snaps.length,
       lastScannedAt: latest.lastScannedAt || '',
     });
   }
 
-  return out.sort((a, b) => natCompare(a.unit, b.unit) || b.pinnedCount - a.pinnedCount);
+  // Sort: Active truck groups -> Inactive truck groups -> Other Telegram groups
+  const groupRank = (g: TruckGroupInfo) => (g.isTruckGroup ? (g.inactive ? 1 : 0) : 2);
+  return out.sort(
+    (a, b) =>
+      groupRank(a) - groupRank(b) ||
+      (a.unit && b.unit ? natCompare(a.unit, b.unit) : 0) ||
+      a.chatTitle.localeCompare(b.chatTitle) ||
+      b.pinnedCount - a.pinnedCount
+  );
 }
 
 // ───────────────────────── Regex Fallback Load Extractor ─────────────────────────
@@ -1257,7 +1275,7 @@ export function analyzeTruckLoads(params: {
     );
 
     gaps.push({
-      id: `${unit}:${prev.messageId}->${next.messageId}`,
+      id: `${chatId}:${prev.messageId}->${next.messageId}`,
       unit,
       prevLoad: prev,
       nextLoad: next,
@@ -1398,11 +1416,16 @@ const h = (fn: Handler) => async (req: Request, res: Response) => {
   }
 };
 
-async function getFleetLookup(): Promise<{ knownUnits: Set<string>; driverByUnit: Map<string, string> }> {
+async function getFleetLookup(): Promise<{
+  knownUnits: Set<string>;
+  activeUnits: Set<string>;
+  driverByUnit: Map<string, string>;
+}> {
   const sheets = await import('./sheets.js');
   const main = sheets.snapshot();
   const od = offdaysSnapshot();
   const knownUnits = new Set<string>();
+  const activeUnits = new Set<string>();
   const driverByUnit = new Map<string, string>();
 
   for (const a of main.archived) {
@@ -1411,16 +1434,28 @@ async function getFleetLookup(): Promise<{ knownUnits: Set<string>; driverByUnit
   }
   for (const u of main.units) {
     knownUnits.add(u.unit);
+    activeUnits.add(u.unit);
     if (u.driver) driverByUnit.set(u.unit, u.driver);
   }
   for (const f of od.fleet) {
     knownUnits.add(f.unit);
+    if (!f.activeTo) activeUnits.add(f.unit);
   }
   for (const inc of od.latest.values()) {
     knownUnits.add(inc.unit);
     if (inc.driver && !driverByUnit.has(inc.unit)) driverByUnit.set(inc.unit, inc.driver);
   }
-  return { knownUnits, driverByUnit };
+  return { knownUnits, activeUnits, driverByUnit };
+}
+
+function parseChatIdsParam(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map((x) => String(x ?? '').trim()).filter(Boolean))];
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return [...new Set(raw.split(',').map((x) => x.trim()).filter(Boolean))];
+  }
+  return [];
 }
 
 export function registerLoadAudit(app: Express): void {
@@ -1445,14 +1480,14 @@ export function registerLoadAudit(app: Express): void {
     return byChat;
   };
 
-  // List all Telegram groups mapped to truck units + which ones are already saved in `ai_load_audit`
+  // List ALL Telegram groups (active trucks, inactive trucks, new drivers, and all other groups)
   app.get(
     '/api/offdays/ai-audit/groups',
     h(async (_req, res) => {
       await ensureCacheLoaded();
-      const { knownUnits, driverByUnit } = await getFleetLookup();
+      const { knownUnits, activeUnits, driverByUnit } = await getFleetLookup();
       const snapshots = getMergedAuditSnapshots();
-      const baseGroups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+      const baseGroups = discoverTruckGroups(snapshots, knownUnits, driverByUnit, activeUnits);
       const savedByChat = buildSavedStatsByChat();
 
       const groups = baseGroups.map((g) => {
@@ -1465,15 +1500,21 @@ export function registerLoadAudit(app: Express): void {
         };
       });
 
-      // Also include any saved truck whose snapshots aren't currently in memory
+      // Also include any saved group whose snapshots aren't currently in memory
       const groupChatIds = new Set(groups.map((g) => g.chatId));
       for (const [chatId, st] of savedByChat) {
-        if (groupChatIds.has(chatId) || !st.unit) continue;
+        if (groupChatIds.has(chatId)) continue;
+        const isTruckGroup = Boolean(st.unit);
+        const inactive =
+          /\binactive\b/i.test(st.chatTitle) ||
+          Boolean(st.unit && activeUnits.size > 0 && !activeUnits.has(st.unit));
         groups.push({
           chatId,
-          chatTitle: st.chatTitle,
+          chatTitle: st.chatTitle || `Group ${chatId}`,
           unit: st.unit,
-          driver: driverByUnit.get(st.unit) ?? '',
+          driver: st.unit ? driverByUnit.get(st.unit) ?? '' : '',
+          inactive,
+          isTruckGroup,
           pinnedCount: st.savedCount,
           lastScannedAt: st.lastAuditedAt,
           savedCount: st.savedCount,
@@ -1481,7 +1522,13 @@ export function registerLoadAudit(app: Express): void {
           lastAuditedAt: st.lastAuditedAt,
         });
       }
-      groups.sort((a, b) => natCompare(a.unit, b.unit));
+      const rank = (g: (typeof groups)[number]) => (g.isTruckGroup ? (g.inactive ? 1 : 0) : 2);
+      groups.sort(
+        (a, b) =>
+          rank(a) - rank(b) ||
+          (a.unit && b.unit ? natCompare(a.unit, b.unit) : 0) ||
+          a.chatTitle.localeCompare(b.chatTitle)
+      );
 
       const savedTrucks = groups
         .filter((g) => g.savedCount > 0)
@@ -1490,6 +1537,8 @@ export function registerLoadAudit(app: Express): void {
           driver: g.driver,
           chatId: g.chatId,
           chatTitle: g.chatTitle,
+          inactive: g.inactive,
+          isTruckGroup: g.isTruckGroup,
           savedCount: g.savedCount,
           savedLoadsCount: g.savedLoadsCount,
           pinnedCount: g.pinnedCount,
@@ -1507,12 +1556,20 @@ export function registerLoadAudit(app: Express): void {
     })
   );
 
-  // Instant 0-AI-token view of previously analyzed truck(s) directly from Google Sheets `ai_load_audit`
+  // Instant 0-AI-token view of previously analyzed group(s) directly from Google Sheets `ai_load_audit`
   app.get(
     '/api/offdays/ai-audit/saved',
     h(async (req, res) => {
       await ensureCacheLoaded();
-      const scope = req.query.scope === 'single' ? 'single' : 'all';
+      const reqChatIds = parseChatIdsParam(req.query.chatIds);
+      const reqChatId = String(req.query.chatId ?? '').trim();
+      const reqUnit = normUnit(req.query.unit);
+      const scope = reqChatIds.length
+        ? 'selected'
+        : req.query.scope === 'single'
+        ? 'single'
+        : 'all';
+
       const today = todayET();
       const fromDate =
         typeof req.query.fromDate === 'string' && isYmd(req.query.fromDate.trim())
@@ -1545,13 +1602,12 @@ export function registerLoadAudit(app: Express): void {
         if (!prev || c.updatedAt > prev.updatedAt) savedByChatMsg.set(k, c);
       }
 
-      const reqChatId = String(req.query.chatId ?? '').trim();
-      const reqUnit = normUnit(req.query.unit);
-
+      const chatIdSet = new Set(reqChatIds);
       const byChat = new Map<string, { unit: string; chatTitle: string; items: CachedExtraction[] }>();
       for (const c of savedByChatMsg.values()) {
-        if (!c.unit) continue;
-        if (scope === 'single') {
+        if (scope === 'selected') {
+          if (!chatIdSet.has(c.chatId)) continue;
+        } else if (scope === 'single') {
           const matchChat = reqChatId && c.chatId === reqChatId;
           const matchUnit = reqUnit && c.unit === reqUnit;
           if (!matchChat && !matchUnit) continue;
@@ -1568,7 +1624,11 @@ export function registerLoadAudit(app: Express): void {
       const truckResults: TruckAuditResult[] = [];
       let totalSavedItems = 0;
 
-      for (const [chatId, entry] of [...byChat.entries()].sort((a, b) => natCompare(a[1].unit, b[1].unit))) {
+      for (const [chatId, entry] of [...byChat.entries()].sort(
+        (a, b) =>
+          (a[1].unit && b[1].unit ? natCompare(a[1].unit, b[1].unit) : 0) ||
+          a[1].chatTitle.localeCompare(b[1].chatTitle)
+      )) {
         totalSavedItems += entry.items.length;
         const loads: ExtractedLoad[] = entry.items.map((c) => {
           const snap = snapByChatMsg.get(`${c.chatId}:${c.messageId}`);
@@ -1591,7 +1651,7 @@ export function registerLoadAudit(app: Express): void {
         truckResults.push(
           analyzeTruckLoads({
             unit: entry.unit,
-            driver: driverByUnit.get(entry.unit) ?? '',
+            driver: entry.unit ? driverByUnit.get(entry.unit) ?? '' : '',
             chatId,
             chatTitle: entry.chatTitle,
             pinnedTotal: entry.items.length,
@@ -1624,6 +1684,7 @@ export function registerLoadAudit(app: Express): void {
 
       res.json({
         scope,
+        chatIds: reqChatIds,
         fromDate,
         toDate,
         maxGapHours,
@@ -1645,11 +1706,16 @@ export function registerLoadAudit(app: Express): void {
     })
   );
 
-  // Run AI Load & Gap Audit for a single truck OR all trucks over [fromDate, toDate]
+  // Run AI Load & Gap Audit for 1, multiple selected, or ALL Telegram groups over [fromDate, toDate]
   app.post(
     '/api/offdays/ai-audit/analyze',
     h(async (req, res) => {
-      const scope = req.body?.scope === 'all' ? 'all' : 'single';
+      const reqChatIds = parseChatIdsParam(req.body?.chatIds);
+      const scope = reqChatIds.length
+        ? 'selected'
+        : req.body?.scope === 'all'
+        ? 'all'
+        : 'single';
       const fromDate = String(req.body?.fromDate ?? '').trim();
       const toDate = String(req.body?.toDate ?? '').trim();
       const maxGapHours = Math.max(1, Math.min(72, Number(req.body?.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
@@ -1667,26 +1733,32 @@ export function registerLoadAudit(app: Express): void {
         throw new UserError('Date range cannot exceed 62 days per audit');
       }
 
-      const { knownUnits, driverByUnit } = await getFleetLookup();
+      const { knownUnits, activeUnits, driverByUnit } = await getFleetLookup();
       let snapshots = getMergedAuditSnapshots();
-      let groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+      let groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit, activeUnits);
 
       let targetGroups: TruckGroupInfo[] = [];
       if (scope === 'all') {
         targetGroups = groups;
+      } else if (scope === 'selected') {
+        const idSet = new Set(reqChatIds);
+        targetGroups = groups.filter((g) => idSet.has(g.chatId));
+        if (!targetGroups.length) {
+          throw new UserError('None of the selected Telegram groups have pinned messages available.');
+        }
       } else {
         const reqChatId = String(req.body?.chatId ?? '').trim();
         const reqUnit = normUnit(req.body?.unit);
         if (!reqChatId && !reqUnit) {
-          throw new UserError('Select a truck / Telegram group to analyze');
+          throw new UserError('Select at least one Telegram group to analyze');
         }
         const matched = groups.filter(
-          (g) => (reqChatId && g.chatId === reqChatId) || (reqUnit && g.unit === reqUnit)
+          (g) => (reqChatId && g.chatId === reqChatId) || (!reqChatId && reqUnit && g.unit === reqUnit)
         );
         if (!matched.length) {
           throw new UserError(
             reqUnit
-              ? `No Telegram group found for Unit ${reqUnit}. Make sure Telegram is connected or pick a group from the list.`
+              ? `No Telegram group found for Unit ${reqUnit}. Pick a group from the list.`
               : 'Selected Telegram group has no pinned messages available.'
           );
         }
@@ -1694,9 +1766,7 @@ export function registerLoadAudit(app: Express): void {
       }
 
       if (!targetGroups.length) {
-        throw new UserError(
-          'No truck Telegram groups found yet. Make sure Telegram is connected.'
-        );
+        throw new UserError('No Telegram groups found yet. Make sure Telegram is connected.');
       }
 
       let telegramRefreshed = false;
@@ -1706,7 +1776,7 @@ export function registerLoadAudit(app: Express): void {
           const tg = await import('./telegram.js');
           const syncRes = await tg.fetchAuditPinnedMessages(
             targetGroups.map((g) => g.chatId),
-            { limit: scope === 'single' ? 250 : 120 }
+            { limit: targetGroups.length === 1 ? 250 : 120 }
           );
           if (syncRes.ok) {
             telegramRefreshed = true;
@@ -1715,7 +1785,7 @@ export function registerLoadAudit(app: Express): void {
             }
             telegramRefreshNote = `Read ${syncRes.pinnedFetched} pinned message(s) from Telegram across ${syncRes.chatsRefreshed} group(s) (isolated from Pinned Tracker)`;
             snapshots = getMergedAuditSnapshots();
-            groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+            groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit, activeUnits);
             const targetIds = new Set(targetGroups.map((g) => g.chatId));
             targetGroups = groups.filter((g) => targetIds.has(g.chatId));
           } else {
@@ -1797,6 +1867,7 @@ export function registerLoadAudit(app: Express): void {
 
       res.json({
         scope,
+        chatIds: targetGroups.map((g) => g.chatId),
         fromDate,
         toDate,
         maxGapHours,
@@ -1821,7 +1892,12 @@ export function registerLoadAudit(app: Express): void {
   app.get(
     '/api/offdays/ai-audit/export.xlsx',
     h(async (req, res) => {
-      const scope = req.query.scope === 'all' ? 'all' : 'single';
+      const reqChatIds = parseChatIdsParam(req.query.chatIds);
+      const scope = reqChatIds.length
+        ? 'selected'
+        : req.query.scope === 'all'
+        ? 'all'
+        : 'single';
       const fromDate = String(req.query.fromDate ?? '').trim();
       const toDate = String(req.query.toDate ?? '').trim();
       const maxGapHours = Math.max(1, Math.min(72, Number(req.query.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
@@ -1830,16 +1906,19 @@ export function registerLoadAudit(app: Express): void {
         throw new UserError('Provide valid fromDate and toDate (YYYY-MM-DD)');
       }
 
-      const { knownUnits, driverByUnit } = await getFleetLookup();
+      const { knownUnits, activeUnits, driverByUnit } = await getFleetLookup();
       const snapshots = getMergedAuditSnapshots();
-      const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit);
+      const groups = discoverTruckGroups(snapshots, knownUnits, driverByUnit, activeUnits);
 
       let targetGroups: TruckGroupInfo[] = groups;
-      if (scope === 'single') {
+      if (scope === 'selected') {
+        const idSet = new Set(reqChatIds);
+        targetGroups = groups.filter((g) => idSet.has(g.chatId));
+      } else if (scope === 'single') {
         const reqChatId = String(req.query.chatId ?? '').trim();
         const reqUnit = normUnit(req.query.unit);
         targetGroups = groups.filter(
-          (g) => (reqChatId && g.chatId === reqChatId) || (reqUnit && g.unit === reqUnit)
+          (g) => (reqChatId && g.chatId === reqChatId) || (!reqChatId && reqUnit && g.unit === reqUnit)
         );
       }
 
@@ -1879,7 +1958,12 @@ export function registerLoadAudit(app: Express): void {
       }
 
       const xlsxBuf = buildLoadAuditXlsx({ trucks: truckResults, fromDate, toDate, maxGapHours });
-      const slug = scope === 'single' && targetGroups[0] ? `TR-${targetGroups[0].unit}` : 'all-trucks';
+      const slug =
+        targetGroups.length === 1
+          ? targetGroups[0].unit
+            ? `TR-${targetGroups[0].unit}`
+            : targetGroups[0].chatTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 24)
+          : `${targetGroups.length}-groups`;
       const fname = `ai-load-audit-${slug}-${fromDate}_to_${toDate}.xlsx`;
       res.setHeader(
         'Content-Type',

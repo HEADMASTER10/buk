@@ -82,9 +82,8 @@
     aiAudit: {
       groups: null,
       loadingGroups: false,
-      scope: 'single', // 'single' | 'all'
-      unit: '',
-      chatId: '',
+      selectedChatIds: [], // Multi-select list of Telegram chatIds (1, many, or all)
+      groupSearch: '',
       fromDate: '',
       toDate: '',
       maxGapHours: 8,
@@ -4939,9 +4938,7 @@
       localStorage.setItem(
         AI_PREFS_KEY,
         JSON.stringify({
-          scope: ai.scope,
-          unit: ai.unit,
-          chatId: ai.chatId,
+          selectedChatIds: ai.selectedChatIds,
           fromDate: ai.fromDate,
           toDate: ai.toDate,
           maxGapHours: ai.maxGapHours,
@@ -4955,26 +4952,20 @@
     const savedTrucks = ai.groups?.savedTrucks || [];
     if (!savedTrucks.length) return false;
 
-    const useScope = opts.scope || ai.scope;
-    const useUnit = opts.unit !== undefined ? opts.unit : ai.unit;
-    const useChatId = opts.chatId !== undefined ? opts.chatId : ai.chatId;
+    const savedIdSet = new Set(savedTrucks.map((t) => t.chatId));
+    const requestedIds = Array.isArray(opts.chatIds) ? opts.chatIds : ai.selectedChatIds;
+    const matchedSavedIds = opts.allSaved
+      ? [...savedIdSet]
+      : (requestedIds || []).filter((id) => savedIdSet.has(id));
 
-    // If viewing single truck, only auto-load from saved cache if that truck has saved rows
-    if (useScope === 'single') {
-      const isSaved = savedTrucks.some((t) => (useChatId && t.chatId === useChatId) || (useUnit && t.unit === useUnit));
-      if (!isSaved) return false;
-    }
+    if (!matchedSavedIds.length) return false;
 
     const qs = new URLSearchParams({
-      scope: useScope,
+      chatIds: matchedSavedIds.join(','),
       fromDate: ai.fromDate,
       toDate: ai.toDate,
       maxGapHours: String(ai.maxGapHours || 8),
     });
-    if (useScope === 'single') {
-      if (useUnit) qs.set('unit', useUnit);
-      if (useChatId) qs.set('chatId', useChatId);
-    }
 
     try {
       const out = await api(`/offdays/ai-audit/saved?${qs.toString()}`);
@@ -4997,15 +4988,17 @@
     const ai = state.aiAudit;
     const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
 
-    // Restore last used scope / truck / date range from localStorage
+    // Restore last used groups & date range from localStorage
     if (!ai.fromDate || !ai.toDate) {
       const prefs = loadAiAuditPrefs();
       if (prefs?.fromDate && prefs?.toDate) {
         ai.fromDate = prefs.fromDate;
         ai.toDate = prefs.toDate;
-        if (prefs.scope === 'single' || prefs.scope === 'all') ai.scope = prefs.scope;
-        if (prefs.unit) ai.unit = prefs.unit;
-        if (prefs.chatId) ai.chatId = prefs.chatId;
+        if (Array.isArray(prefs.selectedChatIds) && prefs.selectedChatIds.length) {
+          ai.selectedChatIds = prefs.selectedChatIds;
+        } else if (prefs.chatId) {
+          ai.selectedChatIds = [prefs.chatId];
+        }
         if (Number(prefs.maxGapHours) >= 1) ai.maxGapHours = Number(prefs.maxGapHours);
       } else {
         const ym = state.month || today.slice(0, 7);
@@ -5024,23 +5017,26 @@
         ai.groups = await api('/offdays/ai-audit/groups');
         const savedTrucks = ai.groups.savedTrucks || [];
         const allGroups = ai.groups.groups || [];
-        // Prefer restoring a saved truck if none selected yet
-        if (!ai.unit) {
-          const pick = savedTrucks[0] || allGroups[0];
-          if (pick) {
-            ai.unit = pick.unit;
-            ai.chatId = pick.chatId;
+        const validIds = new Set(allGroups.map((g) => g.chatId));
+        ai.selectedChatIds = (ai.selectedChatIds || []).filter((id) => validIds.has(id));
+
+        // Default selection: all previously saved groups, else first group
+        if (!ai.selectedChatIds.length) {
+          if (savedTrucks.length) {
+            ai.selectedChatIds = savedTrucks.map((t) => t.chatId);
+          } else if (allGroups[0]) {
+            ai.selectedChatIds = [allGroups[0].chatId];
           }
         }
         // Automatically show previously saved AI audit results (0 AI tokens!)
         if (!ai.result && savedTrucks.length) {
           const loaded = await loadSavedAiAudit(container);
           if (!loaded) {
-            await loadSavedAiAudit(container, { scope: 'all' });
+            await loadSavedAiAudit(container, { allSaved: true });
           }
         }
       } catch (err) {
-        ai.error = err.message || 'Could not load Telegram pinned groups';
+        ai.error = err.message || 'Could not load Telegram groups';
       } finally {
         ai.loadingGroups = false;
       }
@@ -5088,8 +5084,17 @@
 
     const curYm = (ai.fromDate || today).slice(0, 7);
     const savedTrucks = groupsData?.savedTrucks || [];
-    const selectedGroup = groups.find((g) => g.chatId === ai.chatId || (ai.unit && g.unit === ai.unit)) || null;
-    const selectedFullySaved = Boolean(selectedGroup && selectedGroup.savedCount > 0 && selectedGroup.savedCount >= selectedGroup.pinnedCount);
+    const selectedSet = new Set(ai.selectedChatIds || []);
+    const selectedGroups = groups.filter((g) => selectedSet.has(g.chatId));
+    const gSearch = (ai.groupSearch || '').trim().toLowerCase();
+    const filteredGroups = groups.filter(
+      (g) => !gSearch || `${g.unit} ${g.driver} ${g.chatTitle} ${g.inactive ? 'inactive' : 'active'}`.toLowerCase().includes(gSearch)
+    );
+    const allSelectedFullySaved =
+      selectedGroups.length > 0 && selectedGroups.every((g) => g.savedCount > 0 && g.savedCount >= g.pinnedCount);
+    const unsavedSelectedCount = selectedGroups.filter((g) => g.savedCount < g.pinnedCount).length;
+
+    const grpDisplayName = (g) => (g.unit ? `TR ${g.unit}` : g.chatTitle);
 
     container.innerHTML = `
       <!-- Controls Card -->
@@ -5098,15 +5103,14 @@
           <div>
             <h3 class="od-card-title">AI Pinned-Message Load &amp; Gap Audit</h3>
             <p class="od-card-sub">
-              Extracts PU &amp; DEL dates/times once and saves them in Google Sheets (<code>ai_load_audit</code>). Re-opening or changing dates uses <strong>0 AI tokens</strong>.
-              <strong>Read-only:</strong> nothing is added to Weeks or Trucks unless you click <em>+ Log Off-Day</em>.
+              Pick any 1, multiple, or all Telegram groups (active, inactive, or new drivers). Analyzed loads are saved in Google Sheets (<code>ai_load_audit</code>) so re-opening or changing dates uses <strong>0 AI tokens</strong>.
             </p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="pill ${groupsData?.groqConfigured ? 'ok' : ''}" style="font-size:11.5px">
               ${groupsData?.groqConfigured ? '● Groq AI Ready' : 'Regex Parser (No GROQ key)'}
             </span>
-            <span class="pill" style="font-size:11.5px">${savedTrucks.length} saved · ${groups.length} truck group${groups.length === 1 ? '' : 's'}</span>
+            <span class="pill" style="font-size:11.5px">${savedTrucks.length} saved · ${groups.length} group${groups.length === 1 ? '' : 's'}</span>
           </div>
         </div>
 
@@ -5116,48 +5120,66 @@
                 <span class="mut" style="font-size:11.5px;font-weight:600;margin-right:4px">Saved Audits (0 AI tokens):</span>
                 ${
                   savedTrucks.length > 1
-                    ? `<button type="button" class="od-quick-btn ${ai.scope === 'all' && res?.fromSavedOnly ? 'on' : ''}" data-ai-saved-all="1">All Saved (${savedTrucks.length})</button>`
+                    ? `<button type="button" class="od-quick-btn ${selectedGroups.length === savedTrucks.length && savedTrucks.every((s) => selectedSet.has(s.chatId)) ? 'on' : ''}" data-ai-saved-all="1">All Saved (${savedTrucks.length})</button>`
                     : ''
                 }
                 ${savedTrucks
                   .map(
                     (st) =>
-                      `<button type="button" class="od-quick-btn ${ai.scope === 'single' && ai.chatId === st.chatId ? 'on' : ''}" data-ai-saved-chat="${esc(st.chatId)}" data-ai-saved-unit="${esc(st.unit)}">✓ TR ${esc(st.unit)} <span class="mut">(${st.savedLoadsCount} ld)</span></button>`
+                      `<button type="button" class="od-quick-btn ${selectedSet.size === 1 && selectedSet.has(st.chatId) ? 'on' : ''}" data-ai-saved-chat="${esc(st.chatId)}">✓ ${esc(st.unit ? `TR ${st.unit}` : st.chatTitle)} <span class="mut">(${st.savedLoadsCount} ld)</span></button>`
                   )
                   .join('')}
               </div>`
             : ''
         }
 
-        <div class="od-ai-form-grid">
-          <div class="od-ai-field">
-            <span class="od-ai-lbl">Scope</span>
-            <div class="od-seg" role="group" aria-label="Audit scope">
-              <button type="button" class="${ai.scope === 'single' ? 'on' : ''}" data-ai-scope="single">Single Truck</button>
-              <button type="button" class="${ai.scope === 'all' ? 'on' : ''}" data-ai-scope="all">All Trucks (${groups.length})</button>
+        <!-- Multi-Group Picker (All Active, Inactive & Other Telegram Groups) -->
+        <div class="od-ai-picker-box">
+          <div class="od-ai-picker-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1">
+              <span class="od-ai-lbl" style="margin:0">Groups to Analyze</span>
+              <span class="pill ${selectedGroups.length ? 'ok' : ''}" style="font-size:11px">${selectedGroups.length} selected</span>
+              <input type="search" id="odAiGrpSearch" placeholder="Search truck #, driver, inactive, group..." value="${esc(ai.groupSearch || '')}" style="max-width:260px;height:30px;font-size:12.5px">
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+              <button type="button" class="od-quick-btn" data-ai-pick="active">Active Trucks</button>
+              <button type="button" class="od-quick-btn" data-ai-pick="inactive">Inactive</button>
+              <button type="button" class="od-quick-btn" data-ai-pick="all">Select All (${groups.length})</button>
+              <button type="button" class="od-quick-btn" data-ai-pick="clear">Clear</button>
             </div>
           </div>
+          <div class="od-ai-picker-grid">
+            ${
+              filteredGroups.length
+                ? filteredGroups
+                    .map((g) => {
+                      const on = selectedSet.has(g.chatId);
+                      const savedTag =
+                        g.savedCount > 0
+                          ? `<span class="od-ai-g-saved" title="${g.savedCount} of ${g.pinnedCount} pinned messages already saved in ai_load_audit">✓ ${g.savedCount}/${g.pinnedCount}</span>`
+                          : `<span class="od-ai-g-cnt">${g.pinnedCount} pin${g.pinnedCount === 1 ? '' : 's'}</span>`;
+                      return `
+                      <label class="od-ai-g-item ${on ? 'on' : ''}">
+                        <input type="checkbox" data-ai-gchk="${esc(g.chatId)}" ${on ? 'checked' : ''}>
+                        <span class="od-ai-g-main">
+                          <span class="od-ai-g-title" title="${esc(g.chatTitle)}">
+                            ${g.unit ? `<strong>TR ${esc(g.unit)}</strong> · ` : ''}${esc(g.chatTitle)}
+                          </span>
+                          <span class="od-ai-g-meta">
+                            ${g.inactive ? `<span class="pill" style="font-size:9.5px;padding:0 5px">Inactive</span>` : ''}
+                            ${!g.isTruckGroup ? `<span class="pill" style="font-size:9.5px;padding:0 5px">Group</span>` : ''}
+                            ${savedTag}
+                          </span>
+                        </span>
+                      </label>`;
+                    })
+                    .join('')
+                : `<div class="mut" style="padding:10px;font-size:12.5px">No matching Telegram groups.</div>`
+            }
+          </div>
+        </div>
 
-          ${
-            ai.scope === 'single'
-              ? `<label class="od-ai-field" style="min-width:220px;flex:1.2">
-                  <span class="od-ai-lbl">Truck / TG Group</span>
-                  <select id="odAiTruckSel" ${!groups.length ? 'disabled' : ''}>
-                    ${
-                      groups.length
-                        ? groups
-                            .map(
-                              (g) =>
-                                `<option value="${esc(g.chatId)}" data-unit="${esc(g.unit)}" ${g.chatId === ai.chatId ? 'selected' : ''}>${g.savedCount > 0 ? '✓ ' : ''}TR ${esc(g.unit)}${g.driver ? ` · ${esc(g.driver)}` : ''} (${g.savedCount}/${g.pinnedCount} saved) — ${esc(g.chatTitle)}</option>`
-                            )
-                            .join('')
-                        : `<option value="">No truck groups in Pinned Tracker</option>`
-                    }
-                  </select>
-                </label>`
-              : ''
-          }
-
+        <div class="od-ai-form-grid" style="margin-top:12px">
           <label class="od-ai-field">
             <span class="od-ai-lbl">From Date</span>
             <input type="date" id="odAiFrom" value="${esc(ai.fromDate)}">
@@ -5189,15 +5211,19 @@
               <input type="checkbox" id="odAiRefreshTg" ${ai.refreshTelegram ? 'checked' : ''}>
               <span>Refresh from TG</span>
             </label>
-            <button type="button" class="pri" id="odAiRunBtn" ${ai.running || !groups.length ? 'disabled' : ''}>
+            <button type="button" class="pri" id="odAiRunBtn" ${ai.running || !selectedGroups.length ? 'disabled' : ''}>
               ${
                 ai.running
-                  ? 'Analyzing pinned loads…'
-                  : ai.scope === 'all'
-                  ? 'Analyze All Trucks'
-                  : selectedFullySaved
-                  ? `Check TR ${esc(ai.unit || '')} for New Pins`
-                  : `Analyze TR ${esc(ai.unit || '')}`
+                  ? `Analyzing ${selectedGroups.length} group${selectedGroups.length === 1 ? '' : 's'}…`
+                  : !selectedGroups.length
+                  ? 'Select 1+ groups'
+                  : selectedGroups.length === 1
+                  ? allSelectedFullySaved
+                    ? `Check ${esc(grpDisplayName(selectedGroups[0]))} for New Pins`
+                    : `Analyze ${esc(grpDisplayName(selectedGroups[0]))}`
+                  : allSelectedFullySaved
+                  ? `Check ${selectedGroups.length} Groups for New Pins`
+                  : `Analyze ${selectedGroups.length} Selected Groups${unsavedSelectedCount < selectedGroups.length ? ` (${unsavedSelectedCount} new)` : ''}`
               }
             </button>
           </div>
@@ -5258,7 +5284,7 @@
             <p class="od-card-sub">Click any day cell to inspect the pinned load messages, jump to Telegram, or manually log an Off-Day.</p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <a class="btn sm" href="/api/offdays/ai-audit/export.xlsx?scope=${encodeURIComponent(res.scope)}&amp;fromDate=${encodeURIComponent(res.fromDate)}&amp;toDate=${encodeURIComponent(res.toDate)}&amp;maxGapHours=${encodeURIComponent(res.maxGapHours)}${res.scope === 'single' ? `&amp;unit=${encodeURIComponent(ai.unit || '')}&amp;chatId=${encodeURIComponent(ai.chatId || '')}` : ''}" download>Export Excel (.xlsx)</a>
+            <a class="btn sm" href="/api/offdays/ai-audit/export.xlsx?chatIds=${encodeURIComponent((res.trucks || []).map((t) => t.chatId).join(','))}&amp;fromDate=${encodeURIComponent(res.fromDate)}&amp;toDate=${encodeURIComponent(res.toDate)}&amp;maxGapHours=${encodeURIComponent(res.maxGapHours)}" download>Export Excel (.xlsx)</a>
             ${
               allMatrixTrucks.length > 1
                 ? `<div class="od-seg">
@@ -5306,7 +5332,7 @@
                           <td class="od-hm-sticky">
                             <div class="od-trk-head-row">
                               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                                <strong>TR ${esc(t.unit)}</strong>
+                                <strong>${esc(t.unit ? `TR ${t.unit}` : t.chatTitle.slice(0, 18))}</strong>
                                 ${
                                   t.flaggedCount > 0
                                     ? `<span class="pill bad" style="font-size:10px;padding:1px 6px">${t.flaggedCount} gap${t.flaggedCount === 1 ? '' : 's'}</span>`
@@ -5318,7 +5344,7 @@
                               <span class="mut" style="font-size:11px">${t.loadsInRange.length} ld</span>
                             </div>
                             <div class="mut" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:175px" title="${esc(t.chatTitle)}">
-                              ${esc(t.driver || t.chatTitle)}
+                              ${esc(t.chatTitle)}
                             </div>
                           </td>
                           ${t.cells
@@ -5336,7 +5362,7 @@
                                 lbl = roles.includes('pu_del') ? 'P/D' : roles.includes('pu') && roles.includes('del') ? 'D→P' : roles.includes('pu') ? 'PU' : roles.includes('del') ? 'DEL' : '●';
                               }
 
-                              const tipLines = [`<strong>TR ${esc(t.unit)} · ${esc(fmtWeekdayDate(c.date))}</strong>`];
+                              const tipLines = [`<strong>${esc(t.unit ? `TR ${t.unit}` : t.chatTitle)} · ${esc(fmtWeekdayDate(c.date))}</strong>`];
                               for (const ld of c.loads) {
                                 const tStr =
                                   ld.role === 'pu_del'
@@ -5363,7 +5389,7 @@
 
                               return `<td>
                                 <button type="button" class="od-ai-cell ${esc(c.status)} ${c.hasLoggedOffday ? 'has-log' : ''}"
-                                  data-ai-cell-unit="${esc(t.unit)}" data-ai-cell-date="${esc(c.date)}"
+                                  data-ai-cell-chat="${esc(t.chatId)}" data-ai-cell-date="${esc(c.date)}"
                                   data-ai-tip="${esc(tipLines.join('<br>'))}">
                                   <span>${esc(lbl)}</span>
                                   ${c.hasLoggedOffday ? `<i class="od-ai-logged-mark" aria-label="Logged in Off Days">✓</i>` : ''}
@@ -5434,8 +5460,8 @@
                         return `
                         <tr>
                           <td style="white-space:nowrap">
-                            <strong>TR ${esc(truck.unit)}</strong>
-                            <div class="mut" style="font-size:12px">${esc(truck.driver || truck.chatTitle)}</div>
+                            <strong>${esc(truck.unit ? `TR ${truck.unit}` : truck.chatTitle.slice(0, 20))}</strong>
+                            <div class="mut" style="font-size:12px">${esc(truck.chatTitle)}</div>
                           </td>
                           <td>
                             <div style="font-weight:600" class="od-num">${esc(fmtLoadStamp(gap.prevDelDate, gap.prevDelTime))}</div>
@@ -5468,8 +5494,8 @@
                             ${gap.nextLoad.statusNote ? `<div class="mut" style="font-size:12px;margin-top:3px">Next load note: ${esc(gap.nextLoad.statusNote)}</div>` : ''}
                           </td>
                           <td class="act" style="white-space:nowrap">
-                            <button type="button" class="sm" data-ai-inspect-unit="${esc(truck.unit)}" data-ai-inspect-gap="${esc(gap.id)}">Inspect</button>
-                            <button type="button" class="sm pri" data-ai-log-unit="${esc(truck.unit)}" data-ai-log-gap="${esc(gap.id)}">+ Log</button>
+                            <button type="button" class="sm" data-ai-inspect-chat="${esc(truck.chatId)}" data-ai-inspect-gap="${esc(gap.id)}">Inspect</button>
+                            <button type="button" class="sm pri" data-ai-log-chat="${esc(truck.chatId)}" data-ai-log-gap="${esc(gap.id)}">+ Log</button>
                           </td>
                         </tr>`;
                       })
@@ -5482,7 +5508,7 @@
       </section>`
           : `<div class="od-card od-empty">
               <h3>Ready to audit pinned loads</h3>
-              <p>Pick a truck (e.g. <strong>TR 102</strong>) or <strong>All Trucks</strong>, choose a date range like Dec 1 – Dec 10 or Dec 1 – Dec 30, and click <strong>Analyze</strong> to generate the AI Load Gap Matrix.</p>
+              <p>Check one or more Telegram groups above (active trucks, inactive trucks, new drivers, or any other group), pick a date range like Dec 1 – Dec 10 or Dec 1 – Dec 30, and click <strong>Analyze</strong> to generate the AI Load Gap Matrix.</p>
             </div>`
       }
     `;
@@ -5490,9 +5516,7 @@
     // Wire Saved Audits bar (0 AI tokens!)
     container.querySelectorAll('[data-ai-saved-chat]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        ai.scope = 'single';
-        ai.chatId = btn.dataset.aiSavedChat;
-        ai.unit = btn.dataset.aiSavedUnit;
+        ai.selectedChatIds = [btn.dataset.aiSavedChat];
         ai.error = '';
         saveAiAuditPrefs();
         await loadSavedAiAudit(container);
@@ -5502,32 +5526,55 @@
 
     container.querySelectorAll('[data-ai-saved-all]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        ai.scope = 'all';
+        ai.selectedChatIds = savedTrucks.map((s) => s.chatId);
         ai.error = '';
         saveAiAuditPrefs();
-        await loadSavedAiAudit(container, { scope: 'all' });
+        await loadSavedAiAudit(container, { allSaved: true });
         paintAiAudit(container);
       });
     });
 
-    // Wire controls
-    container.querySelectorAll('[data-ai-scope]').forEach((btn) => {
+    // Wire Multi-Group Picker
+    document.getElementById('odAiGrpSearch')?.addEventListener('input', (e) => {
+      ai.groupSearch = e.target.value;
+      paintAiAudit(container);
+      const inp = document.getElementById('odAiGrpSearch');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    });
+
+    container.querySelectorAll('[data-ai-pick]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        ai.scope = btn.dataset.aiScope;
+        const mode = btn.dataset.aiPick;
+        if (mode === 'all') {
+          ai.selectedChatIds = groups.map((g) => g.chatId);
+        } else if (mode === 'active') {
+          ai.selectedChatIds = groups.filter((g) => g.isTruckGroup && !g.inactive).map((g) => g.chatId);
+        } else if (mode === 'inactive') {
+          ai.selectedChatIds = groups.filter((g) => g.inactive).map((g) => g.chatId);
+        } else if (mode === 'clear') {
+          ai.selectedChatIds = [];
+        }
+        saveAiAuditPrefs();
+        const loaded = await loadSavedAiAudit(container);
+        if (!loaded && !ai.selectedChatIds.length) ai.result = null;
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-ai-gchk]').forEach((chk) => {
+      chk.addEventListener('change', async () => {
+        const id = chk.dataset.aiGchk;
+        const set = new Set(ai.selectedChatIds || []);
+        if (chk.checked) set.add(id);
+        else set.delete(id);
+        ai.selectedChatIds = [...set];
         saveAiAuditPrefs();
         await loadSavedAiAudit(container);
         paintAiAudit(container);
       });
-    });
-
-    document.getElementById('odAiTruckSel')?.addEventListener('change', async (e) => {
-      const opt = e.target.selectedOptions?.[0];
-      ai.chatId = e.target.value;
-      ai.unit = opt?.dataset?.unit || '';
-      saveAiAuditPrefs();
-      const loaded = await loadSavedAiAudit(container);
-      if (!loaded) ai.result = null;
-      paintAiAudit(container);
     });
 
     document.getElementById('odAiFrom')?.addEventListener('change', async (e) => {
@@ -5591,22 +5638,20 @@
     });
 
     document.getElementById('odAiRunBtn')?.addEventListener('click', async () => {
+      if (!ai.selectedChatIds?.length) return;
       ai.error = '';
       ai.running = true;
       saveAiAuditPrefs();
       paintAiAudit(container);
       try {
         const out = await api('/offdays/ai-audit/analyze', 'POST', {
-          scope: ai.scope,
-          unit: ai.scope === 'single' ? ai.unit : undefined,
-          chatId: ai.scope === 'single' ? ai.chatId : undefined,
+          chatIds: ai.selectedChatIds,
           fromDate: ai.fromDate,
           toDate: ai.toDate,
           maxGapHours: ai.maxGapHours,
           refreshTelegram: ai.refreshTelegram,
         });
         ai.result = out;
-        // Refresh savedTrucks list so the newly audited truck appears in the Saved Audits bar immediately
         try {
           ai.groups = await api('/offdays/ai-audit/groups');
         } catch {}
@@ -5659,12 +5704,12 @@
       el.addEventListener('mouseleave', hideTip);
     });
 
-    const truckByUnit = new Map((res?.trucks || []).map((t) => [t.unit, t]));
+    const truckByChat = new Map((res?.trucks || []).map((t) => [t.chatId, t]));
 
-    container.querySelectorAll('[data-ai-cell-unit]').forEach((btn) => {
+    container.querySelectorAll('[data-ai-cell-chat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         hideTip();
-        const t = truckByUnit.get(btn.dataset.aiCellUnit);
+        const t = truckByChat.get(btn.dataset.aiCellChat);
         const dt = btn.dataset.aiCellDate;
         if (t) openAiAuditDetailDrawer(t, { date: dt });
       });
@@ -5672,7 +5717,7 @@
 
     container.querySelectorAll('[data-ai-inspect-gap]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const t = truckByUnit.get(btn.dataset.aiInspectUnit);
+        const t = truckByChat.get(btn.dataset.aiInspectChat);
         const g = (t?.gaps || []).find((x) => x.id === btn.dataset.aiInspectGap);
         if (t && g) openAiAuditDetailDrawer(t, { gap: g });
       });
@@ -5680,7 +5725,7 @@
 
     container.querySelectorAll('[data-ai-log-gap]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const t = truckByUnit.get(btn.dataset.aiLogUnit);
+        const t = truckByChat.get(btn.dataset.aiLogChat);
         const g = (t?.gaps || []).find((x) => x.id === btn.dataset.aiLogGap);
         if (t && g) openLogDrawerForGap(t, g);
       });
@@ -5754,7 +5799,7 @@
     dr.innerHTML = `
       <div class="od-drawer-head">
         <div>
-          <h2>TR ${esc(truck.unit)} ${truck.driver ? `· ${esc(truck.driver)}` : ''}</h2>
+          <h2>${esc(truck.unit ? `TR ${truck.unit}` : truck.chatTitle)}${truck.driver ? ` · ${esc(truck.driver)}` : ''}</h2>
           <div class="mut" style="font-size:12.5px">
             ${date ? esc(fmtWeekdayDate(date)) : 'Gap Inspection'} · TG: ${esc(truck.chatTitle)}
           </div>

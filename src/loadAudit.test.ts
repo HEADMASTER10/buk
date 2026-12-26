@@ -5,6 +5,7 @@ import {
   buildLoadAuditXlsx,
   cachedLoadFromRow,
   cachedLoadToRow,
+  discoverTruckGroups,
   extractLoadRegex,
   extractUnitFromChatTitle,
   normalizeDateYmd,
@@ -65,10 +66,90 @@ describe('AI Load Audit — Chat Matching & Normalization', () => {
     assert.equal(extractUnitFromChatTitle('TR-102 Dispatch', known), '102');
     assert.equal(extractUnitFromChatTitle('Unit 126B Mike', known), '126B');
     assert.equal(extractUnitFromChatTitle('ALTUM 304 Byron', known), '304');
+    assert.equal(extractUnitFromChatTitle('Inactive ALT 306 Shawndrae Guidry', known), '306');
+    assert.equal(extractUnitFromChatTitle('Sirius 305 Alberto Gonzalez Altum', known), '305');
     assert.equal(extractUnitFromChatTitle('S009 Team', known), 'S009');
     assert.equal(extractUnitFromChatTitle('BUK charges', known), null);
     assert.equal(extractUnitFromChatTitle('BUK REIMBURSEMENTS', known), null);
     assert.equal(extractUnitFromChatTitle('General', known), null);
+  });
+
+  it('discovers ALL Telegram groups (active trucks, inactive trucks, new drivers, and non-truck groups) sorted cleanly', () => {
+    const snaps = [
+      {
+        chatId: '-1001',
+        chatTitle: 'BUK charges',
+        messageId: 1,
+        text: 'charge',
+        editDate: 0,
+        messageUrl: null,
+        lastScannedAt: '2026-12-25T10:00:00Z',
+      },
+      {
+        chatId: '-1002',
+        chatTitle: 'Inactive ALT 306 Shawndrae Guidry',
+        messageId: 2,
+        text: 'load',
+        editDate: 0,
+        messageUrl: null,
+        lastScannedAt: '2026-12-25T10:00:00Z',
+      },
+      {
+        chatId: '-1003',
+        chatTitle: 'BUK 102 EDWARD MOORE',
+        messageId: 3,
+        text: 'load',
+        editDate: 0,
+        messageUrl: null,
+        lastScannedAt: '2026-12-25T10:00:00Z',
+      },
+      {
+        chatId: '-1004',
+        chatTitle: 'Sirius 306 New Driver',
+        messageId: 4,
+        text: 'load',
+        editDate: 0,
+        messageUrl: null,
+        lastScannedAt: '2026-12-25T10:00:00Z',
+      },
+    ];
+    const groups = discoverTruckGroups(
+      snaps,
+      new Set(['102', '306']),
+      new Map([['102', 'Edward Moore']]),
+      new Set(['102']) // only 102 is currently active in fleet sheet
+    );
+    assert.equal(groups.length, 4);
+    // Order: Active truck (102) -> Inactive trucks (306 inactive title & 306 not in activeUnits) -> Other group (BUK charges)
+    assert.equal(groups[0].chatId, '-1003');
+    assert.equal(groups[0].unit, '102');
+    assert.equal(groups[0].isTruckGroup, true);
+    assert.equal(groups[0].inactive, false);
+
+    assert.equal(groups[1].unit, '306');
+    assert.equal(groups[1].isTruckGroup, true);
+    assert.equal(groups[1].inactive, true);
+
+    assert.equal(groups[2].unit, '306');
+    assert.equal(groups[2].isTruckGroup, true);
+    assert.equal(groups[2].inactive, true);
+
+    assert.equal(groups[3].chatId, '-1001');
+    assert.equal(groups[3].unit, '');
+    assert.equal(groups[3].isTruckGroup, false);
+
+    // Distinct chatIds sharing unit 306 must produce distinct gap IDs
+    const loadsA = [
+      makeLoad({ chatId: '-1002', unit: '306', messageId: 10, puDate: '2026-12-01', puTime: '08:00', delDate: '2026-12-01', delTime: '12:00' }),
+      makeLoad({ chatId: '-1002', unit: '306', messageId: 11, puDate: '2026-12-03', puTime: '08:00', delDate: '2026-12-03', delTime: '14:00' }),
+    ];
+    const loadsB = [
+      makeLoad({ chatId: '-1004', unit: '306', messageId: 10, puDate: '2026-12-01', puTime: '08:00', delDate: '2026-12-01', delTime: '12:00' }),
+      makeLoad({ chatId: '-1004', unit: '306', messageId: 11, puDate: '2026-12-03', puTime: '08:00', delDate: '2026-12-03', delTime: '14:00' }),
+    ];
+    const resA = analyzeTruckLoads({ unit: '306', driver: '', chatId: '-1002', chatTitle: 'Inactive ALT 306', pinnedTotal: 2, loads: loadsA, fromDate: '2026-12-01', toDate: '2026-12-10' });
+    const resB = analyzeTruckLoads({ unit: '306', driver: '', chatId: '-1004', chatTitle: 'Sirius 306 New Driver', pinnedTotal: 2, loads: loadsB, fromDate: '2026-12-01', toDate: '2026-12-10' });
+    assert.notEqual(resA.gaps[0].id, resB.gaps[0].id);
   });
 
   it('normalizes 12h/24h times and date strings cleanly', () => {
