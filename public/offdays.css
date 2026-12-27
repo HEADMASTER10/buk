@@ -2198,3 +2198,38 @@ html[data-theme="dark"] .od-ai-logged-mark {
 .od-ai-g-cnt {
   color: var(--mut);
 }
+
+/* Inline Off-Day Tagging inside AI Load Audit */
+.od-ai-cell.tagged-empty {
+  opacity: 1;
+  font-weight: 700;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+}
+
+.od-ai-existing-tags {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.od-ai-tag-item {
+  background: var(--s1);
+  border: 1px solid var(--line-soft);
+  border-left: 3.5px solid var(--p-color, var(--acc));
+  border-radius: 8px;
+  padding: 9px 11px;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.od-ai-tag-item.editing {
+  border-color: var(--acc);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--acc) 22%, transparent);
+}
+
+.od-ai-tag-card {
+  border-color: color-mix(in srgb, var(--acc) 35%, var(--line));
+}

@@ -327,6 +327,13 @@ describe('AI Load Audit — 8-Hour Gap, After-4PM Overnight & 2-Day Backwards Ma
     assert.equal(res.cells.find((c) => c.date === '2026-12-09')?.status, 'flagged_major');
     assert.equal(res.cells.find((c) => c.date === '2026-12-10')?.status, 'flagged_major');
     assert.equal(res.cells.find((c) => c.date === '2026-12-09')?.hasLoggedOffday, true);
+    const loggedRef = res.cells.find((c) => c.date === '2026-12-09')?.loggedOffdays[0];
+    assert.equal(loggedRef?.id, 'od-1');
+    assert.equal(loggedRef?.version, 1);
+    assert.equal(loggedRef?.unit, '102');
+    assert.equal(loggedRef?.reasonId, 'shp_tires_brakes');
+    assert.equal(loggedRef?.loadNo, 'L5');
+    assert.deepEqual(loggedRef?.parties, ['Shop/Truck', 'Dispatch']);
   });
 
   it('flags next-day pickup after 4 PM DEL only when gap reaches >= 24 hours', () => {

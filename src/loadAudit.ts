@@ -49,11 +49,17 @@ export interface ExtractedLoad {
 
 export interface LoggedOffdayRef {
   id: string;
+  version: number;
+  unit: string;
+  driver: string;
+  party: OffdayParty;
   parties: OffdayParty[];
+  reasonId: string;
   reasonName: string;
   startDate: string;
   endDate: string;
   ongoing: boolean;
+  loadNo: string;
   note: string;
 }
 
@@ -1136,13 +1142,20 @@ export function analyzeTruckLoads(params: {
     for (const inc of unitOffdays) {
       const iEnd = effectiveEndDate(inc, today);
       if (inc.startDate <= end && iEnd >= start) {
+        const ps = incidentParties(inc);
         out.push({
           id: inc.id,
-          parties: incidentParties(inc),
+          version: inc.version,
+          unit: inc.unit,
+          driver: inc.driver,
+          party: ps[0] ?? inc.party,
+          parties: ps,
+          reasonId: inc.reasonId,
           reasonName: reasonMap.get(inc.reasonId) ?? inc.reasonId,
           startDate: inc.startDate,
           endDate: inc.ongoing ? '' : inc.endDate || inc.startDate,
           ongoing: inc.ongoing,
+          loadNo: inc.loadNo,
           note: inc.note,
         });
       }
