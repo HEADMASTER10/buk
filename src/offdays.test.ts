@@ -816,7 +816,7 @@ describe('Off Days — Multi-Tag Equal Split (Zero Double-Counting)', () => {
 });
 
 describe('Off Days — Google Sheets Style All-Months Report (.xlsx)', () => {
-  it('generates Dashboard + monthly sheets with exact formulas, notes, chart, conditional formatting, and validation', () => {
+  it('generates Dashboard + monthly sheets with exact formulas, notes, chart, conditional formatting, and validation', async () => {
     const fleet: OffdayFleetRow[] = [
       { unit: '18', activeFrom: '2026-11-01', activeTo: '' },
       { unit: '25', activeFrom: '2026-11-01', activeTo: '' },
@@ -944,6 +944,42 @@ describe('Off Days — Google Sheets Style All-Months Report (.xlsx)', () => {
     assert.ok(rawText.includes('xl/drawings/drawing1.xml'));
     assert.ok(rawText.includes('xl/theme/theme1.xml'));
     assert.ok(rawText.includes('xl/sharedStrings.xml'));
+
+    // Decompress drawing1.xml and chart1.xml to verify strict Excel + Google Sheets chart compatibility
+    const { inflateRawSync } = await import('node:zlib');
+    const extractZipEntry = (zip: Buffer, name: string): string => {
+      let off = 0;
+      while (off + 30 <= zip.length && zip.readUInt32LE(off) === 0x04034b50) {
+        const method = zip.readUInt16LE(off + 8);
+        const cSize = zip.readUInt32LE(off + 18);
+        const nLen = zip.readUInt16LE(off + 26);
+        const eLen = zip.readUInt16LE(off + 28);
+        const eName = zip.toString('utf8', off + 30, off + 30 + nLen);
+        const dStart = off + 30 + nLen + eLen;
+        if (eName === name) {
+          const slice = zip.subarray(dStart, dStart + cSize);
+          return (method === 8 ? inflateRawSync(slice) : slice).toString('utf8');
+        }
+        off = dStart + cSize;
+      }
+      throw new Error(`Missing zip entry: ${name}`);
+    };
+
+    const drawingXml = extractZipEntry(buf, 'xl/drawings/drawing1.xml');
+    assert.ok(drawingXml.includes('<xdr:twoCellAnchor>'));
+    assert.ok(drawingXml.includes('<xdr:graphicFrame macro="">'));
+    assert.ok(drawingXml.includes('<a:graphic><a:graphicData'));
+    assert.equal(drawingXml.includes('<xdr:graphic>'), false);
+
+    const chartXml = extractZipEntry(buf, 'xl/charts/chart1.xml');
+    assert.ok(chartXml.includes('<c:barChart>'));
+    assert.ok(chartXml.includes('<c:grouping val="clustered"/>'));
+    assert.ok(chartXml.includes('<c:varyColors val="0"/>'));
+    assert.ok(chartXml.includes('<c:crosses val="autoZero"/>'));
+    assert.ok(chartXml.includes('<c:crossBetween val="between"/>'));
+    assert.ok(chartXml.includes('Days Off by Reason Across Months'));
+    assert.ok(chartXml.includes('Dashboard!$B$'));
+    assert.ok(chartXml.includes('Dashboard!$G$'));
   });
 
   it('disambiguates colliding month names across multiple years and quotes them in formulas', () => {
