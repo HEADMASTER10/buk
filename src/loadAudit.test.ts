@@ -13,7 +13,7 @@ import {
   type CachedExtraction,
   type ExtractedLoad,
 } from './loadAudit.js';
-import { readXlsxSheets, type OffdayIncident } from './offdays.js';
+import { isYmd, readXlsxSheets, type OffdayIncident } from './offdays.js';
 import { getMaxPinnedMessageId, getPinnedSnapshots, getPinnedState, initPinnedStore, markChatSeeded, upsertPinnedMessage, type PinnedBackend } from './pinned.js';
 
 function makeSnap(messageId: number, text: string) {
@@ -160,6 +160,88 @@ describe('AI Load Audit — Chat Matching & Normalization', () => {
     assert.equal(normalizeDateYmd('12/04', 2026), '2026-12-04');
     assert.equal(normalizeDateYmd('Dec 4th, 2026', 2026), '2026-12-04');
     assert.equal(normalizeDateYmd('2026-12-05'), '2026-12-05');
+
+    // Out-of-range dates & non-date ratios (e.g. 24/7, 30/01/2026) must return false/null, never throw RangeError: Invalid time value
+    assert.equal(isYmd('2026-30-01'), false);
+    assert.equal(isYmd('2026-24-07'), false);
+    assert.equal(isYmd('2026-00-01'), false);
+    assert.equal(isYmd('2026-02-30'), false);
+    assert.equal(normalizeDateYmd('30/01/2026', 2026), null);
+    assert.equal(normalizeDateYmd('24/7', 2026), null);
+    assert.equal(normalizeDateYmd('2026-30-01', 2026), null);
+    assert.equal(normalizeDateYmd('41.00-41', 2026), null);
+  });
+
+  it('handles typo dates (30/01/2026) and 24/7 facility strings without throwing Invalid time value', () => {
+    const unit112Pin = makeSnap(
+      1859,
+      `Load# 9711651
+=============
+PICK UP
+TIME: 09/29/2026 19:00
+Bay Baby Produce
+=============
+DELIVERY
+TIME : 30/01/2026 00:30 AM
+Legacy Farms`
+    );
+    const parsed112 = extractLoadRegex(unit112Pin, '112', 2026);
+    assert.equal(parsed112.isLoad, true);
+    assert.equal(parsed112.puDate, '2026-09-29');
+    assert.equal(parsed112.puTime, '19:00');
+    assert.equal(parsed112.delDate, null);
+
+    const straight247Pin = makeSnap(
+      747,
+      `Load# 25039569
+=============
+PICK UP
+TIME: 12/18/2026 @ 4:00 PM
+=============
+DELIVERY
+TIME: STRAIGHT 24/7`
+    );
+    const parsed247 = extractLoadRegex(straight247Pin, '997', 2026);
+    assert.equal(parsed247.isLoad, true);
+    assert.equal(parsed247.puDate, '2026-12-18');
+    assert.equal(parsed247.delDate, null);
+
+    const fcfsWithDatePin = makeSnap(
+      748,
+      `Load# 25039570
+PICK UP: 12/18/2026 08:00 AM
+DELIVERY: FCFS 24/7 12/19`
+    );
+    const parsedFcfs = extractLoadRegex(fcfsWithDatePin, '997', 2026);
+    assert.equal(parsedFcfs.puDate, '2026-12-18');
+    assert.equal(parsedFcfs.delDate, '2026-12-19');
+
+    // Malformed dates in cached rows or passed directly to analyzeTruckLoads must not throw
+    const badRow = [
+      '112', 'Inactive BUK 112 SCOTT HUDSON', '9711651',
+      '2026-09-29', '19:00', '2026-30-01', '00:30',
+      '', '', '', '', true, 'medium', 'groq', '', '2026-12-28T00:00:00Z',
+      '-1004467355525:1859:abc', '-1004467355525', 1859, 'abc',
+    ];
+    const restoredBad = cachedLoadFromRow(badRow);
+    assert.ok(restoredBad);
+    assert.equal(restoredBad.data.puDate, '2026-09-29');
+    assert.equal(restoredBad.data.delDate, null);
+
+    const analyzed = analyzeTruckLoads({
+      unit: '112',
+      driver: 'Scott Hudson',
+      chatId: '-1004467355525',
+      chatTitle: 'Inactive BUK 112 SCOTT HUDSON',
+      pinnedTotal: 2,
+      loads: [
+        makeLoad({ messageId: 1859, puDate: '2026-12-01', delDate: '2026-30-01' }),
+        makeLoad({ messageId: 1860, puDate: '2026-12-03', delDate: '2026-12-04' }),
+      ],
+      fromDate: '2026-12-01',
+      toDate: '2026-12-10',
+    });
+    assert.equal(analyzed.loadsInRange.length, 2);
   });
 
   it('extracts PU/DEL dates & times via regex fallback and ignores non-load pins', () => {

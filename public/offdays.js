@@ -181,7 +181,9 @@
 
   const shiftDateYmd = (ymd, deltaDays) => {
     if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
-    return new Date(Date.parse(ymd + 'T00:00:00Z') + deltaDays * 86400000).toISOString().slice(0, 10);
+    const ms = Date.parse(ymd + 'T00:00:00Z');
+    if (!Number.isFinite(ms)) return ymd;
+    return new Date(ms + deltaDays * 86400000).toISOString().slice(0, 10);
   };
 
   const resolveSelectedWeek = (weeks) => {

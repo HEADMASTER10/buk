@@ -201,6 +201,7 @@ export const LATE_DELIVERY_CUTOFF_HOUR = 16; // 4:00 PM — deliveries at/after 
 export function unixSecToETDateTime(sec: number | undefined): { date: string; time: string } | null {
   if (!sec || !Number.isFinite(sec) || sec <= 0) return null;
   const d = new Date(sec * 1000);
+  if (!Number.isFinite(d.getTime())) return null;
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/New_York',
     year: 'numeric',
@@ -443,23 +444,23 @@ function extractDateTimeFromSegment(
   let time: string | null = null;
 
   const datePatterns = [
-    /\b(20\d{2}-\d{2}-\d{2})\b/,
-    /\b(\d{1,3}\/\d{1,2}\/(?:20)?\d{2})\b/,
-    /\b(\d{1,2}-\d{1,2}-(?:20)?\d{2})\b/,
-    /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*20\d{2})?)\b/i,
-    /\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s*20\d{2})?)\b/i,
-    /\b(\d{1,2}\/\d{1,2})\b/,
+    /\b(20\d{2}-\d{2}-\d{2})\b/g,
+    /\b(\d{1,3}\/\d{1,2}\/(?:20)?\d{2})\b/g,
+    /\b(\d{1,2}-\d{1,2}-(?:20)?\d{2})\b/g,
+    /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*20\d{2})?)\b/gi,
+    /\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s*20\d{2})?)\b/gi,
+    /\b(\d{1,2}\/\d{1,2})\b/g,
   ];
 
   for (const re of datePatterns) {
-    const m = re.exec(cleanSeg);
-    if (m) {
+    for (const m of cleanSeg.matchAll(re)) {
       const parsed = normalizeDateYmd(m[1], hintYear);
       if (parsed) {
         date = parsed;
         break;
       }
     }
+    if (date) break;
   }
 
   // Time: handle ranges like "08:00-14:00" or single time "10:00 PM", "22:00", "8am"
@@ -689,10 +690,10 @@ export function cachedLoadFromRow(r: unknown[]): CachedExtraction | null {
   const textHash = strCell(r[19]);
   if (!cacheKey || !chatId || !Number.isFinite(messageId) || !textHash) return null;
 
-  const puDate = strCell(r[3]) || null;
-  const puTime = strCell(r[4]) || null;
-  const delDate = strCell(r[5]) || null;
-  const delTime = strCell(r[6]) || null;
+  const puDate = normalizeDateYmd(strCell(r[3])) || null;
+  const puTime = normalizeTime24(strCell(r[4])) || null;
+  const delDate = normalizeDateYmd(strCell(r[5])) || null;
+  const delTime = normalizeTime24(strCell(r[6])) || null;
   const confRaw = strCell(r[12]).toLowerCase();
   const confidence: ExtractedLoad['confidence'] =
     confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : 'medium';
@@ -949,10 +950,9 @@ export async function extractLoadsForSnapshots(
       results.push(restored);
       continue;
     }
-    const y =
-      (snap.editDate > 0 ? new Date(snap.editDate * 1000).getUTCFullYear() : 0) ||
-      hintYear ||
-      Number(todayET().slice(0, 4));
+    const editD = snap.editDate > 0 ? new Date(snap.editDate * 1000) : null;
+    const editYear = editD && Number.isFinite(editD.getTime()) ? editD.getUTCFullYear() : 0;
+    const y = editYear || hintYear || Number(todayET().slice(0, 4));
     if (opts?.cacheOnly) {
       // Export / read-only mode: never spend AI tokens
       results.push(extractLoadRegex(snap, unit, y));
@@ -1165,19 +1165,24 @@ export function analyzeTruckLoads(params: {
 
   // 1. Keep valid loads sorted chronologically
   const validLoads = params.loads
-    .filter((l) => l.isLoad && Boolean(l.puDate || l.delDate))
+    .filter((l) => l.isLoad)
     .map((l) => {
-      const puD = l.puDate || l.delDate!;
-      const delD = l.delDate || l.puDate!;
+      const rawPu = l.puDate && isYmd(l.puDate) ? l.puDate : null;
+      const rawDel = l.delDate && isYmd(l.delDate) ? l.delDate : null;
+      if (!rawPu && !rawDel) return null;
+      const puD = rawPu || rawDel!;
+      const delD = rawDel || rawPu!;
+      const safeDelD = delD >= puD ? delD : puD;
       // Sanity: if delDate < puDate due to typo/year wrap, keep original fields but sort safely
       return {
         ...l,
         puDate: puD,
-        delDate: delD >= puD ? delD : puD,
+        delDate: safeDelD,
         puDateTime: `${puD}T${l.puTime ?? '00:00'}`,
-        delDateTime: `${(delD >= puD ? delD : puD)}T${l.delTime ?? '00:00'}`,
+        delDateTime: `${safeDelD}T${l.delTime ?? '00:00'}`,
       };
     })
+    .filter((l): l is NonNullable<typeof l> => l !== null)
     .sort(
       (a, b) =>
         (a.puDateTime ?? '').localeCompare(b.puDateTime ?? '') ||

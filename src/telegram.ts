@@ -514,6 +514,7 @@ export async function fetchAuditPinnedMessages(
     messageId: number;
     text: string;
     editDate: number;
+    msgDate?: number;
     senderName?: string;
     messageUrl: string | null;
     lastScannedAt: string;
@@ -561,6 +562,7 @@ export async function fetchAuditPinnedMessages(
     messageId: number;
     text: string;
     editDate: number;
+    msgDate?: number;
     senderName?: string;
     messageUrl: string | null;
     lastScannedAt: string;
@@ -592,6 +594,7 @@ export async function fetchAuditPinnedMessages(
             messageId: msg.id,
             text,
             editDate: Number(msg.editDate ?? 0),
+            msgDate: Number(msg.date ?? 0) || undefined,
             messageUrl: buildTelegramMessageUrl(meta.entity, chatId, msg.id),
             lastScannedAt: nowIso,
           });

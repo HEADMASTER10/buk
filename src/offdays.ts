@@ -384,8 +384,11 @@ export const DEFAULT_REASONS: Array<{ id: string; party: OffdayParty; name: stri
 
 const DAY_MS = 86_400_000;
 
-export const isYmd = (s: string): boolean =>
-  /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(s + 'T00:00:00Z').toISOString().slice(0, 10) === s;
+export const isYmd = (s: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s + 'T00:00:00Z');
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s;
+};
 
 export const isYm = (s: string): boolean => /^\d{4}-(0[1-9]|1[0-2])$/.test(s);
 

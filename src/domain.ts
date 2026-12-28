@@ -61,8 +61,11 @@ export const normUnit = (v: unknown): string | null => {
 export const todayET = (d = new Date()): string =>
   new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(d);
 
-const isDate = (s: string): boolean =>
-  /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(s + 'T00:00:00Z').toISOString().slice(0, 10) === s;
+const isDate = (s: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s + 'T00:00:00Z');
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s;
+};
 
 export const weekStartOf = (ymd: string): string => {
   const t = Date.parse(ymd + 'T00:00:00Z');
