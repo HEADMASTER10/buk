@@ -421,6 +421,16 @@
             <h1>Off Days &amp; Downtime</h1>
           </div>
           <div class="od-topbar-actions">
+            <a
+              class="od-dl-btn"
+              id="odBtnDownloadReport"
+              href="/api/offdays/report.xlsx"
+              download
+              title="Download all months in Google Sheets report style (Dashboard, chart, formulas, notes)"
+            >
+              <span aria-hidden="true">↓</span>
+              <span>Download Report (.xlsx)</span>
+            </a>
             <button type="button" class="od-log-cta" id="odBtnLog">
               <span aria-hidden="true">+</span>
               <span>Log incident</span>
@@ -1997,7 +2007,8 @@
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="sm" id="odBtnImport">Import Excel</button>
-            <a class="btn sm" href="${exportUrl}" download>Export Excel (.xlsx)</a>
+            <a class="btn sm pri" href="/api/offdays/report.xlsx" download title="All months in Google Sheets report style with Dashboard, chart, formulas &amp; notes">Download Full Report (.xlsx)</a>
+            <a class="btn sm" href="${exportUrl}" download title="Raw filtered incidents list">Export Filtered (.xlsx)</a>
           </div>
         </div>
       </div>
@@ -2615,9 +2626,11 @@
           </div>
 
           <div class="od-card">
-            <h3 class="od-card-title">Import Excel Report</h3>
+            <h3 class="od-card-title">Excel Report (Import &amp; Download)</h3>
+            <p class="od-card-sub">Download all months in the exact Google Sheets report layout (Dashboard, chart, formulas, conditional colors &amp; notes), or import an existing workbook.</p>
             <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
-              <button type="button" class="pri" id="odSetImport">Open Excel Importer</button>
+              <a class="btn pri" href="/api/offdays/report.xlsx" download>↓ Download Full Report (.xlsx)</a>
+              <button type="button" id="odSetImport">Open Excel Importer</button>
             </div>
           </div>
         </section>

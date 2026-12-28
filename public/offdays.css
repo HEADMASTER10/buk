@@ -78,6 +78,26 @@
   transition: transform 0.12s ease, background 0.15s ease;
 }
 
+.od-dl-btn {
+  background: var(--btn-bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-weight: 600;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  text-decoration: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.od-dl-btn:hover {
+  background: var(--s3);
+  border-color: var(--btn-hover-border);
+}
+
 .od-log-cta:hover {
   background: var(--acc-hover);
   border-color: var(--acc-hover);

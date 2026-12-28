@@ -9,6 +9,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { UserError, clean, natCompare, normUnit, todayET, weekStartOf } from './domain.js';
+import { buildGoogleSheetsOffdaysXlsx } from './offdaysReportXlsx.js';
+
+export { buildGoogleSheetsOffdaysXlsx };
 
 // ───────────────────────── Constants & Types ─────────────────────────
 
@@ -4620,6 +4623,37 @@ export function registerOffdays(app: Express): void {
       });
 
       const fname = `offdays-report-${month || today}.xlsx`;
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+      res.send(xlsxBuf);
+    })
+  );
+
+  // Export ALL months in exact Google Sheets report style (Dashboard, chart, monthly tabs, formulas, notes)
+  app.get(
+    '/api/offdays/report.xlsx',
+    h((req, res) => {
+      const today = todayET();
+      const monthsParam = typeof req.query.months === 'string' ? req.query.months.trim() : '';
+      const months = monthsParam
+        ? monthsParam
+            .split(',')
+            .map((m) => m.trim())
+            .filter((m) => isYm(m))
+        : undefined;
+
+      const xlsxBuf = buildGoogleSheetsOffdaysXlsx({
+        incidents: [...odState.latest.values()],
+        fleet: odState.fleet,
+        reasons: odState.reasons,
+        today,
+        months: months && months.length ? months : undefined,
+      });
+
+      const fname = `OFF DAYS REPORT - ${today}.xlsx`;
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'

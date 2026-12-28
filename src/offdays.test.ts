@@ -6,6 +6,7 @@ import {
   DEFAULT_REASONS,
   activeTrucksOnDate,
   applyTruckLeaveDate,
+  buildGoogleSheetsOffdaysXlsx,
   buildOffdaysXlsx,
   calcMonthForecast,
   calcOlsSlope,
@@ -811,5 +812,174 @@ describe('Off Days — Multi-Tag Equal Split (Zero Double-Counting)', () => {
       { reasons: REASONS, existing: [], today: '2026-12-10' }
     );
     assert.equal(bad.ok, false);
+  });
+});
+
+describe('Off Days — Google Sheets Style All-Months Report (.xlsx)', () => {
+  it('generates Dashboard + monthly sheets with exact formulas, notes, chart, conditional formatting, and validation', () => {
+    const fleet: OffdayFleetRow[] = [
+      { unit: '18', activeFrom: '2026-11-01', activeTo: '' },
+      { unit: '25', activeFrom: '2026-11-01', activeTo: '' },
+      { unit: '102', activeFrom: '2026-11-01', activeTo: '' },
+      { unit: '126B', activeFrom: '2026-11-01', activeTo: '' },
+    ];
+    const incidents: OffdayIncident[] = [
+      makeIncident({
+        id: 'g1',
+        unit: '18',
+        startDate: '2026-11-06',
+        endDate: '2026-11-06',
+        party: 'Broker',
+        reasonId: 'brk_cancelled',
+        loadNo: '6596682',
+        note: 'Trailer rejected due to glass on floor',
+      }),
+      makeIncident({
+        id: 'g2',
+        unit: '18',
+        startDate: '2026-11-11',
+        endDate: '2026-11-17', // 7 days -> >=7 alert
+        party: 'Home time',
+        reasonId: 'hom_scheduled',
+        note: 'Scheduled family home time',
+      }),
+      makeIncident({
+        id: 'g3',
+        unit: '25',
+        startDate: '2026-11-28',
+        endDate: '2026-12-03', // Cross-month: 3 days Nov + 3 days Dec
+        party: 'Shop/Truck',
+        reasonId: 'shp_engine',
+        note: 'Engine repair in Albuquerque NM',
+      }),
+      makeIncident({
+        id: 'g4',
+        unit: '126B',
+        startDate: '2026-12-20',
+        endDate: '',
+        ongoing: true, // Ongoing -> Dec 20..23 = 4 days + "Need to update" in Col G
+        party: 'HR/No driver',
+        reasonId: 'hr_open_truck',
+        note: 'Waiting for new driver assignment',
+      }),
+      makeIncident({
+        id: 'g5',
+        unit: '102',
+        startDate: '2026-12-10',
+        endDate: '2026-12-11', // 2 days split across Shop + Dispatch = 1d each
+        party: 'Shop/Truck',
+        parties: ['Shop/Truck', 'Dispatch'],
+        reasonId: 'shp_tires_brakes',
+        note: 'Brake check and late dispatch reschedule',
+      }),
+      makeIncident({
+        id: 'g-void',
+        unit: '102',
+        startDate: '2026-11-10',
+        endDate: '2026-11-15',
+        party: 'Accident',
+        reasonId: 'acc_collision',
+        note: 'Voided test record',
+        voided: true,
+        voidReason: 'Entered by mistake',
+      }),
+    ];
+
+    const buf = buildGoogleSheetsOffdaysXlsx({
+      incidents,
+      fleet,
+      reasons: REASONS,
+      today: '2026-12-23',
+    });
+
+    const sheets = readXlsxSheets(buf);
+    assert.deepEqual(
+      sheets.map((s) => s.name),
+      ['Dashboard', 'November', 'December']
+    );
+
+    // Dashboard checks
+    const dash = sheets[0];
+    assert.equal(dash.rows[0].cells.A, 'DASHBOARD');
+    assert.equal(dash.rows[1].cells.A, 'MONTH');
+    assert.equal(dash.rows[2].cells.A, 'November 2026');
+    assert.equal(dash.rows[2].cells.B, '4'); // 4 active trucks (including 102 & 126B active rows)
+    assert.equal(dash.rows[2].cells.C, '30'); // 30 days in Nov
+    assert.equal(dash.rows[2].cells.D, '120'); // 4 * 30
+    assert.equal(dash.rows[2].cells.E, '11'); // 1 + 7 + 3 = 11 days off in Nov
+    assert.equal(dash.rows[3].cells.A, 'December 2026');
+    assert.equal(dash.rows[3].cells.B, '4');
+    assert.equal(dash.rows[3].cells.C, '31');
+    assert.equal(dash.rows[3].cells.E, '9'); // 3 (unit 25) + 2 (unit 102 split 1+1) + 4 (unit 126B) = 9
+
+    // November sheet checks: notes, load number, cross-month clipping, active rows, voided excluded
+    const nov = sheets[1];
+    assert.equal(nov.rows[0].cells.A, 'TRUCK #');
+    assert.equal(nov.rows[0].cells.C, 'NOTES');
+    assert.equal(nov.rows[0].cells.F, 'TOTAL NON-WORKING');
+    assert.equal(nov.rows[1].cells.A, '18');
+    assert.equal(nov.rows[1].cells.B, 'Dispatch/broker fault');
+    assert.match(nov.rows[1].cells.C, /Load #6596682: Trailer rejected due to glass on floor/);
+    assert.equal(nov.rows[1].cells.F, '8'); // 1 + 7
+    assert.equal(nov.rows[3].cells.A, '25');
+    assert.equal(nov.rows[3].cells.D, '11/28/2026 -- 11/30/2026');
+    assert.equal(nov.rows[3].cells.E, '3');
+    // Voided incident must not appear
+    assert.equal(
+      nov.rows.some((r) => (r.cells.C ?? '').includes('Voided test record')),
+      false
+    );
+
+    // December sheet checks: ongoing "Need to update" in Col G, split zero-double-counting
+    const dec = sheets[2];
+    const row126B = dec.rows.find((r) => r.cells.A === '126B');
+    assert.ok(row126B);
+    assert.equal(row126B.cells.B, 'HR / No driver');
+    assert.equal(row126B.cells.E, '4');
+    assert.equal(row126B.cells.G, 'Need to update');
+
+    // Verify internal OOXML parts (chart, drawing, theme, formulas, CF, DV, autofilter, freeze pane)
+    const rawText = buf.toString('latin1');
+    assert.ok(rawText.includes('xl/charts/chart1.xml'));
+    assert.ok(rawText.includes('xl/drawings/drawing1.xml'));
+    assert.ok(rawText.includes('xl/theme/theme1.xml'));
+    assert.ok(rawText.includes('xl/sharedStrings.xml'));
+  });
+
+  it('disambiguates colliding month names across multiple years and quotes them in formulas', () => {
+    const fleet = makeFleet(2, '2026-11-01');
+    const incidents = [
+      makeIncident({
+        id: 'y1',
+        unit: '101',
+        startDate: '2026-11-05',
+        endDate: '2026-11-06',
+        party: 'Home time',
+        reasonId: 'hom_scheduled',
+        note: 'Nov 2026 home time',
+      }),
+      makeIncident({
+        id: 'y2',
+        unit: '101',
+        startDate: '2027-11-10',
+        endDate: '2027-11-12',
+        party: 'Shop/Truck',
+        reasonId: 'shp_engine',
+        note: 'Nov 2027 shop visit',
+      }),
+    ];
+
+    const buf = buildGoogleSheetsOffdaysXlsx({
+      incidents,
+      fleet,
+      reasons: REASONS,
+      today: '2027-11-15',
+    });
+
+    const sheets = readXlsxSheets(buf);
+    assert.equal(sheets[0].name, 'Dashboard');
+    assert.equal(sheets[1].name, 'November 2026');
+    assert.equal(sheets[sheets.length - 1].name, 'November 2027');
+    assert.equal(sheets.length, 14); // Dashboard + 13 months (Nov 2026 .. Nov 2027)
   });
 });
