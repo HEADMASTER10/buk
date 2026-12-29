@@ -88,12 +88,25 @@
       toDate: '',
       maxGapHours: 8,
       refreshTelegram: false,
+      aiEngine: 'local', // 'local' | 'groq' (for PU/DEL extraction; full chat ALWAYS uses local)
+      scanFullChat: true,
+      enableOcr: true,
+      showBridgeSettings: false,
+      bridgeSaving: false,
+      bridgeMsg: '',
       running: false,
       error: '',
       result: null,
       matrixOnlyFlagged: false,
       matrixSearch: '',
       gapFilter: 'flagged', // 'flagged' | 'flagged_overnight' | 'all'
+      proposalFilter: 'pending', // 'pending' | 'sure' | 'unsure' | 'already_logged'
+      selectedProposalIds: [],
+      dismissedProposalIds: [],
+      expandedEvidenceIds: [],
+      proposalDrafts: {},
+      approvingBusy: false,
+      approveError: '',
     },
     incFilter: {
       q: '',
@@ -4957,9 +4970,30 @@
           fromDate: ai.fromDate,
           toDate: ai.toDate,
           maxGapHours: ai.maxGapHours,
+          aiEngine: ai.aiEngine,
+          scanFullChat: ai.scanFullChat,
+          enableOcr: ai.enableOcr,
         })
       );
     } catch {}
+  }
+
+  function getProposalDraft(p) {
+    const ai = state.aiAudit;
+    if (!ai.proposalDrafts[p.id]) {
+      ai.proposalDrafts[p.id] = {
+        unit: p.unit || '',
+        driver: p.driver || '',
+        startDate: p.startDate || '',
+        endDate: p.endDate || p.startDate || '',
+        hoursLost: p.hoursLost != null ? String(p.hoursLost) : '',
+        parties: Array.isArray(p.parties) && p.parties.length ? p.parties.slice() : ['Dispatch'],
+        reasonId: p.reasonId || '',
+        loadNo: p.loadNo || '',
+        note: p.note || '',
+      };
+    }
+    return ai.proposalDrafts[p.id];
   }
 
   async function loadSavedAiAudit(container, opts = {}) {
@@ -5022,6 +5056,17 @@
     try {
       const out = await api(`/offdays/ai-audit/saved?${qs.toString()}`);
       if (out && Array.isArray(out.trucks) && out.trucks.length) {
+        // Preserve full-chat proposals & chatSummary from current session while updating matrix + logged status
+        const prevProposals = ai.result?.proposals;
+        const prevChatSummary = ai.result?.chatSummary;
+        const prevLocalAi = ai.result?.localAi;
+        const prevEngine = ai.result?.aiEngineUsed;
+        if (Array.isArray(prevProposals) && prevProposals.length) {
+          out.proposals = prevProposals;
+          out.chatSummary = prevChatSummary;
+        }
+        if (prevLocalAi) out.localAi = prevLocalAi;
+        if (prevEngine) out.aiEngineUsed = prevEngine;
         ai.result = out;
         return true;
       }
@@ -5030,6 +5075,11 @@
   }
 
   async function renderAiAudit(container, opts = {}) {
+    if (!state.bootstrap) {
+      try {
+        await loadBootstrap();
+      } catch {}
+    }
     const ai = state.aiAudit;
     const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
 
@@ -5045,6 +5095,9 @@
           ai.selectedChatIds = [prefs.chatId];
         }
         if (Number(prefs.maxGapHours) >= 1) ai.maxGapHours = Number(prefs.maxGapHours);
+        if (prefs.aiEngine === 'groq' || prefs.aiEngine === 'local') ai.aiEngine = prefs.aiEngine;
+        if (typeof prefs.scanFullChat === 'boolean') ai.scanFullChat = prefs.scanFullChat;
+        if (typeof prefs.enableOcr === 'boolean') ai.enableOcr = prefs.enableOcr;
       } else {
         const ym = state.month || today.slice(0, 7);
         const [y, m] = ym.split('-').map(Number);
@@ -5143,24 +5196,87 @@
     const unsavedSelectedCount = selectedGroups.filter((g) => g.savedCount < g.pinnedCount).length;
 
     const grpDisplayName = (g) => (g.unit ? `TR ${g.unit}` : g.chatTitle);
+    const localAiInfo = res?.localAi || groupsData?.localAi || null;
+    const localAiOnline = Boolean(localAiInfo?.online && localAiInfo?.modelReady);
+    const bs = state.bootstrap;
+    const allReasons = bs?.reasons || [];
+    const allParties = bs?.parties || [];
+
+    // Proposals state & filtering
+    const dismissedSet = new Set(ai.dismissedProposalIds || []);
+    const allProposals = (res?.proposals || []).filter((p) => !dismissedSet.has(p.id));
+    const pendingProposals = allProposals.filter((p) => p.status === 'pending');
+    const sureProposals = pendingProposals.filter((p) => p.certainty === 'sure');
+    const unsureProposals = pendingProposals.filter((p) => p.certainty === 'unsure');
+    const loggedProposals = allProposals.filter((p) => p.status === 'already_logged');
+
+    const visibleProposals = allProposals.filter((p) => {
+      if (ai.proposalFilter === 'sure') return p.status === 'pending' && p.certainty === 'sure';
+      if (ai.proposalFilter === 'unsure') return p.status === 'pending' && p.certainty === 'unsure';
+      if (ai.proposalFilter === 'already_logged') return p.status === 'already_logged';
+      return p.status === 'pending';
+    });
+
+    const selectedPropSet = new Set(
+      (ai.selectedProposalIds || []).filter((id) => pendingProposals.some((p) => p.id === id))
+    );
+    const expandedEvSet = new Set(ai.expandedEvidenceIds || []);
+    const chatSum = res?.chatSummary || null;
 
     container.innerHTML = `
       <!-- Controls Card -->
       <section class="od-card od-ai-controls">
         <div class="od-card-head" style="margin-bottom:12px">
           <div>
-            <h3 class="od-card-title">AI Pinned-Message Load &amp; Gap Audit</h3>
+            <h3 class="od-card-title">AI Telegram Load &amp; Off-Days Audit</h3>
             <p class="od-card-sub">
-              Pick any 1, multiple, or all Telegram groups (active, inactive, or new drivers). Analyzed loads are saved in Google Sheets (<code>ai_load_audit</code>) so re-opening or changing dates uses <strong>0 AI tokens</strong>.
+              Compares PU &amp; DEL dates and reads <strong>full Telegram chats (1 month+)</strong> including BOL/POD messages, timestamps, OCR &amp; CamScanner links via <strong>Local AI</strong> to propose Off Days &amp; flag uncertain days to verify with email/dispatchers.
             </p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span class="pill ${groupsData?.groqConfigured ? 'ok' : ''}" style="font-size:11.5px">
-              ${groupsData?.groqConfigured ? '● Groq AI Ready' : 'Regex Parser (No GROQ key)'}
+            <span class="pill ${localAiOnline ? 'ok' : 'warn'}" style="font-size:11.5px" title="${esc(localAiInfo?.message || 'Local AI status')}">
+              ${localAiOnline ? `● Local AI: ${esc(localAiInfo.model)}` : localAiInfo?.online ? `⚠ Model Missing (${esc(localAiInfo.model)})` : '○ Local AI Offline'}
             </span>
+            <button type="button" class="od-quick-btn ${ai.showBridgeSettings ? 'on' : ''}" id="odAiToggleBridge" title="Configure Local Ollama URL / Render-to-Laptop Bridge">
+              ⚙ Laptop Bridge
+            </button>
             <span class="pill" style="font-size:11.5px">${savedTrucks.length} saved · ${groups.length} group${groups.length === 1 ? '' : 's'}</span>
           </div>
         </div>
+
+        ${
+          ai.showBridgeSettings
+            ? `<div class="od-ai-bridge-box">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <strong style="font-size:12.5px">Local AI / Laptop Bridge Connection</strong>
+                  <span class="mut" style="font-size:11.5px">Local PC: <code>http://127.0.0.1:11434</code> · On Render: paste your laptop tunnel URL + bridge key</span>
+                </div>
+                <div class="od-ai-bridge-grid">
+                  <label class="od-ai-field" style="min-width:0">
+                    <span class="od-ai-lbl">Local AI URL</span>
+                    <input type="url" id="odAiBridgeUrl" value="${esc(localAiInfo?.url || 'http://127.0.0.1:11434')}" placeholder="http://127.0.0.1:11434 or https://your-laptop-tunnel">
+                  </label>
+                  <label class="od-ai-field" style="min-width:0">
+                    <span class="od-ai-lbl">Ollama Model</span>
+                    <input type="text" id="odAiBridgeModel" value="${esc(localAiInfo?.model || 'gemma3:4b')}" placeholder="gemma3:4b">
+                  </label>
+                  <label class="od-ai-field" style="min-width:0">
+                    <span class="od-ai-lbl">Bridge API Key (optional)</span>
+                    <input type="password" id="odAiBridgeKey" value="" placeholder="${localAiInfo?.hasApiKey ? '•••••••• (saved)' : 'Optional key for Render'}">
+                  </label>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="sm pri" id="odAiBridgeSave" ${ai.bridgeSaving ? 'disabled' : ''}>${ai.bridgeSaving ? 'Testing…' : 'Save & Test'}</button>
+                    <button type="button" class="sm" id="odAiBridgeReset" ${ai.bridgeSaving ? 'disabled' : ''}>Reset</button>
+                  </div>
+                </div>
+                ${
+                  ai.bridgeMsg || localAiInfo?.message
+                    ? `<div class="mut" style="font-size:12px">${esc(ai.bridgeMsg || localAiInfo.message)}</div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
 
         ${
           savedTrucks.length
@@ -5244,18 +5360,41 @@
           </label>
         </div>
 
+        <!-- Engine Toggle & Full-Chat / OCR Switches -->
+        <div class="od-ai-engine-bar">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="od-ai-lbl" style="margin:0">PU/DEL Engine:</span>
+            <div class="od-seg">
+              <button type="button" class="${ai.aiEngine === 'local' ? 'on' : ''}" data-ai-engine="local">Local AI (Ollama)</button>
+              <button type="button" class="${ai.aiEngine === 'groq' ? 'on' : ''}" data-ai-engine="groq" ${!groupsData?.groqConfigured ? 'title="GROQ API key not set in .env"' : ''}>Groq${groupsData?.groqConfigured ? '' : ' (off)'}</button>
+            </div>
+            <span class="mut" style="font-size:11.5px">Full TG chat &amp; BOL/POD reading always uses <strong>Local AI</strong></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+            <label class="od-switch" title="Read all Telegram messages in the date range (BOL, POD, delivery timestamps, shop/home/detention) via Local AI">
+              <input type="checkbox" id="odAiScanFullChat" ${ai.scanFullChat ? 'checked' : ''}>
+              <span>Read Full Chat &amp; BOL/POD</span>
+            </label>
+            <label class="od-switch" title="Run local OCR on POD/BOL photos, PDFs, and public CamScanner links">
+              <input type="checkbox" id="odAiEnableOcr" ${ai.enableOcr ? 'checked' : ''} ${!ai.scanFullChat ? 'disabled' : ''}>
+              <span>OCR Photos / PDFs / CamScanner</span>
+            </label>
+          </div>
+        </div>
+
         <div class="od-ai-actions-row">
           <div class="od-quick-row" style="margin:0">
             <span class="mut" style="font-size:12px;align-self:center;margin-right:2px">Quick range:</span>
-            <button type="button" class="od-quick-btn" data-ai-preset="1-10">1st – 10th</button>
-            <button type="button" class="od-quick-btn" data-ai-preset="1-20">1st – 20th</button>
-            <button type="button" class="od-quick-btn" data-ai-preset="1-30">1st – 30th</button>
-            <button type="button" class="od-quick-btn" data-ai-preset="last10">Last 10 days</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="1mo">1 Month</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="2mo">2 Months</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="3mo">3 Months</button>
             <button type="button" class="od-quick-btn" data-ai-preset="prevmo">Prev month</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="1-10">1st – 10th</button>
+            <button type="button" class="od-quick-btn" data-ai-preset="1-30">1st – 30th</button>
           </div>
 
           <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-            <label class="od-switch" title="Pull deeper pinned messages live from Telegram before analyzing">
+            <label class="od-switch" title="Re-fetch fresh pinned & chat messages live from Telegram (bypass local cache)">
               <input type="checkbox" id="odAiRefreshTg" ${ai.refreshTelegram ? 'checked' : ''}>
               <span>Refresh from TG</span>
             </label>
@@ -5265,13 +5404,13 @@
                   ? `Analyzing ${selectedGroups.length} group${selectedGroups.length === 1 ? '' : 's'}…`
                   : !selectedGroups.length
                   ? 'Select 1+ groups'
+                  : ai.scanFullChat
+                  ? `Scan &amp; Generate Off Days (${selectedGroups.length})`
                   : selectedGroups.length === 1
                   ? allSelectedFullySaved
                     ? `Check ${esc(grpDisplayName(selectedGroups[0]))} for New Pins`
                     : `Analyze ${esc(grpDisplayName(selectedGroups[0]))}`
-                  : allSelectedFullySaved
-                  ? `Check ${selectedGroups.length} Groups for New Pins`
-                  : `Analyze ${selectedGroups.length} Selected Groups${unsavedSelectedCount < selectedGroups.length ? ` (${unsavedSelectedCount} new)` : ''}`
+                  : `Analyze ${selectedGroups.length} Selected Groups`
               }
             </button>
           </div>
@@ -5283,9 +5422,13 @@
       ${
         ai.running
           ? `<div class="od-card" style="text-align:center;padding:38px 20px">
-              <div style="font-weight:600;font-size:15px;margin-bottom:6px">Extracting PU &amp; DEL dates from pinned messages…</div>
-              <div class="mut" style="font-size:13px">Comparing consecutive Delivery → Pickup timestamps (threshold: ${esc(ai.maxGapHours)}h). Cached messages return instantly.</div>
-              <div class="od-skel" style="height:12px;max-width:340px;margin:16px auto 0"></div>
+              <div style="font-weight:600;font-size:15px;margin-bottom:6px">
+                ${ai.scanFullChat ? 'Reading Telegram chats, BOL/POD attachments &amp; generating Off-Day proposals with Local AI…' : 'Extracting PU &amp; DEL dates from pinned messages…'}
+              </div>
+              <div class="mut" style="font-size:13px">
+                Comparing PU → DEL timestamps${ai.scanFullChat ? ', matching actual POD delivery times, running OCR on documents &amp; checking why loads were late' : ''}. Cached messages &amp; OCR results load instantly.
+              </div>
+              <div class="od-skel" style="height:12px;max-width:360px;margin:16px auto 0"></div>
             </div>`
           : res
           ? `
@@ -5294,33 +5437,252 @@
         <div class="od-kpi">
           <span class="od-kpi-lbl">Trucks / Loads</span>
           <span class="od-kpi-val">${res.summary.trucksAnalyzed} <span class="mut" style="font-size:15px;font-weight:500">/ ${res.summary.loadsInRange} loads</span></span>
-          <span class="od-kpi-meaning">${res.cacheHits} saved in <code>${esc(res.sheetTab || 'ai_load_audit')}</code> · ${res.newlyAnalyzed || 0} new${(res.newlyAnalyzed || 0) === 0 ? ' (0 AI tokens)' : res.groqUsed ? ' · saved' : ''}</span>
+          <span class="od-kpi-meaning">${res.cacheHits} cached · ${res.newlyAnalyzed || 0} new (${esc(res.aiEngineUsed || ai.aiEngine)})</span>
+        </div>
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">Ready to Approve (Sure)</span>
+          <span class="od-kpi-val" style="color:${sureProposals.length > 0 ? 'var(--ok)' : 'var(--mut)'}">${sureProposals.length}</span>
+          <span class="od-kpi-meaning">Clear evidence in chat / POD / OCR</span>
+        </div>
+        <div class="od-kpi">
+          <span class="od-kpi-lbl">Not Sure (Check Email/Disp)</span>
+          <span class="od-kpi-val" style="color:${unsureProposals.length > 0 ? 'var(--warn)' : 'var(--ok)'}">${unsureProposals.length}</span>
+          <span class="od-kpi-meaning">Needs clarification before approving</span>
         </div>
         <div class="od-kpi">
           <span class="od-kpi-lbl">Flagged Gaps (&gt;${res.maxGapHours}h)</span>
           <span class="od-kpi-val" style="color:${res.summary.flaggedGaps > 0 ? 'var(--bad)' : 'var(--ok)'}">${res.summary.flaggedGaps}</span>
-          <span class="od-kpi-meaning">${res.summary.majorFlaggedGaps} major (≥24h) · ${res.summary.totalFlaggedHours}h total delay</span>
+          <span class="od-kpi-meaning">${res.summary.majorFlaggedGaps} major (≥24h) · ${chatSum ? `${chatSum.lateDeliveries} late PODs` : `${res.summary.totalFlaggedHours}h delay`}</span>
         </div>
         <div class="od-kpi">
-          <span class="od-kpi-lbl">Unexplained Gaps</span>
-          <span class="od-kpi-val" style="color:${res.summary.unloggedFlaggedGaps > 0 ? 'var(--warn)' : 'var(--ok)'}">${res.summary.unloggedFlaggedGaps}</span>
-          <span class="od-kpi-meaning">Flagged gaps not yet logged in Off Days</span>
-        </div>
-        <div class="od-kpi">
-          <span class="od-kpi-lbl">After 4 PM DEL (OK)</span>
-          <span class="od-kpi-val" style="color:var(--warn)">${res.summary.overnightTransitions}</span>
-          <span class="od-kpi-meaning">DEL ≥ 4:00 PM → next-day PU (not flagged)</span>
-        </div>
-        <div class="od-kpi">
-          <span class="od-kpi-lbl">On-Time (≤${res.maxGapHours}h)</span>
-          <span class="od-kpi-val" style="color:var(--ok)">${res.summary.okTransitions}</span>
-          <span class="od-kpi-meaning">Fast turnarounds within ${res.maxGapHours}h target</span>
+          <span class="od-kpi-lbl">Chat &amp; BOL/POD Scanned</span>
+          <span class="od-kpi-val" style="color:var(--acc)">${chatSum ? chatSum.totalMessages : 0}</span>
+          <span class="od-kpi-meaning">${chatSum ? `${chatSum.bolPodCount} BOL/POD · ${chatSum.ocrScanned + chatSum.ocrFromCache} OCR · ${chatSum.camScannerCount} CamScanner` : 'Run with Full Chat enabled'}</span>
         </div>
       </section>
 
       ${
         res.telegramRefreshNote
           ? `<div class="mut" style="font-size:12.5px;margin-top:-12px">${esc(res.telegramRefreshNote)}</div>`
+          : ''
+      }
+
+      ${
+        chatSum?.scanned
+          ? `
+      <!-- AI Proposed Off Days & Approval Queue -->
+      <section class="od-card flush">
+        <div style="padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div>
+            <h3 class="od-card-title">AI Proposed Off Days &amp; Clarification Queue (${pendingProposals.length} pending)</h3>
+            <p class="od-card-sub">
+              Review Local AI findings from full Telegram chats &amp; BOL/POD OCR. Edit any field inline, check <strong>Not Sure</strong> items with email &amp; dispatchers, then approve one or multiple into Off Days.
+            </p>
+          </div>
+          <div class="od-seg">
+            <button type="button" class="${ai.proposalFilter === 'pending' ? 'on' : ''}" data-ai-pfilter="pending">Pending (${pendingProposals.length})</button>
+            <button type="button" class="${ai.proposalFilter === 'sure' ? 'on' : ''}" data-ai-pfilter="sure">✓ Sure (${sureProposals.length})</button>
+            <button type="button" class="${ai.proposalFilter === 'unsure' ? 'on' : ''}" data-ai-pfilter="unsure">? Not Sure (${unsureProposals.length})</button>
+            <button type="button" class="${ai.proposalFilter === 'already_logged' ? 'on' : ''}" data-ai-pfilter="already_logged">Already Logged (${loggedProposals.length})</button>
+          </div>
+        </div>
+
+        ${
+          pendingProposals.length
+            ? `<div class="od-prop-bulk-bar">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="od-quick-btn" data-ai-pselect="sure">Select All Sure (${sureProposals.length})</button>
+                  <button type="button" class="od-quick-btn" data-ai-pselect="visible">Select Visible (${visibleProposals.filter((p) => p.status === 'pending').length})</button>
+                  <button type="button" class="od-quick-btn" data-ai-pselect="clear">Clear Selection</button>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <button type="button" class="pri" id="odAiApproveSelected" ${ai.approvingBusy || !selectedPropSet.size ? 'disabled' : ''}>
+                    ${ai.approvingBusy ? 'Saving to Off Days…' : `✓ Approve Selected (${selectedPropSet.size})`}
+                  </button>
+                </div>
+              </div>`
+            : ''
+        }
+
+        ${
+          ai.approveError
+            ? `<div class="od-error-box" style="margin:12px 18px 0"><strong>Approval error</strong><span>${esc(ai.approveError)}</span></div>`
+            : ''
+        }
+
+        <div class="od-prop-list">
+          ${
+            visibleProposals.length
+              ? visibleProposals
+                  .map((p) => {
+                    const draft = getProposalDraft(p);
+                    const isPending = p.status === 'pending';
+                    const isChecked = isPending && selectedPropSet.has(p.id);
+                    const isExpanded = expandedEvSet.has(p.id);
+                    const triggerLabel =
+                      p.triggerType === 'late_delivery'
+                        ? 'Late Delivery (POD)'
+                        : p.triggerType === 'empty_days'
+                        ? 'Empty Days'
+                        : p.triggerType === 'chat_incident'
+                        ? 'Chat Downtime'
+                        : 'PU/DEL Gap';
+
+                    const draftParties = Array.isArray(draft.parties) && draft.parties.length ? draft.parties : ['Dispatch'];
+                    const partyReasons = allReasons.filter(
+                      (r) => draftParties.includes(r.party) && (r.active || r.id === draft.reasonId)
+                    );
+
+                    return `
+                    <div class="od-prop-card ${isPending ? esc(p.certainty) : 'already_logged'} ${isChecked ? 'checked' : ''}" data-prop-card="${esc(p.id)}">
+                      <div class="od-prop-head">
+                        <div class="od-prop-head-left">
+                          ${
+                            isPending
+                              ? `<input type="checkbox" class="od-prop-chk" data-prop-chk="${esc(p.id)}" ${isChecked ? 'checked' : ''}>`
+                              : ''
+                          }
+                          <strong style="font-size:14px">${esc(p.unit ? `TR ${p.unit}` : p.chatTitle)}</strong>
+                          ${p.driver ? `<span class="mut" style="font-size:12.5px">· ${esc(p.driver)}</span>` : ''}
+                          ${
+                            !isPending
+                              ? `<span class="pill" style="font-size:11px">✓ Already Logged</span>`
+                              : p.certainty === 'sure'
+                              ? `<span class="pill ok" style="font-size:11px">✓ SURE (${p.confidenceScore}%)</span>`
+                              : `<span class="pill warn" style="font-size:11px">? NOT SURE — CHECK EMAIL &amp; DISPATCHERS</span>`
+                          }
+                          <span class="pill" style="font-size:10.5px">${esc(triggerLabel)}</span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          ${
+                            isPending
+                              ? `<button type="button" class="sm pri" data-prop-approve-one="${esc(p.id)}" ${ai.approvingBusy ? 'disabled' : ''}>✓ Approve</button>
+                                 <button type="button" class="sm" data-prop-dismiss="${esc(p.id)}" ${ai.approvingBusy ? 'disabled' : ''}>Dismiss</button>`
+                              : `<span class="mut" style="font-size:11.5px">${esc((p.loggedOffdays || []).map((o) => `${incParties(o).join(' + ')} (${o.startDate})`).join(', '))}</span>`
+                          }
+                        </div>
+                      </div>
+
+                      <div class="od-prop-times">
+                        ${p.scheduledDel ? `<span><strong>Sched DEL:</strong> <span class="od-num">${esc(p.scheduledDel)}</span></span>` : ''}
+                        ${
+                          p.actualDel
+                            ? `<span><strong>Actual DEL:</strong> <span class="od-num" style="color:${p.deliveryDelayHours >= 3 ? 'var(--bad)' : 'var(--ok)'};font-weight:700">${esc(p.actualDel)}</span>${
+                                p.deliveryDelayHours != null && Math.abs(p.deliveryDelayHours) >= 1
+                                  ? ` <span class="pill ${p.deliveryDelayHours >= 3 ? 'bad' : 'ok'}" style="font-size:10px;padding:0 5px">${p.deliveryDelayHours > 0 ? '+' : ''}${p.deliveryDelayHours}h</span>`
+                                  : ''
+                              } <span class="mut">(${esc(p.actualDelSource)})</span></span>`
+                            : p.scheduledDel
+                            ? `<span class="mut"><strong>Actual DEL:</strong> No POD found in chat</span>`
+                            : ''
+                        }
+                        ${p.nextPu ? `<span><strong>Next PU:</strong> <span class="od-num">${esc(p.nextPu)}</span></span>` : ''}
+                        ${p.gapHours != null ? `<span><strong>Gap:</strong> <span class="od-num">${esc(fmtHoursCompact(p.gapHours, true))}</span></span>` : ''}
+                      </div>
+
+                      <div class="od-prop-why">
+                        <strong>Why late / off:</strong> ${esc(p.whyLate)}
+                      </div>
+
+                      ${
+                        p.certainty === 'unsure' && p.verifyWith
+                          ? `<div class="od-prop-verify">
+                              <strong>Check with Email &amp; Dispatchers:</strong> ${esc(p.verifyWith)}
+                            </div>`
+                          : ''
+                      }
+
+                      ${
+                        isPending
+                          ? `<div class="od-prop-edit-grid">
+                              <label>Unit *
+                                <input type="text" data-prop-field="unit" data-prop-id="${esc(p.id)}" value="${esc(draft.unit)}" placeholder="e.g. 102">
+                              </label>
+                              <label>Start Date *
+                                <input type="date" data-prop-field="startDate" data-prop-id="${esc(p.id)}" value="${esc(draft.startDate)}">
+                              </label>
+                              <label>End Date *
+                                <input type="date" data-prop-field="endDate" data-prop-id="${esc(p.id)}" value="${esc(draft.endDate)}">
+                              </label>
+                              <label>Hours Lost (optional)
+                                <input type="number" min="0.5" max="23.5" step="0.5" data-prop-field="hoursLost" data-prop-id="${esc(p.id)}" value="${esc(draft.hoursLost)}" placeholder="Full day">
+                              </label>
+                              <label>Load #
+                                <input type="text" data-prop-field="loadNo" data-prop-id="${esc(p.id)}" value="${esc(draft.loadNo)}" placeholder="Optional">
+                              </label>
+                              <label style="grid-column:span 2">Reason *
+                                <select data-prop-field="reasonId" data-prop-id="${esc(p.id)}">
+                                  ${partyReasons
+                                    .map(
+                                      (r) =>
+                                        `<option value="${esc(r.id)}" ${draft.reasonId === r.id ? 'selected' : ''}>${esc(r.party)} — ${esc(r.name)}</option>`
+                                    )
+                                    .join('')}
+                                </select>
+                              </label>
+                              <div style="grid-column:1 / -1">
+                                <span style="font-size:11px;font-weight:600;color:var(--mut);display:block;margin-bottom:4px">Responsible Party (click 1 or more):</span>
+                                <div class="od-prop-parties">
+                                  ${allParties
+                                    .map((pt) => {
+                                      const on = draftParties.includes(pt);
+                                      return `<button type="button" class="od-prop-party-chip ${on ? 'on' : ''}" style="--p-color:${PARTY_COLORS[pt] || '#475569'}" data-prop-party="${esc(pt)}" data-prop-id="${esc(p.id)}">${esc(pt)}</button>`;
+                                    })
+                                    .join('')}
+                                </div>
+                              </div>
+                              <label style="grid-column:1 / -1">Off-Day Note
+                                <textarea rows="2" data-prop-field="note" data-prop-id="${esc(p.id)}">${esc(draft.note)}</textarea>
+                              </label>
+                            </div>`
+                          : ''
+                      }
+
+                      <div>
+                        <button type="button" class="od-quick-btn" data-prop-toggle-ev="${esc(p.id)}">
+                          ${isExpanded ? '▾ Hide' : '▸ Show'} Chat, BOL/POD &amp; OCR Evidence (${(p.evidence || []).length})
+                        </button>
+                        ${
+                          isExpanded
+                            ? `<div class="od-prop-ev-list">
+                                ${
+                                  (p.evidence || []).length
+                                    ? p.evidence
+                                        .map(
+                                          (ev) => `
+                                          <div class="od-prop-ev-item">
+                                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                                              <div>
+                                                <span class="pill ${ev.kind === 'pod' ? 'ok' : ev.kind === 'camscanner' ? 'warn' : ''}" style="font-size:10px;padding:0 5px">${esc(ev.kind.toUpperCase())}</span>
+                                                <strong class="od-num" style="margin-left:5px">${esc(ev.dateET)} ${esc(ev.timeET)} ET</strong>
+                                                <span class="mut"> · ${esc(ev.senderName)}</span>
+                                              </div>
+                                              <div style="display:flex;gap:8px">
+                                                ${ev.url ? `<a href="${esc(ev.url)}" target="_blank" rel="noopener">CamScanner Link ↗</a>` : ''}
+                                                ${ev.messageUrl ? `<a href="${esc(ev.messageUrl)}" target="_blank" rel="noopener">Open in TG ↗</a>` : ''}
+                                              </div>
+                                            </div>
+                                            ${ev.text ? `<div style="margin-top:4px">${esc(ev.text)}</div>` : ''}
+                                            ${ev.ocrSummary ? `<div class="od-prop-ev-ocr"><strong>OCR:</strong> ${esc(ev.ocrSummary)}</div>` : ''}
+                                          </div>`
+                                        )
+                                        .join('')
+                                    : `<div class="mut" style="font-size:12px">No Telegram chat messages found in this date window — check email &amp; dispatchers!</div>`
+                                }
+                              </div>`
+                            : ''
+                        }
+                      </div>
+                    </div>`;
+                  })
+                  .join('')
+              : `<div class="od-empty" style="padding:26px 14px">
+                  <h3>No proposals in this view</h3>
+                  <p>${ai.proposalFilter === 'pending' ? 'All detected off-day proposals have been reviewed or logged!' : 'Try switching to another filter pill above.'}</p>
+                </div>`
+          }
+        </div>
+      </section>`
           : ''
       }
 
@@ -5530,6 +5892,11 @@
                           </td>
                           <td>
                             <div style="font-weight:600" class="od-num">${esc(fmtLoadStamp(gap.prevDelDate, gap.prevDelTime))}</div>
+                            ${
+                              gap.prevLoad.actualDelDate
+                                ? `<div style="font-size:11.5px;color:${(gap.prevLoad.deliveryDelayHours || 0) >= 3 ? 'var(--bad)' : 'var(--ok)'};font-weight:600">Actual: ${esc(fmtLoadStamp(gap.prevLoad.actualDelDate, gap.prevLoad.actualDelTime))}${gap.prevLoad.deliveryDelayHours >= 1 ? ` (+${gap.prevLoad.deliveryDelayHours}h)` : ''}</div>`
+                                : ''
+                            }
                             <div class="mut" style="font-size:12px">
                               ${gap.prevLoad.loadNumber ? `Load <code>${esc(gap.prevLoad.loadNumber)}</code>` : `Msg #${gap.prevLoad.messageId}`}
                               ${gap.prevLoad.destination ? ` · ${esc(gap.prevLoad.destination)}` : ''}
@@ -5671,13 +6038,90 @@
       ai.refreshTelegram = e.target.checked;
     });
 
+    // Wire Local AI Bridge settings panel
+    document.getElementById('odAiToggleBridge')?.addEventListener('click', () => {
+      ai.showBridgeSettings = !ai.showBridgeSettings;
+      ai.bridgeMsg = '';
+      paintAiAudit(container);
+    });
+
+    document.getElementById('odAiBridgeSave')?.addEventListener('click', async () => {
+      const url = document.getElementById('odAiBridgeUrl')?.value?.trim() || '';
+      const model = document.getElementById('odAiBridgeModel')?.value?.trim() || '';
+      const apiKeyRaw = document.getElementById('odAiBridgeKey')?.value;
+      ai.bridgeSaving = true;
+      ai.bridgeMsg = '';
+      paintAiAudit(container);
+      try {
+        const body = { url, model };
+        if (apiKeyRaw && apiKeyRaw.trim()) body.apiKey = apiKeyRaw.trim();
+        const out = await api('/offdays/ai-audit/local-ai', 'POST', body);
+        if (ai.groups) ai.groups.localAi = out.localAi;
+        if (ai.result) ai.result.localAi = out.localAi;
+        ai.bridgeMsg = out.localAi?.message || 'Saved';
+        toast(out.localAi?.online ? `Connected: ${out.localAi.model}` : out.localAi?.message || 'Saved Local AI config');
+      } catch (err) {
+        ai.bridgeMsg = err.message || 'Could not save Local AI config';
+      } finally {
+        ai.bridgeSaving = false;
+        paintAiAudit(container);
+      }
+    });
+
+    document.getElementById('odAiBridgeReset')?.addEventListener('click', async () => {
+      ai.bridgeSaving = true;
+      ai.bridgeMsg = '';
+      paintAiAudit(container);
+      try {
+        const out = await api('/offdays/ai-audit/local-ai', 'POST', { reset: true });
+        if (ai.groups) ai.groups.localAi = out.localAi;
+        if (ai.result) ai.result.localAi = out.localAi;
+        ai.bridgeMsg = out.localAi?.message || 'Reset to .env default';
+      } catch (err) {
+        ai.bridgeMsg = err.message || 'Reset failed';
+      } finally {
+        ai.bridgeSaving = false;
+        paintAiAudit(container);
+      }
+    });
+
+    // Wire PU/DEL engine toggle & Full-Chat / OCR checkboxes
+    container.querySelectorAll('[data-ai-engine]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ai.aiEngine = btn.dataset.aiEngine === 'groq' ? 'groq' : 'local';
+        saveAiAuditPrefs();
+        paintAiAudit(container);
+      });
+    });
+
+    document.getElementById('odAiScanFullChat')?.addEventListener('change', (e) => {
+      ai.scanFullChat = e.target.checked;
+      saveAiAuditPrefs();
+      paintAiAudit(container);
+    });
+
+    document.getElementById('odAiEnableOcr')?.addEventListener('change', (e) => {
+      ai.enableOcr = e.target.checked;
+      saveAiAuditPrefs();
+      paintAiAudit(container);
+    });
+
     container.querySelectorAll('[data-ai-preset]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const p = btn.dataset.aiPreset;
         const baseYm = curYm || today.slice(0, 7);
         const [y, m] = baseYm.split('-').map(Number);
         const lastD = new Date(Date.UTC(y, m, 0)).getUTCDate();
-        if (p === '1-10') {
+        if (p === '1mo') {
+          ai.toDate = today;
+          ai.fromDate = shiftDateYmd(today, -30);
+        } else if (p === '2mo') {
+          ai.toDate = today;
+          ai.fromDate = shiftDateYmd(today, -60);
+        } else if (p === '3mo') {
+          ai.toDate = today;
+          ai.fromDate = shiftDateYmd(today, -90);
+        } else if (p === '1-10') {
           ai.fromDate = `${baseYm}-01`;
           ai.toDate = `${baseYm}-10`;
         } else if (p === '1-20') {
@@ -5686,9 +6130,6 @@
         } else if (p === '1-30') {
           ai.fromDate = `${baseYm}-01`;
           ai.toDate = `${baseYm}-${String(Math.min(30, lastD)).padStart(2, '0')}`;
-        } else if (p === 'last10') {
-          ai.toDate = today;
-          ai.fromDate = shiftDateYmd(today, -9);
         } else if (p === 'prevmo') {
           const pm = shiftMonth(today.slice(0, 7), -1);
           const [py, pmNum] = pm.split('-').map(Number);
@@ -5705,6 +6146,7 @@
     document.getElementById('odAiRunBtn')?.addEventListener('click', async () => {
       if (!ai.selectedChatIds?.length) return;
       ai.error = '';
+      ai.approveError = '';
       ai.running = true;
       saveAiAuditPrefs();
       paintAiAudit(container);
@@ -5715,8 +6157,18 @@
           toDate: ai.toDate,
           maxGapHours: ai.maxGapHours,
           refreshTelegram: ai.refreshTelegram,
+          aiEngine: ai.aiEngine,
+          scanFullChat: ai.scanFullChat,
+          enableOcr: ai.enableOcr,
         });
         ai.result = out;
+        ai.proposalDrafts = {};
+        ai.dismissedProposalIds = [];
+        // Pre-select all SURE pending proposals for fast review/approval
+        ai.selectedProposalIds = (out.proposals || [])
+          .filter((p) => p.status === 'pending' && p.certainty === 'sure')
+          .map((p) => p.id);
+        ai.proposalFilter = 'pending';
         try {
           ai.groups = await api('/offdays/ai-audit/groups');
         } catch {}
@@ -5727,9 +6179,12 @@
         } else {
           ai.gapFilter = 'flagged';
         }
+        const cs = out.chatSummary;
         toast(
-          out.newlyAnalyzed > 0
-            ? `Saved ${out.newlyAnalyzed} new load(s) to ai_load_audit · ${out.summary.flaggedGaps} flagged gap(s)`
+          cs?.scanned
+            ? `Scanned ${cs.totalMessages} chat msgs · ${cs.proposalsSure} sure, ${cs.proposalsUnsure} need check`
+            : out.newlyAnalyzed > 0
+            ? `Saved ${out.newlyAnalyzed} new load(s) · ${out.summary.flaggedGaps} flagged gap(s)`
             : `Loaded from ai_load_audit (0 AI tokens) · ${out.summary.flaggedGaps} flagged gap(s)`
         );
       } catch (err) {
@@ -5738,6 +6193,177 @@
         ai.running = false;
         paintAiAudit(container);
       }
+    });
+
+    // Wire Proposal Queue Filters, Selection, Inline Editing & Approval (Single + Bulk)
+    container.querySelectorAll('[data-ai-pfilter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ai.proposalFilter = btn.dataset.aiPfilter;
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-ai-pselect]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.aiPselect;
+        if (mode === 'sure') {
+          ai.selectedProposalIds = sureProposals.map((p) => p.id);
+        } else if (mode === 'visible') {
+          ai.selectedProposalIds = visibleProposals.filter((p) => p.status === 'pending').map((p) => p.id);
+        } else {
+          ai.selectedProposalIds = [];
+        }
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-prop-chk]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const id = chk.dataset.propChk;
+        const set = new Set(ai.selectedProposalIds || []);
+        if (chk.checked) set.add(id);
+        else set.delete(id);
+        ai.selectedProposalIds = [...set];
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-prop-toggle-ev]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.propToggleEv;
+        const set = new Set(ai.expandedEvidenceIds || []);
+        if (set.has(id)) set.delete(id);
+        else set.add(id);
+        ai.expandedEvidenceIds = [...set];
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-prop-dismiss]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.propDismiss;
+        ai.dismissedProposalIds = [...new Set([...(ai.dismissedProposalIds || []), id])];
+        ai.selectedProposalIds = (ai.selectedProposalIds || []).filter((x) => x !== id);
+        paintAiAudit(container);
+      });
+    });
+
+    container.querySelectorAll('[data-prop-field]').forEach((el) => {
+      const evName = el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input';
+      el.addEventListener(evName, () => {
+        const id = el.dataset.propId;
+        const field = el.dataset.propField;
+        const prop = allProposals.find((x) => x.id === id);
+        if (!prop) return;
+        const draft = getProposalDraft(prop);
+        draft[field] = el.value;
+      });
+    });
+
+    container.querySelectorAll('[data-prop-party]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.propId;
+        const pt = btn.dataset.propParty;
+        const prop = allProposals.find((x) => x.id === id);
+        if (!prop) return;
+        const draft = getProposalDraft(prop);
+        const set = new Set(draft.parties || []);
+        if (set.has(pt)) {
+          if (set.size > 1) set.delete(pt);
+        } else {
+          set.add(pt);
+        }
+        draft.parties = [...set];
+        // Ensure reasonId stays valid for chosen parties
+        const validReason = allReasons.find((r) => draft.parties.includes(r.party) && r.id === draft.reasonId);
+        if (!validReason) {
+          const fallbackR = allReasons.find((r) => draft.parties.includes(r.party) && r.active);
+          if (fallbackR) draft.reasonId = fallbackR.id;
+        }
+        paintAiAudit(container);
+      });
+    });
+
+    const approveProposalIds = async (ids) => {
+      const targetProps = ids
+        .map((id) => allProposals.find((p) => p.id === id && p.status === 'pending'))
+        .filter(Boolean);
+      if (!targetProps.length) return;
+
+      ai.approvingBusy = true;
+      ai.approveError = '';
+      paintAiAudit(container);
+
+      const items = targetProps.map((p) => {
+        const d = getProposalDraft(p);
+        const hrs = d.hoursLost !== '' && Number(d.hoursLost) > 0 ? Number(d.hoursLost) : null;
+        return {
+          proposalId: p.id,
+          unit: d.unit || p.unit,
+          driver: d.driver || p.driver || '',
+          startDate: d.startDate,
+          endDate: hrs ? d.startDate : d.endDate || d.startDate,
+          ongoing: false,
+          hoursLost: hrs,
+          parties: d.parties,
+          party: d.parties[0],
+          reasonId: d.reasonId,
+          loadNo: d.loadNo || '',
+          note: d.note || '',
+          source: 'ai_local_approved',
+        };
+      });
+
+      try {
+        const out = await api('/offdays/ai-audit/approve', 'POST', { items });
+        const failedIds = new Set((out.failed || []).map((f) => f.proposalId));
+        const savedIds = targetProps.filter((p) => !failedIds.has(p.id)).map((p) => p.id);
+
+        // Mark approved proposals as already_logged so they move out of Pending immediately
+        for (const p of res?.proposals || []) {
+          if (savedIds.includes(p.id)) {
+            const d = getProposalDraft(p);
+            p.status = 'already_logged';
+            p.loggedOffdays = [
+              ...(p.loggedOffdays || []),
+              {
+                id: 'just-approved',
+                parties: d.parties,
+                party: d.parties[0],
+                startDate: d.startDate,
+                endDate: d.endDate,
+                reasonId: d.reasonId,
+              },
+            ];
+          }
+        }
+        ai.selectedProposalIds = (ai.selectedProposalIds || []).filter((id) => !savedIds.includes(id));
+
+        if (out.failedCount > 0) {
+          ai.approveError = out.failed.map((f) => `TR ${f.unit || '?'}: ${f.error}`).join(' | ');
+        }
+        if (out.savedCount > 0) {
+          toast(`Approved ${out.savedCount} off day${out.savedCount === 1 ? '' : 's'} into Off Days!`);
+          // Refresh cached analytics/trucks/matrix silently so Weeks & Trucks stay 100% synced
+          state.analytics = null;
+          state.trucksData = null;
+          state.incidentsData = null;
+          await refreshAiAuditResult();
+        }
+      } catch (err) {
+        ai.approveError = err.message || 'Approval failed';
+      } finally {
+        ai.approvingBusy = false;
+        paintAiAudit(container);
+      }
+    };
+
+    container.querySelectorAll('[data-prop-approve-one]').forEach((btn) => {
+      btn.addEventListener('click', () => approveProposalIds([btn.dataset.propApproveOne]));
+    });
+
+    document.getElementById('odAiApproveSelected')?.addEventListener('click', () => {
+      approveProposalIds([...selectedPropSet]);
     });
 
     container.querySelectorAll('[data-ai-mscope]').forEach((btn) => {

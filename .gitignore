@@ -5,4 +5,7 @@ node_modules
 .tg-session-pending.json
 .pinned-tracker.json
 .pinned-tracker.json.migrated
+.tg-chat-cache/
+.tg-ocr-cache.json
+.local-ai-config.json
 *.log

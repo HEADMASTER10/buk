@@ -43,3 +43,25 @@ Create a Google Sheet with three exact lowercase tabs:
    ```
    Copy the generated `TELEGRAM_SESSION` from `.env` to Render Environment Variables.
 5. **Keep Render Awake**: Render Free services sleep after 15 minutes of inactivity. Set up a free monitor (e.g., [UptimeRobot](https://uptimerobot.com)) to ping `https://your-app.onrender.com/api/health` every 10 minutes to keep the live listener running 24/7. Even if sleeping, waking the server will automatically catch up all missed messages!
+
+## Local AI Full-Chat Off-Days Audit & Render-to-Laptop Bridge
+
+1. **Local PC Setup (Ollama `gemma3:4b`)**:
+   - Make sure Ollama is running (`ollama serve`).
+   - Optional `.env` vars in `recon-app-main/.env` (defaults shown):
+     ```env
+     OLLAMA_URL=http://127.0.0.1:11434
+     OLLAMA_MODEL=gemma3:4b
+     OLLAMA_NUM_CTX=4096
+     ```
+   - Open **Off Days → AI Load Audit**:
+     - Choose **PU/DEL Engine**: `Local AI (Ollama)` or `Groq`.
+     - Full Telegram chat reading (1–6 months), BOL/POD/CamScanner OCR, actual delivery matching, and Off-Day proposal generation (`Sure` vs `Not Sure — Check Email & Dispatchers`) **always** run on Local AI.
+     - Review proposals inline and approve one or bulk-approve multiple directly into Off Days.
+2. **Connecting the Published Render App to Your Laptop GPU Later**:
+   - On your laptop, start Ollama + the bridge (`../local_ai_bridge.py`):
+     ```bash
+     LOCAL_AI_BRIDGE_KEY="your-secret-key" ../.venv/bin/python ../local_ai_bridge.py
+     ```
+   - Expose port `11435` via a tunnel (e.g., `cloudflared tunnel --url http://127.0.0.1:11435`).
+   - On your published Render app, open **Off Days → AI Load Audit → ⚙ Laptop Bridge**, paste the tunnel HTTPS URL + `LOCAL_AI_BRIDGE_KEY`, and click **Save & Test**.

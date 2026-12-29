@@ -614,6 +614,392 @@ export async function fetchAuditPinnedMessages(
   return { ok: true, chatsRefreshed, pinnedFetched, messages };
 }
 
+// ───────────────────────── Full-Chat Reader & Media Downloader (AI Off-Day Audit) ─────────────────────────
+
+export type AuditMediaType = 'none' | 'photo' | 'pdf' | 'image_doc' | 'document' | 'voice' | 'other';
+
+export interface AuditChatMessage {
+  chatId: string;
+  chatTitle: string;
+  messageId: number;
+  dateSec: number;
+  dateET: string; // YYYY-MM-DD
+  timeET: string; // HH:mm
+  senderName: string;
+  text: string;
+  replyToMsgId: number | null;
+  isPinned: boolean;
+  mediaType: AuditMediaType;
+  fileName: string;
+  mimeType: string;
+  messageUrl: string | null;
+  urls: string[];
+}
+
+interface ChatCacheFile {
+  chatId: string;
+  chatTitle: string;
+  cachedFromDate: string;
+  cachedToDate: string;
+  updatedAt: string;
+  messages: AuditChatMessage[];
+}
+
+const CHAT_CACHE_DIR = path.resolve('.tg-chat-cache');
+
+function safeChatCachePath(chatId: string): string {
+  const safe = chatId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(CHAT_CACHE_DIR, `${safe}.json`);
+}
+
+function loadChatCache(chatId: string): ChatCacheFile | null {
+  try {
+    const p = safeChatCachePath(chatId);
+    if (!fs.existsSync(p)) return null;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+    if (parsed && Array.isArray(parsed.messages)) return parsed as ChatCacheFile;
+  } catch {}
+  return null;
+}
+
+function saveChatCache(data: ChatCacheFile): void {
+  try {
+    if (!fs.existsSync(CHAT_CACHE_DIR)) fs.mkdirSync(CHAT_CACHE_DIR, { recursive: true });
+    fs.writeFileSync(safeChatCachePath(data.chatId), JSON.stringify(data));
+  } catch (err) {
+    console.warn('[Telegram] Failed to save chat cache:', (err as any)?.message || err);
+  }
+}
+
+function formatSecToET(sec: number): { dateET: string; timeET: string } {
+  const d = new Date(sec * 1000);
+  if (!Number.isFinite(d.getTime())) return { dateET: '', timeET: '' };
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  return {
+    dateET: `${get('year')}-${get('month')}-${get('day')}`,
+    timeET: `${get('hour')}:${get('minute')}`,
+  };
+}
+
+function classifyMessageMedia(msg: any): { mediaType: AuditMediaType; fileName: string; mimeType: string } {
+  if (!msg?.media) return { mediaType: 'none', fileName: '', mimeType: '' };
+  if (msg.photo || msg.media?.className === 'MessageMediaPhoto') {
+    return { mediaType: 'photo', fileName: 'photo.jpg', mimeType: 'image/jpeg' };
+  }
+  const doc = msg.document || msg.media?.document;
+  if (doc) {
+    const mime = String(doc.mimeType || '').toLowerCase();
+    let fileName = '';
+    if (Array.isArray(doc.attributes)) {
+      for (const attr of doc.attributes) {
+        if (attr?.fileName) {
+          fileName = String(attr.fileName);
+          break;
+        }
+      }
+    }
+    if (mime.includes('pdf') || fileName.toLowerCase().endsWith('.pdf')) {
+      return { mediaType: 'pdf', fileName: fileName || 'document.pdf', mimeType: mime || 'application/pdf' };
+    }
+    if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|heic)$/i.test(fileName)) {
+      return { mediaType: 'image_doc', fileName: fileName || 'image', mimeType: mime || 'image/jpeg' };
+    }
+    if (mime.startsWith('audio/') || mime.includes('ogg')) {
+      return { mediaType: 'voice', fileName, mimeType: mime };
+    }
+    return { mediaType: 'document', fileName, mimeType: mime };
+  }
+  return { mediaType: 'other', fileName: '', mimeType: '' };
+}
+
+function extractMessageUrls(msg: any, text: string): string[] {
+  const urls: string[] = [];
+  const rawMatches = text.match(/https?:\/\/[^\s<>"')\]}]+/gi) ?? [];
+  for (const u of rawMatches) urls.push(u.replace(/[.,;:!?]+$/, '').trim());
+  if (Array.isArray(msg?.entities)) {
+    for (const ent of msg.entities) {
+      if (typeof ent?.url === 'string' && /^https?:\/\//i.test(ent.url)) {
+        urls.push(ent.url.trim());
+      }
+    }
+  }
+  return [...new Set(urls.filter(Boolean))];
+}
+
+function shiftYmdDays(ymd: string, deltaDays: number): string {
+  const ms = Date.parse(`${ymd}T00:00:00Z`) + deltaDays * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/**
+ * Read-only full-chat history fetcher for AI Off-Day Audit.
+ * Fetches ALL messages (text, BOL/POD photos, PDFs, links, timestamps) across [fromDate - 2d, toDate + 2d]
+ * for 1 month, 2 months, or more. Cached per chat on disk; completely isolated from Pinned Tracker.
+ */
+export async function fetchAuditChatMessages(
+  chatIds: string[],
+  opts: {
+    fromDate: string;
+    toDate: string;
+    limitPerChat?: number;
+    forceRefresh?: boolean;
+  }
+): Promise<{
+  ok: boolean;
+  messagesByChat: Map<string, AuditChatMessage[]>;
+  fetchedFromTelegram: number;
+  loadedFromCache: number;
+  note: string;
+  error?: string;
+}> {
+  const messagesByChat = new Map<string, AuditChatMessage[]>();
+  const padFrom = shiftYmdDays(opts.fromDate, -2);
+  const padTo = shiftYmdDays(opts.toDate, 2);
+  const minEpochSec = Math.floor(Date.parse(`${padFrom}T00:00:00Z`) / 1000) - 6 * 3600;
+  const maxEpochSec = Math.floor(Date.parse(`${padTo}T23:59:59Z`) / 1000) + 6 * 3600;
+  const limitPerChat = Math.max(100, Math.min(5000, Number(opts.limitPerChat) || 2500));
+
+  let loadedFromCache = 0;
+  let fetchedFromTelegram = 0;
+  const toFetch: string[] = [];
+
+  for (const chatId of chatIds) {
+    const cached = !opts.forceRefresh ? loadChatCache(chatId) : null;
+    if (cached && cached.cachedFromDate <= padFrom && cached.cachedToDate >= padTo) {
+      const sliced = cached.messages.filter((m) => m.dateET >= padFrom && m.dateET <= padTo);
+      messagesByChat.set(chatId, sliced);
+      loadedFromCache += sliced.length;
+    } else {
+      toFetch.push(chatId);
+    }
+  }
+
+  if (!toFetch.length) {
+    return {
+      ok: true,
+      messagesByChat,
+      fetchedFromTelegram: 0,
+      loadedFromCache,
+      note: `Loaded ${loadedFromCache} chat message(s) from local cache`,
+    };
+  }
+
+  const connected = await ensureTelegramConnected();
+  if (!connected || !tgClient) {
+    // Graceful fallback: return any partial cache we have
+    for (const chatId of toFetch) {
+      const cached = loadChatCache(chatId);
+      if (cached) {
+        const sliced = cached.messages.filter((m) => m.dateET >= padFrom && m.dateET <= padTo);
+        messagesByChat.set(chatId, sliced);
+        loadedFromCache += sliced.length;
+      } else {
+        messagesByChat.set(chatId, []);
+      }
+    }
+    return {
+      ok: loadedFromCache > 0,
+      messagesByChat,
+      fetchedFromTelegram: 0,
+      loadedFromCache,
+      note: lastTelegramError || 'Telegram not connected — used cached chat messages only',
+      error: lastTelegramError || 'Telegram not connected',
+    };
+  }
+
+  if (!allGroupDialogs.size) {
+    try {
+      const dialogs = await tgClient.getDialogs({ limit: 200 });
+      for (const d of dialogs) {
+        if ((d.isGroup || d.isChannel) && d.id && d.entity) {
+          allGroupDialogs.set(d.id.toString(), { title: d.title || d.name || `Group ${d.id}`, entity: d.entity });
+        }
+      }
+    } catch (err: any) {
+      return {
+        ok: false,
+        messagesByChat,
+        fetchedFromTelegram,
+        loadedFromCache,
+        note: err?.message || String(err),
+        error: err?.message || String(err),
+      };
+    }
+  }
+
+  for (const chatId of toFetch) {
+    const meta = allGroupDialogs.get(chatId);
+    if (!meta) {
+      const cached = loadChatCache(chatId);
+      messagesByChat.set(chatId, cached ? cached.messages.filter((m) => m.dateET >= padFrom && m.dateET <= padTo) : []);
+      continue;
+    }
+
+    const collected: AuditChatMessage[] = [];
+    const senderNameCache = new Map<string, string>();
+    let offsetId = 0;
+    let scanned = 0;
+    let reachedOlderThanStart = false;
+
+    try {
+      while (scanned < limitPerChat) {
+        const params: any = { limit: Math.min(100, limitPerChat - scanned) };
+        if (offsetId > 0) params.offsetId = offsetId;
+        const batch: any = await tgClient.getMessages(meta.entity, params);
+        if (!batch || !batch.length) break;
+
+        for (const msg of batch) {
+          if (!msg || !msg.id) continue;
+          const dateSec = Number(msg.date ?? 0);
+          if (!dateSec) continue;
+
+          if (dateSec < minEpochSec) {
+            reachedOlderThanStart = true;
+            break;
+          }
+          if (dateSec > maxEpochSec) {
+            continue;
+          }
+
+          const text = String(msg.message ?? msg.text ?? '').trim();
+          const { mediaType, fileName, mimeType } = classifyMessageMedia(msg);
+          if (!text && mediaType === 'none') continue;
+
+          const senderKey = String(msg.fromId?.userId || msg.fromId?.channelId || msg.postAuthor || '');
+          let senderName = senderKey ? senderNameCache.get(senderKey) || '' : '';
+          if (!senderName) {
+            senderName = await resolveSenderName(msg, meta.title);
+            if (senderKey) senderNameCache.set(senderKey, senderName);
+          }
+
+          const { dateET, timeET } = formatSecToET(dateSec);
+          const replyToMsgId = Number(msg.replyTo?.replyToMsgId ?? 0) || null;
+          const urls = extractMessageUrls(msg, text);
+
+          collected.push({
+            chatId,
+            chatTitle: meta.title,
+            messageId: Number(msg.id),
+            dateSec,
+            dateET,
+            timeET,
+            senderName,
+            text,
+            replyToMsgId,
+            isPinned: Boolean(msg.pinned),
+            mediaType,
+            fileName,
+            mimeType,
+            messageUrl: buildTelegramMessageUrl(meta.entity, chatId, Number(msg.id)),
+            urls,
+          });
+        }
+
+        scanned += batch.length;
+        if (reachedOlderThanStart || batch.length < params.limit) break;
+        offsetId = batch[batch.length - 1].id;
+        await new Promise((r) => setTimeout(r, 220));
+      }
+
+      // Sort chronologically (oldest -> newest)
+      collected.sort((a, b) => a.dateSec - b.dateSec || a.messageId - b.messageId);
+      fetchedFromTelegram += collected.length;
+
+      // Merge with existing cache so we never shrink previously cached date coverage
+      const prevCache = loadChatCache(chatId);
+      const mergedMap = new Map<number, AuditChatMessage>();
+      for (const m of prevCache?.messages ?? []) mergedMap.set(m.messageId, m);
+      for (const m of collected) mergedMap.set(m.messageId, m);
+      const mergedList = [...mergedMap.values()].sort((a, b) => a.dateSec - b.dateSec || a.messageId - b.messageId);
+
+      saveChatCache({
+        chatId,
+        chatTitle: meta.title,
+        cachedFromDate: prevCache?.cachedFromDate && prevCache.cachedFromDate < padFrom ? prevCache.cachedFromDate : padFrom,
+        cachedToDate: prevCache?.cachedToDate && prevCache.cachedToDate > padTo ? prevCache.cachedToDate : padTo,
+        updatedAt: new Date().toISOString(),
+        messages: mergedList.slice(-8000),
+      });
+
+      messagesByChat.set(
+        chatId,
+        collected.filter((m) => m.dateET >= padFrom && m.dateET <= padTo)
+      );
+      if (toFetch.length > 1) await new Promise((r) => setTimeout(r, 250));
+    } catch (chatErr) {
+      console.warn(`[LoadAudit] Could not fetch full chat for "${meta.title}":`, (chatErr as any)?.message || chatErr);
+      messagesByChat.set(chatId, collected);
+    }
+  }
+
+  const parts: string[] = [];
+  if (fetchedFromTelegram > 0) parts.push(`fetched ${fetchedFromTelegram} message(s) from Telegram`);
+  if (loadedFromCache > 0) parts.push(`${loadedFromCache} from local cache`);
+
+  return {
+    ok: true,
+    messagesByChat,
+    fetchedFromTelegram,
+    loadedFromCache,
+    note: parts.length ? `Full chat: ${parts.join(' + ')}` : 'Full chat scanned (0 messages in range)',
+  };
+}
+
+/**
+ * Downloads media bytes (photo or PDF) for a single Telegram message on demand for Local AI OCR.
+ */
+export async function downloadAuditMessageMedia(
+  chatId: string,
+  messageId: number,
+  maxBytes = 12 * 1024 * 1024
+): Promise<Buffer | null> {
+  const connected = await ensureTelegramConnected();
+  if (!connected || !tgClient) return null;
+
+  if (!allGroupDialogs.size) {
+    try {
+      const dialogs = await tgClient.getDialogs({ limit: 200 });
+      for (const d of dialogs) {
+        if ((d.isGroup || d.isChannel) && d.id && d.entity) {
+          allGroupDialogs.set(d.id.toString(), { title: d.title || d.name || `Group ${d.id}`, entity: d.entity });
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  const meta = allGroupDialogs.get(chatId);
+  if (!meta) return null;
+
+  try {
+    const msgs: any = await tgClient.getMessages(meta.entity, { ids: [messageId] });
+    const msg = Array.isArray(msgs) ? msgs[0] : null;
+    if (!msg || !msg.media) return null;
+
+    // Guard against huge files/videos
+    const docSize = Number(msg.document?.size ?? msg.media?.document?.size ?? 0);
+    if (docSize > maxBytes) return null;
+
+    const raw = await tgClient.downloadMedia(msg, {});
+    if (!raw) return null;
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as any);
+    return buf.length > 0 && buf.length <= maxBytes ? buf : null;
+  } catch (err) {
+    console.warn(`[LoadAudit] Failed to download media ${chatId}:${messageId}:`, (err as any)?.message || err);
+    return null;
+  }
+}
+
 export function getTelegramStatus() {
   return {
     connected: Boolean(tgClient && tgClient.connected),

@@ -11,6 +11,7 @@ import { getPinnedSnapshots, type PinnedSnapshot } from './pinned.js';
 import {
   addDays,
   buildWorkbookXlsx,
+  createApprovedOffdayBatch,
   daysInclusive,
   effectiveEndDate,
   incidentParties,
@@ -19,6 +20,20 @@ import {
   type OffdayIncident,
   type OffdayParty,
 } from './offdays.js';
+import {
+  callLocalAiChat,
+  checkLocalAiStatus,
+  getLocalAiConfig,
+  parseLooseJson,
+  updateLocalAiConfig,
+} from './localAi.js';
+import {
+  investigateTruckChatWithLocalAi,
+  type OffdayProposal,
+  type TruckChatStats,
+} from './chatOffdayAnalyzer.js';
+
+export type { OffdayProposal, TruckChatStats };
 
 // ───────────────────────── Types ─────────────────────────
 
@@ -44,7 +59,11 @@ export interface ExtractedLoad {
   statusNote: string;
   confidence: 'high' | 'medium' | 'low';
   rawText: string;
-  extractedBy: 'groq' | 'regex';
+  extractedBy: 'groq' | 'local' | 'regex';
+  actualDelDate?: string | null;
+  actualDelTime?: string | null;
+  actualDelSource?: string;
+  deliveryDelayHours?: number | null;
 }
 
 export interface LoggedOffdayRef {
@@ -125,6 +144,8 @@ export interface TruckAuditResult {
   unloggedFlaggedCount: number;
   totalFlaggedHours: number;
   cells: AuditDayCell[];
+  chatStats?: TruckChatStats;
+  proposals?: OffdayProposal[];
 }
 
 export interface TruckGroupInfo {
@@ -697,7 +718,9 @@ export function cachedLoadFromRow(r: unknown[]): CachedExtraction | null {
   const confRaw = strCell(r[12]).toLowerCase();
   const confidence: ExtractedLoad['confidence'] =
     confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : 'medium';
-  const extractedBy: ExtractedLoad['extractedBy'] = strCell(r[13]) === 'groq' ? 'groq' : 'regex';
+  const rawExtractedBy = strCell(r[13]).toLowerCase();
+  const extractedBy: ExtractedLoad['extractedBy'] =
+    rawExtractedBy === 'groq' ? 'groq' : rawExtractedBy === 'local' ? 'local' : 'regex';
 
   return {
     cacheKey,
@@ -915,12 +938,109 @@ Respond ONLY with a raw JSON array (no markdown, no backticks) matching each "id
   return out;
 }
 
+// ───────────────────────── Local AI (Ollama) Batched PU/DEL Extractor ─────────────────────────
+
+async function extractBatchWithLocalAi(
+  items: Array<{ snap: PinnedSnapshot; unit: string; hintYear: number }>
+): Promise<Map<number, ExtractedLoad>> {
+  const out = new Map<number, ExtractedLoad>();
+  if (!items.length) return out;
+
+  const payload = items.map((it, idx) => {
+    const ts = it.snap.msgDate && it.snap.msgDate > 0 ? it.snap.msgDate : it.snap.editDate > 0 ? it.snap.editDate : 0;
+    const postET = unixSecToETDateTime(ts);
+    const postedAtET = postET ? `${postET.date} ${postET.time}` : '';
+    return {
+      idx,
+      hintYear: it.hintYear,
+      postedAtET,
+      text: it.snap.text.slice(0, 900),
+    };
+  });
+
+  const prompt = `You are a trucking fleet dispatch auditor. Extract Pickup (PU) and Delivery (DEL) dates and times from these pinned Telegram messages.
+Rules:
+1. If NOT a freight load/trip (contact, ELD login, truck specs, rules), set "isLoad": false.
+2. For freight loads, set "isLoad": true and extract:
+   - "loadNumber", "broker", "origin", "destination" (strings, "" if none)
+   - "puDate": FIRST pickup date "YYYY-MM-DD" (use hintYear if missing; if PU says ASAP/Ready, use postedAtET date) or null
+   - "puTime": FIRST pickup time 24h "HH:mm" (if ASAP/Ready, use postedAtET time; for window use start time) or null
+   - "delDate": FINAL delivery date "YYYY-MM-DD" (last stop) or null
+   - "delTime": FINAL delivery time 24h "HH:mm" (for window use end time) or null
+   - "statusNote": brief note (FCFS, rescheduled, cancelled, detention) or ""
+   - "confidence": "high" | "medium" | "low"
+
+Messages:
+${JSON.stringify(payload)}
+
+Respond ONLY with raw JSON object {"items":[...]} where each item has keys: idx,isLoad,loadNumber,broker,origin,destination,puDate,puTime,delDate,delTime,statusNote,confidence.`;
+
+  try {
+    const raw = await callLocalAiChat({
+      prompt,
+      temperature: 0.05,
+      formatJson: true,
+      timeoutMs: 120_000,
+    });
+    const parsed = parseLooseJson<any>(raw);
+    const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+    for (const row of rows) {
+      const idx = Number(row?.idx);
+      const item = items[idx];
+      if (!item) continue;
+      const puDate = normalizeDateYmd(row?.puDate, item.hintYear);
+      const puTime = normalizeTime24(row?.puTime);
+      const delDate = normalizeDateYmd(row?.delDate, item.hintYear);
+      const delTime = normalizeTime24(row?.delTime);
+      const isLoad = Boolean(row?.isLoad) && Boolean(puDate || delDate);
+      const confRaw = String(row?.confidence ?? '').toLowerCase();
+      const confidence: ExtractedLoad['confidence'] =
+        confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : puDate && delDate ? 'medium' : 'low';
+
+      out.set(idx, {
+        chatId: item.snap.chatId,
+        chatTitle: item.snap.chatTitle,
+        unit: item.unit,
+        messageId: item.snap.messageId,
+        messageUrl: item.snap.messageUrl,
+        editDate: item.snap.editDate,
+        lastScannedAt: item.snap.lastScannedAt,
+        isLoad,
+        loadNumber: String(row?.loadNumber ?? '').trim().slice(0, 40),
+        broker: String(row?.broker ?? '').trim().slice(0, 60),
+        origin: String(row?.origin ?? '').trim().slice(0, 60),
+        destination: String(row?.destination ?? '').trim().slice(0, 60),
+        puDate,
+        puTime,
+        puDateTime: puDate ? `${puDate}T${puTime ?? '00:00'}` : null,
+        delDate,
+        delTime,
+        delDateTime: delDate ? `${delDate}T${delTime ?? '00:00'}` : null,
+        statusNote: String(row?.statusNote ?? '').trim().slice(0, 140),
+        confidence,
+        rawText: item.snap.text,
+        extractedBy: 'local',
+      });
+    }
+  } catch (err) {
+    console.warn('[LoadAudit LocalAI Extract Error]:', (err as any)?.message || err);
+  }
+
+  return out;
+}
+
 export async function extractLoadsForSnapshots(
   snapshots: PinnedSnapshot[],
   unit: string,
   hintYear: number,
-  opts?: { forceReextract?: boolean; cacheOnly?: boolean }
-): Promise<{ loads: ExtractedLoad[]; groqUsed: boolean; cacheHits: number; newlyAnalyzed: number }> {
+  opts?: { forceReextract?: boolean; cacheOnly?: boolean; aiEngine?: 'local' | 'groq'; localAiOnline?: boolean }
+): Promise<{
+  loads: ExtractedLoad[];
+  groqUsed: boolean;
+  localAiUsed: boolean;
+  cacheHits: number;
+  newlyAnalyzed: number;
+}> {
   await ensureCacheLoaded();
 
   const results: ExtractedLoad[] = [];
@@ -962,21 +1082,27 @@ export async function extractLoadsForSnapshots(
   }
 
   let groqUsed = false;
+  let localAiUsed = false;
   let newlyAnalyzed = 0;
   const hasGroq = Boolean(process.env.GROQ?.trim());
-  const BATCH_SIZE = 10;
+  const useLocal = opts?.aiEngine === 'local' || (!opts?.aiEngine && Boolean(opts?.localAiOnline));
+  const useGroq = !useLocal && hasGroq;
+  const BATCH_SIZE = useLocal ? 4 : 10;
 
   for (let i = 0; i < pending.length; i += BATCH_SIZE) {
-    if (i > 0 && hasGroq) await new Promise((r) => setTimeout(r, 250));
+    if (i > 0 && useGroq) await new Promise((r) => setTimeout(r, 250));
     const slice = pending.slice(i, i + BATCH_SIZE);
-    let groqMap = new Map<number, ExtractedLoad>();
-    if (hasGroq) {
-      groqMap = await extractBatchWithGroq(slice);
-      if (groqMap.size > 0) groqUsed = true;
+    let aiMap = new Map<number, ExtractedLoad>();
+    if (useLocal && opts?.localAiOnline !== false) {
+      aiMap = await extractBatchWithLocalAi(slice);
+      if (aiMap.size > 0) localAiUsed = true;
+    } else if (useGroq) {
+      aiMap = await extractBatchWithGroq(slice);
+      if (aiMap.size > 0) groqUsed = true;
     }
     const nowIso = new Date().toISOString();
     slice.forEach((item, idx) => {
-      const rawExtracted = groqMap.get(idx) ?? extractLoadRegex(item.snap, item.unit, item.hintYear);
+      const rawExtracted = aiMap.get(idx) ?? extractLoadRegex(item.snap, item.unit, item.hintYear);
       const extracted = applyAsapPickupFromPostDate(rawExtracted, item.snap.msgDate);
       results.push(extracted);
       loadCache.set(item.cacheKey, {
@@ -1010,7 +1136,7 @@ export async function extractLoadsForSnapshots(
     });
   }
 
-  return { loads: results, groqUsed, cacheHits, newlyAnalyzed };
+  return { loads: results, groqUsed, localAiUsed, cacheHits, newlyAnalyzed };
 }
 
 export function buildLoadAuditXlsx(params: {
@@ -1102,10 +1228,57 @@ export function buildLoadAuditXlsx(params: {
     }
   }
 
-  return buildWorkbookXlsx([
+  const sheetsList: Array<{ name: string; rows: Array<Array<string | number | boolean | null>> }> = [
     { name: 'AI Analyzed Loads', rows: loadRows },
     { name: `Load Gaps (${params.maxGapHours}h)`, rows: gapRows },
-  ]);
+  ];
+
+  const allProposals = params.trucks.flatMap((t) => t.proposals ?? []);
+  if (allProposals.length > 0) {
+    const propRows: Array<Array<string | number | boolean | null>> = [
+      [
+        'Unit',
+        'Driver',
+        'Certainty',
+        'Status',
+        'Start Date',
+        'End Date',
+        'Hours Lost',
+        'Party',
+        'Reason',
+        'Load #',
+        'Sched DEL',
+        'Actual DEL',
+        'Delay (h)',
+        'Why Late / Reason',
+        'Check With Email / Dispatchers',
+        'Proposed Note',
+      ],
+    ];
+    for (const p of allProposals) {
+      propRows.push([
+        p.unit,
+        p.driver,
+        p.certainty.toUpperCase(),
+        p.status,
+        p.startDate,
+        p.endDate,
+        p.hoursLost ?? '',
+        p.parties.join(' + '),
+        p.reasonName,
+        p.loadNo,
+        p.scheduledDel ?? '',
+        p.actualDel ?? '',
+        p.deliveryDelayHours ?? '',
+        p.whyLate,
+        p.verifyWith,
+        p.note,
+      ]);
+    }
+    sheetsList.push({ name: 'AI Off-Day Proposals', rows: propRows });
+  }
+
+  return buildWorkbookXlsx(sheetsList);
 }
 
 // ───────────────────────── Pure Gap & Matrix Engine ─────────────────────────
@@ -1563,13 +1736,72 @@ export function registerLoadAudit(app: Express): void {
           lastAuditedAt: g.lastAuditedAt,
         }));
 
+      const localAi = await checkLocalAiStatus(2500);
+
       res.json({
         today: todayET(),
         groqConfigured: Boolean(process.env.GROQ?.trim()),
+        localAi,
         totalSnapshots: snapshots.length,
         sheetTab: LOAD_AUDIT_TAB,
         groups,
         savedTrucks,
+      });
+    })
+  );
+
+  // Check Local AI (Ollama) live status & active bridge URL
+  app.get(
+    '/api/offdays/ai-audit/local-ai',
+    h(async (_req, res) => {
+      const status = await checkLocalAiStatus(4000);
+      res.json(status);
+    })
+  );
+
+  // Update runtime Local AI endpoint (URL, model, API key) so published Render app can connect to laptop GPU bridge
+  app.post(
+    '/api/offdays/ai-audit/local-ai',
+    h(async (req, res) => {
+      try {
+        updateLocalAiConfig({
+          url: req.body?.url !== undefined ? String(req.body.url) : undefined,
+          model: req.body?.model !== undefined ? String(req.body.model) : undefined,
+          numCtx: req.body?.numCtx !== undefined ? Number(req.body.numCtx) : undefined,
+          apiKey: req.body?.apiKey !== undefined ? String(req.body.apiKey) : undefined,
+          reset: Boolean(req.body?.reset),
+        });
+      } catch (err: any) {
+        throw new UserError(err?.message || 'Invalid Local AI configuration');
+      }
+      const status = await checkLocalAiStatus(5000);
+      res.json({ ok: true, localAi: status });
+    })
+  );
+
+  // Approve 1 or multiple AI-generated Off-Day proposals directly into Off Days (Google Sheets)
+  app.post(
+    '/api/offdays/ai-audit/approve',
+    h(async (req, res) => {
+      const rawItems = Array.isArray(req.body?.items)
+        ? req.body.items
+        : req.body?.item
+        ? [req.body.item]
+        : [];
+      if (!rawItems.length) {
+        throw new UserError('Select at least one off-day proposal to approve');
+      }
+      if (rawItems.length > 100) {
+        throw new UserError('Approve up to 100 proposals per batch');
+      }
+      const actor = String(res.locals.user ?? 'user');
+      const result = await createApprovedOffdayBatch(rawItems, actor);
+      res.status(result.saved.length ? 201 : 400).json({
+        ok: result.saved.length > 0 && result.failed.length === 0,
+        savedCount: result.saved.length,
+        failedCount: result.failed.length,
+        saved: result.saved,
+        failed: result.failed,
       });
     })
   );
@@ -1603,8 +1835,8 @@ export function registerLoadAudit(app: Express): void {
         throw new UserError('To date cannot be before From date');
       }
       const spanDays = daysInclusive(fromDate, toDate);
-      if (spanDays > 62) {
-        throw new UserError('Date range cannot exceed 62 days');
+      if (spanDays > 185) {
+        throw new UserError('Date range cannot exceed 185 days (6 months)');
       }
 
       const { driverByUnit } = await getFleetLookup();
@@ -1739,6 +1971,11 @@ export function registerLoadAudit(app: Express): void {
       const maxGapHours = Math.max(1, Math.min(72, Number(req.body?.maxGapHours) || DEFAULT_MAX_GAP_HOURS));
       const refreshTelegram = Boolean(req.body?.refreshTelegram);
       const forceReextract = Boolean(req.body?.forceReextract);
+      const scanFullChat = req.body?.scanFullChat !== false;
+      const enableOcr = req.body?.enableOcr !== false;
+      const maxOcrPerTruck = Math.max(0, Math.min(80, Number(req.body?.maxOcrPerTruck ?? 25)));
+      const reqAiEngine =
+        req.body?.aiEngine === 'groq' ? 'groq' : req.body?.aiEngine === 'local' ? 'local' : undefined;
 
       if (!isYmd(fromDate) || !isYmd(toDate)) {
         throw new UserError('Select valid From and To dates (YYYY-MM-DD)');
@@ -1747,9 +1984,22 @@ export function registerLoadAudit(app: Express): void {
         throw new UserError('To date cannot be before From date');
       }
       const spanDays = daysInclusive(fromDate, toDate);
-      if (spanDays > 62) {
-        throw new UserError('Date range cannot exceed 62 days per audit');
+      if (spanDays > 185) {
+        throw new UserError('Date range cannot exceed 185 days (6 months) per audit');
       }
+
+      const localAiStatus = await checkLocalAiStatus(3500);
+      const localAiOnline = Boolean(localAiStatus.online && localAiStatus.modelReady);
+      const aiEngineUsed: 'local' | 'groq' =
+        reqAiEngine === 'groq'
+          ? 'groq'
+          : reqAiEngine === 'local'
+          ? 'local'
+          : localAiOnline
+          ? 'local'
+          : process.env.GROQ?.trim()
+          ? 'groq'
+          : 'local';
 
       const { knownUnits, activeUnits, driverByUnit } = await getFleetLookup();
       let snapshots = getMergedAuditSnapshots();
@@ -1829,20 +2079,46 @@ export function registerLoadAudit(app: Express): void {
 
       const truckResults: TruckAuditResult[] = [];
       let anyGroqUsed = false;
+      let anyLocalAiUsed = false;
       let totalCacheHits = 0;
       let totalNewlyAnalyzed = 0;
       let totalPinnedScanned = 0;
 
+      // Full-chat fetch (ALWAYS analyzed with Local AI — never sent to Groq)
+      let chatMessagesByChat = new Map<string, import('./telegram.js').AuditChatMessage[]>();
+      let fullChatNote = '';
+      let downloadMediaFn: ((chatId: string, messageId: number) => Promise<Buffer | null>) | undefined;
+      if (scanFullChat) {
+        try {
+          const tg = await import('./telegram.js');
+          const chatRes = await tg.fetchAuditChatMessages(
+            targetGroups.map((g) => g.chatId),
+            {
+              fromDate,
+              toDate,
+              limitPerChat: spanDays > 45 ? 3500 : 2200,
+              forceRefresh: refreshTelegram,
+            }
+          );
+          chatMessagesByChat = chatRes.messagesByChat;
+          fullChatNote = chatRes.note;
+          downloadMediaFn = tg.downloadAuditMessageMedia;
+        } catch (err: any) {
+          fullChatNote = `Full-chat fetch skipped: ${err?.message || err}`;
+        }
+      }
+
       for (const grp of targetGroups) {
         const chatSnaps = snapsByChat.get(grp.chatId) ?? [];
         totalPinnedScanned += chatSnaps.length;
-        const { loads, groqUsed, cacheHits, newlyAnalyzed } = await extractLoadsForSnapshots(
+        const { loads, groqUsed, localAiUsed, cacheHits, newlyAnalyzed } = await extractLoadsForSnapshots(
           chatSnaps,
           grp.unit,
           hintYear,
-          { forceReextract }
+          { forceReextract, aiEngine: aiEngineUsed, localAiOnline }
         );
         if (groqUsed) anyGroqUsed = true;
+        if (localAiUsed) anyLocalAiUsed = true;
         totalCacheHits += cacheHits;
         totalNewlyAnalyzed += newlyAnalyzed;
 
@@ -1860,6 +2136,28 @@ export function registerLoadAudit(app: Express): void {
           reasonMap,
           today,
         });
+
+        if (scanFullChat) {
+          const chatMsgs = chatMessagesByChat.get(grp.chatId) ?? [];
+          const investigation = await investigateTruckChatWithLocalAi({
+            truck: analyzed,
+            chatMessages: chatMsgs,
+            fromDate,
+            toDate,
+            reasons: od.reasons,
+            loggedIncidents: allLiveIncidents,
+            reasonMap,
+            today,
+            localAiOnline,
+            enableOcr,
+            maxOcrItems: maxOcrPerTruck,
+            downloadMedia: downloadMediaFn,
+          });
+          analyzed.proposals = investigation.proposals;
+          analyzed.chatStats = investigation.chatStats;
+          if (localAiOnline) anyLocalAiUsed = true;
+        }
+
         truckResults.push(analyzed);
       }
 
@@ -1870,6 +2168,33 @@ export function registerLoadAudit(app: Express): void {
       // Build calendar header dates
       const dates: string[] = [];
       for (let i = 0; i < spanDays; i++) dates.push(addDays(fromDate, i));
+
+      const allProposals = truckResults
+        .flatMap((t) => t.proposals ?? [])
+        .sort(
+          (a, b) =>
+            (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) ||
+            (a.certainty === 'unsure' ? 0 : 1) - (b.certainty === 'unsure' ? 0 : 1) ||
+            a.startDate.localeCompare(b.startDate) ||
+            natCompare(a.unit, b.unit)
+        );
+
+      const chatSummary = {
+        scanned: scanFullChat,
+        enableOcr,
+        totalMessages: truckResults.reduce((a, t) => a + (t.chatStats?.totalMessages ?? 0), 0),
+        bolPodCount: truckResults.reduce((a, t) => a + (t.chatStats?.bolPodCount ?? 0), 0),
+        ocrScanned: truckResults.reduce((a, t) => a + (t.chatStats?.ocrScanned ?? 0), 0),
+        ocrFromCache: truckResults.reduce((a, t) => a + (t.chatStats?.ocrFromCache ?? 0), 0),
+        camScannerCount: truckResults.reduce((a, t) => a + (t.chatStats?.camScannerCount ?? 0), 0),
+        camScannerManualCheck: truckResults.reduce((a, t) => a + (t.chatStats?.camScannerManualCheck ?? 0), 0),
+        lateDeliveries: truckResults.reduce((a, t) => a + (t.chatStats?.lateDeliveries ?? 0), 0),
+        proposalsTotal: allProposals.length,
+        proposalsSure: allProposals.filter((p) => p.status === 'pending' && p.certainty === 'sure').length,
+        proposalsUnsure: allProposals.filter((p) => p.status === 'pending' && p.certainty === 'unsure').length,
+        proposalsAlreadyLogged: allProposals.filter((p) => p.status === 'already_logged').length,
+        note: fullChatNote,
+      };
 
       const summary = {
         trucksAnalyzed: truckResults.length,
@@ -1893,13 +2218,18 @@ export function registerLoadAudit(app: Express): void {
         dates,
         groqConfigured: Boolean(process.env.GROQ?.trim()),
         groqUsed: anyGroqUsed,
+        localAiUsed: anyLocalAiUsed,
+        localAi: localAiStatus,
+        aiEngineUsed,
         cacheHits: totalCacheHits,
         newlyAnalyzed: totalNewlyAnalyzed,
         savedToSheet,
         sheetTab: LOAD_AUDIT_TAB,
         totalSavedInSheet: cacheStats.totalSaved,
         telegramRefreshed,
-        telegramRefreshNote,
+        telegramRefreshNote: [telegramRefreshNote, fullChatNote].filter(Boolean).join(' · '),
+        chatSummary,
+        proposals: allProposals,
         summary,
         trucks: truckResults,
       });

@@ -3851,6 +3851,90 @@ export async function reactivateOffdayTruck(params: {
   });
 }
 
+export interface BatchApproveOffdayItem extends OffdayInput {
+  proposalId?: string;
+}
+
+export interface BatchApproveOffdayResult {
+  saved: OffdayIncident[];
+  failed: Array<{ proposalId: string; unit: string; error: string; errors: string[] }>;
+}
+
+/**
+ * Validates and saves 1 or more approved off-day proposals in a single serialized Google Sheets append.
+ * Uses the exact same deterministic validateOffdayInput() gate & overlap checks as manual entry.
+ */
+export async function createApprovedOffdayBatch(
+  items: BatchApproveOffdayItem[],
+  actor: string
+): Promise<BatchApproveOffdayResult> {
+  if (!Array.isArray(items) || !items.length) {
+    throw new UserError('Select at least one off-day proposal to approve');
+  }
+  const sheets = await getSheets();
+  return sheets.runSerial(async () => {
+    const today = todayET();
+    const now = new Date().toISOString();
+    const runningPool: OffdayIncident[] = [...odState.latest.values()];
+    const toSave: OffdayIncident[] = [];
+    const failed: BatchApproveOffdayResult['failed'] = [];
+
+    items.forEach((raw, idx) => {
+      const proposalId = clean(raw?.proposalId, 120) || `item-${idx + 1}`;
+      const check = validateOffdayInput(
+        {
+          unit: raw?.unit,
+          driver: raw?.driver,
+          startDate: raw?.startDate,
+          endDate: raw?.endDate,
+          ongoing: Boolean(raw?.ongoing),
+          hoursLost: raw?.hoursLost,
+          party: raw?.party,
+          parties: raw?.parties,
+          reasonId: raw?.reasonId,
+          loadNo: raw?.loadNo,
+          note: raw?.note,
+          source: clean(raw?.source, 40) || 'ai_local_approved',
+        },
+        {
+          reasons: odState.reasons,
+          existing: runningPool,
+          today,
+        }
+      );
+
+      if (!check.ok) {
+        failed.push({
+          proposalId,
+          unit: String(raw?.unit ?? '').trim(),
+          error: check.errors[0] || 'Invalid off-day entry',
+          errors: check.errors,
+        });
+        return;
+      }
+
+      const row: OffdayIncident = {
+        id: randomUUID(),
+        version: 1,
+        ...check.value,
+        createdAt: now,
+        createdBy: actor,
+        savedAt: now,
+        voided: false,
+        voidReason: '',
+      };
+      runningPool.push(row);
+      toSave.push(row);
+    });
+
+    if (toSave.length) {
+      await appendIncidents(toSave);
+    }
+
+    return { saved: toSave, failed };
+  });
+}
+
 // ───────────────────────── Express Routes ─────────────────────────
 
 type Handler = (req: Request, res: Response) => Promise<unknown> | unknown;

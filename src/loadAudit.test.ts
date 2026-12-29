@@ -13,7 +13,16 @@ import {
   type CachedExtraction,
   type ExtractedLoad,
 } from './loadAudit.js';
-import { isYmd, readXlsxSheets, type OffdayIncident } from './offdays.js';
+import { DEFAULT_REASONS, isYmd, readXlsxSheets, type OffdayIncident, type OffdayReason } from './offdays.js';
+import { extractCamScannerUrls, parseLooseJson, type DocumentOcrResult } from './localAi.js';
+import {
+  classifyChatMessageKind,
+  enrichLoadsWithActualDelivery,
+  identifyCandidateWindows,
+  investigateTruckChatWithLocalAi,
+  selectMediaForOcr,
+} from './chatOffdayAnalyzer.js';
+import type { AuditChatMessage } from './telegram.js';
 import { getMaxPinnedMessageId, getPinnedSnapshots, getPinnedState, initPinnedStore, markChatSeeded, upsertPinnedMessage, type PinnedBackend } from './pinned.js';
 
 function makeSnap(messageId: number, text: string) {
@@ -581,5 +590,234 @@ describe('Pinned Tracker — Isolation & Backfill Alert Guard', () => {
       getPinnedSnapshots().some((s) => s.chatId === '-1001' && s.messageId === 40),
       'Historical pin must still be stored in snapshots so Active Pins & AI Audit see all pins'
     );
+  });
+});
+
+describe('Local AI Full-Chat BOL/POD Evidence & Off-Day Proposals', () => {
+  const activeReasons: OffdayReason[] = DEFAULT_REASONS.map((r) => ({ ...r, active: true }));
+
+  function makeChatMsg(overrides: Partial<AuditChatMessage> & { messageId: number; dateET: string; timeET: string }): AuditChatMessage {
+    const dateSec = Math.floor(Date.parse(`${overrides.dateET}T${overrides.timeET}:00Z`) / 1000);
+    return {
+      chatId: '-100123456',
+      chatTitle: 'TR 102 - Alex',
+      dateSec,
+      senderName: 'Alex Driver',
+      text: '',
+      replyToMsgId: null,
+      isPinned: false,
+      mediaType: 'none',
+      fileName: '',
+      mimeType: '',
+      messageUrl: `https://t.me/c/123456/${overrides.messageId}`,
+      urls: [],
+      ...overrides,
+    };
+  }
+
+  it('extracts CamScanner links and parses loose LLM JSON responses cleanly', () => {
+    const urls = extractCamScannerUrls(
+      'Here is POD https://www.camscanner.com/share/show?encrypt_id=abc123. Also https://cc.co/16xyz!'
+    );
+    assert.deepEqual(urls, [
+      'https://www.camscanner.com/share/show?encrypt_id=abc123',
+      'https://cc.co/16xyz',
+    ]);
+
+    const parsed = parseLooseJson<{ ok: boolean }>('Sure! Here is JSON:\n```json\n{"ok":true}\n```');
+    assert.deepEqual(parsed, { ok: true });
+  });
+
+  it('matches POD OCR & chat timestamps to compute actual delivery delay and classifies BOL/POD/CamScanner media', () => {
+    const loads: ExtractedLoad[] = [
+      makeLoad({
+        messageId: 100,
+        loadNumber: '6596682',
+        puDate: '2026-12-04',
+        puTime: '08:00',
+        delDate: '2026-12-04',
+        delTime: '12:00',
+      }),
+      makeLoad({
+        messageId: 101,
+        loadNumber: '6597001',
+        puDate: '2026-12-06',
+        puTime: '09:00',
+        delDate: '2026-12-06',
+        delTime: '15:00',
+      }),
+    ];
+
+    const msgs: AuditChatMessage[] = [
+      makeChatMsg({
+        messageId: 201,
+        dateET: '2026-12-04',
+        timeET: '19:35',
+        text: 'POD signed load 6596682, receiver held me 7 hours for detention',
+        mediaType: 'photo',
+        fileName: 'photo.jpg',
+      }),
+      makeChatMsg({
+        messageId: 202,
+        dateET: '2026-12-05',
+        timeET: '10:00',
+        text: 'Flat tire on trailer, waiting at tire shop for replacement',
+      }),
+    ];
+
+    assert.equal(classifyChatMessageKind(msgs[0]), 'pod');
+    assert.equal(classifyChatMessageKind(msgs[1]), 'shop');
+
+    const ocrMap = new Map<number, DocumentOcrResult[]>([
+      [
+        201,
+        [
+          {
+            cacheKey: 'tg:-100123456:201',
+            sourceType: 'photo',
+            status: 'ok',
+            docType: 'POD',
+            loadNumber: '6596682',
+            actualDate: '2026-12-04',
+            timeIn: '12:15',
+            timeOut: '19:30',
+            signed: true,
+            lateOrIssueNote: '7h unloading detention',
+            summary: 'Signed POD delivered 2026-12-04, IN 12:15 OUT 19:30',
+            rawTextSnippet: 'IN 12:15 OUT 19:30',
+            processedAt: '2026-12-29T00:00:00Z',
+          },
+        ],
+      ],
+    ]);
+
+    const { actualByLoadMsgId, lateDeliveriesCount } = enrichLoadsWithActualDelivery(loads, msgs, ocrMap);
+    const act = actualByLoadMsgId.get(100);
+    assert.ok(act);
+    assert.equal(act.actualDelDate, '2026-12-04');
+    assert.equal(act.actualDelTime, '19:30');
+    assert.equal(act.deliveryDelayHours, 7.5);
+    assert.equal(lateDeliveriesCount, 1);
+
+    const mediaPick = selectMediaForOcr(msgs, loads, [], 10);
+    assert.equal(mediaPick.length, 1);
+    assert.equal(mediaPick[0].msg.messageId, 201);
+  });
+
+  it('generates SURE proposals when chat explains downtime, UNSURE proposals with email/dispatcher check when silent, and marks already-logged overlaps', async () => {
+    const loads: ExtractedLoad[] = [
+      // Gap 1: Dec 2 12:00 -> Dec 4 10:00 (46h gap) — chat clearly explains flat tire in shop => SURE!
+      makeLoad({ messageId: 1, loadNumber: 'L1', puDate: '2026-12-02', puTime: '07:00', delDate: '2026-12-02', delTime: '12:00' }),
+      makeLoad({ messageId: 2, loadNumber: 'L2', puDate: '2026-12-04', puTime: '10:00', delDate: '2026-12-04', delTime: '14:00' }),
+      // Gap 2: Dec 4 14:00 -> Dec 7 09:00 (67h gap) — NO chat messages => UNSURE (check email & dispatchers)!
+      makeLoad({ messageId: 3, loadNumber: 'L3', puDate: '2026-12-07', puTime: '09:00', delDate: '2026-12-07', delTime: '13:00' }),
+      // Gap 3: Dec 7 13:00 -> Dec 9 10:00 (45h gap) — already logged in Off Days => already_logged!
+      makeLoad({ messageId: 4, loadNumber: 'L4', puDate: '2026-12-09', puTime: '10:00', delDate: '2026-12-09', delTime: '15:00' }),
+    ];
+
+    const logged: OffdayIncident[] = [
+      {
+        id: 'od-existing',
+        version: 1,
+        unit: '102',
+        driver: 'Alex',
+        startDate: '2026-12-08',
+        endDate: '2026-12-08',
+        ongoing: false,
+        hoursLost: null,
+        party: 'Home time',
+        parties: ['Home time'],
+        reasonId: 'hom_scheduled',
+        loadNo: '',
+        note: 'Home time',
+        source: 'manual',
+        createdAt: '2026-12-08T10:00:00Z',
+        createdBy: 'mgr',
+        savedAt: '2026-12-08T10:00:00Z',
+        voided: false,
+        voidReason: '',
+      },
+    ];
+
+    const reasonMap = new Map(activeReasons.map((r) => [r.id, r.name]));
+    const truck = analyzeTruckLoads({
+      unit: '102',
+      driver: 'Alex',
+      chatId: '-100123456',
+      chatTitle: 'TR 102 - Alex',
+      pinnedTotal: 4,
+      loads,
+      fromDate: '2026-12-02',
+      toDate: '2026-12-09',
+      loggedIncidents: logged,
+      reasonMap,
+      today: '2026-12-10',
+    });
+
+    const chatMsgs: AuditChatMessage[] = [
+      makeChatMsg({
+        messageId: 301,
+        dateET: '2026-12-02',
+        timeET: '12:30',
+        text: 'Empty, delivered L1 on time',
+      }),
+      makeChatMsg({
+        messageId: 302,
+        dateET: '2026-12-03',
+        timeET: '09:15',
+        text: 'Truck broke down, blowout flat tire, in shop waiting on repair',
+      }),
+    ];
+
+    const windows = identifyCandidateWindows(truck, new Map(), chatMsgs, '2026-12-02', '2026-12-09');
+    assert.equal(windows.length, 3);
+
+    const inv = await investigateTruckChatWithLocalAi({
+      truck,
+      chatMessages: chatMsgs,
+      fromDate: '2026-12-02',
+      toDate: '2026-12-09',
+      reasons: activeReasons,
+      loggedIncidents: logged,
+      reasonMap,
+      today: '2026-12-10',
+      localAiOnline: false, // deterministic heuristic test mode
+      enableOcr: false,
+    });
+
+    assert.equal(inv.proposals.length, 3);
+
+    // Proposal 1 (Dec 3): Shop/Truck blowout => SURE
+    const p1 = inv.proposals[0];
+    assert.equal(p1.status, 'pending');
+    assert.equal(p1.certainty, 'sure');
+    assert.deepEqual(p1.parties, ['Shop/Truck']);
+    assert.equal(p1.reasonId, 'shp_tires_brakes');
+    assert.equal(p1.actualDel, '2026-12-02 12:30');
+
+    // Proposal 2 (Dec 5-6): Silent chat => UNSURE with email/dispatcher verification note!
+    const p2 = inv.proposals[1];
+    assert.equal(p2.status, 'pending');
+    assert.equal(p2.certainty, 'unsure');
+    assert.ok(p2.verifyWith.toLowerCase().includes('email') && p2.verifyWith.toLowerCase().includes('dispatcher'));
+
+    // Proposal 3 (Dec 8): Overlaps existing off-day => already_logged
+    const p3 = inv.proposals[2];
+    assert.equal(p3.status, 'already_logged');
+    assert.equal(p3.loggedOffdays.length, 1);
+
+    // Excel export includes 3rd sheet "AI Off-Day Proposals" when proposals are attached
+    truck.proposals = inv.proposals;
+    const xlsxBuf = buildLoadAuditXlsx({
+      trucks: [truck],
+      fromDate: '2026-12-02',
+      toDate: '2026-12-09',
+      maxGapHours: 8,
+    });
+    const sheets = readXlsxSheets(xlsxBuf);
+    assert.equal(sheets.length, 3);
+    assert.equal(sheets[2].name, 'AI Off-Day Proposals');
+    assert.equal(sheets[2].rows[1].cells.C, 'SURE');
+    assert.equal(sheets[2].rows[2].cells.C, 'UNSURE');
   });
 });
