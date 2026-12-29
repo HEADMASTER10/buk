@@ -140,6 +140,17 @@
       error: '',
       timelineOnlyOff: false,
     },
+    fleetPerf: {
+      basis: 'actual', // 'actual' (Fixed Fleet Days) | 'formula' (Trucks × Days)
+      yearFilter: '', // '' = All years, or '2026', etc.
+      pickMonth: '', // '01'..'12'
+      pickYear: '', // '2026', etc.
+      data: null,
+      editingMonth: null, // 'YYYY-MM'
+      draft: null,
+      saving: false,
+      error: '',
+    },
     importPreview: null,
     importViewFilter: 'all',
     drawerMode: null, // 'log' | 'timeline' | 'history' | 'import' | null
@@ -523,8 +534,15 @@
     if (!body) return;
 
     if (state.tab === 'overview') {
-      const data = await api(`/offdays/analytics?month=${encodeURIComponent(state.month)}`);
+      const fpQs = new URLSearchParams({ basis: state.fleetPerf.basis || 'actual' });
+      if (state.fleetPerf.yearFilter) fpQs.set('year', state.fleetPerf.yearFilter);
+      if (state.month) fpQs.set('month', state.month);
+      const [data, fpData] = await Promise.all([
+        api(`/offdays/analytics?month=${encodeURIComponent(state.month)}`),
+        api(`/offdays/fleet-performance?${fpQs.toString()}`),
+      ]);
       state.analytics = data;
+      state.fleetPerf.data = fpData;
       renderOverview(body, data);
     } else if (state.tab === 'weeks') {
       const [analytics, trucks] = await Promise.all([
@@ -790,6 +808,7 @@
 
     if (cur.totalDays === 0 && cur.rawOffDays === 0 && d.monthlyHistory.length <= 1) {
       container.innerHTML = `
+        <section class="od-card od-fp-card" id="odFleetPerfCard"></section>
         <div class="od-card od-empty">
           <h3>No off-day records for ${esc(monthLabel(d.month))}</h3>
           <p>Log your first incident in under 15 seconds, or import your existing Excel report with a live preview.</p>
@@ -798,6 +817,7 @@
             <button type="button" id="odEmptyImport">Import Excel report</button>
           </div>
         </div>`;
+      renderFleetPerformanceCard(document.getElementById('odFleetPerfCard'));
       document.getElementById('odEmptyLog')?.addEventListener('click', () => openLogDrawer());
       document.getElementById('odEmptyImport')?.addEventListener('click', () => openImportDrawer());
       return;
@@ -860,7 +880,10 @@
         </div>
       </section>
 
-      <!-- 2. Weekly Statistics Section (with specific week chooser) -->
+      <!-- 2. Fleet Performance Dashboard (Overview + Downtime Breakdown) -->
+      <section class="od-card od-fp-card" id="odFleetPerfCard" aria-label="Fleet Performance Dashboard"></section>
+
+      <!-- 3. Weekly Statistics Section (with specific week chooser) -->
       <section class="od-card" id="odOvWeekCard">
         ${renderOverviewWeekSectionHtml(d, selWeek)}
       </section>
@@ -1048,6 +1071,9 @@
       </section>
     `;
 
+    // Render Fleet Performance Dashboard tables (Overview + Downtime Breakdown)
+    renderFleetPerformanceCard(document.getElementById('odFleetPerfCard'));
+
     // Render SVG Charts & wire interactive clicks + tooltips
     mountDailyLineChart(document.getElementById('odDailyChart'), d);
     mountStackedMonthlyChart(document.getElementById('odStackedChart'), d);
@@ -1138,6 +1164,738 @@
         renderCurrentTabContent();
       });
     });
+  }
+
+  // ───────────────────────── FLEET PERFORMANCE DASHBOARD (IN OVERVIEW) ─────────────────────────
+  const FP_MONTH_NAMES = [
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
+
+  const FP_CATEGORIES = [
+    { key: 'homeTime', label: 'Home Time' },
+    { key: 'shopTruckIssue', label: 'Shop / Truck Issue' },
+    { key: 'transitEldWeather', label: 'Transit / ELD / Weather' },
+    { key: 'dispatchBrokerFault', label: 'Dispatch / Broker Fault' },
+    { key: 'accident', label: 'Accident' },
+    { key: 'hrNoDriver', label: 'HR / No Driver' },
+    { key: 'driverFault', label: 'Driver Fault' },
+  ];
+
+  const fpDaysInMonth = (ym) => {
+    const [y, m] = ym.split('-').map(Number);
+    return new Date(Date.UTC(y, m, 0)).getUTCDate();
+  };
+
+  const fpRound1 = (n) => Math.round(n * 10) / 10;
+  const fpRound2 = (n) => Math.round(n * 100) / 100;
+
+  const fpFmtInt = (n) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return Math.round(v) === v
+      ? v.toLocaleString('en-US')
+      : fpRound1(v).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  };
+
+  const fpFmtDec1 = (n) => {
+    const v = Number(n);
+    return Number.isFinite(v) ? v.toFixed(1) : '0.0';
+  };
+
+  const fpFmtBreak = (n) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    const r = fpRound2(v);
+    return String(r);
+  };
+
+  const fpFmtPct = (n) => {
+    const v = Number(n);
+    return `${(Number.isFinite(v) ? v : 0).toFixed(1)}%`;
+  };
+
+  function fpComputeDraftMetrics(draft, baseRow) {
+    const activeTrucks = Math.max(0, Number(draft.activeTrucks) || 0);
+    const daysInMonth = Math.min(31, Math.max(1, Number(draft.daysInMonth) || fpDaysInMonth(draft.month)));
+    const breakdown = {};
+    let nonWorking = 0;
+    for (const c of FP_CATEGORIES) {
+      const v = Math.max(0, Number(draft[c.key]) || 0);
+      breakdown[c.key] = fpRound2(v);
+      nonWorking += breakdown[c.key];
+    }
+    nonWorking = fpRound2(nonWorking);
+
+    const capacityTouched =
+      draft.isNew ||
+      draft.dirtyFields.has('activeTrucks') ||
+      draft.dirtyFields.has('daysInMonth') ||
+      (baseRow?.overriddenFields || []).includes('activeTrucks') ||
+      (baseRow?.overriddenFields || []).includes('daysInMonth');
+
+    const formulaWorking = fpRound2(activeTrucks * daysInMonth);
+    const totalWorkingDays =
+      state.fleetPerf.basis === 'formula' || capacityTouched || !baseRow || baseRow.actualFleetWorkingDays === 0
+        ? formulaWorking
+        : baseRow.actualFleetWorkingDays;
+
+    const workedDays = fpRound2(Math.max(0, totalWorkingDays - nonWorking));
+    const downtimePct =
+      totalWorkingDays > 0 ? fpRound1(Math.min(100, Math.max(0, (nonWorking / totalWorkingDays) * 100))) : 0;
+    const availabilityPct = totalWorkingDays > 0 ? fpRound1(Math.max(0, 100 - downtimePct)) : 0;
+
+    return {
+      activeTrucks,
+      daysInMonth,
+      totalWorkingDays,
+      workedDays,
+      nonWorkingDays: nonWorking,
+      downtimePct,
+      availabilityPct,
+      breakdown,
+    };
+  }
+
+  function fpStartEditingMonth(ym, baseRow) {
+    const fp = state.fleetPerf;
+    const [y, m] = ym.split('-').map(Number);
+    const dim = baseRow ? baseRow.daysInMonth : fpDaysInMonth(ym);
+    const isNew = !baseRow || (baseRow.live.actualFleetWorkingDays === 0 && baseRow.live.nonWorkingDays === 0 && !baseRow.hasOverride);
+    fp.editingMonth = ym;
+    fp.error = '';
+    fp.pickYear = String(y);
+    fp.pickMonth = String(m).padStart(2, '0');
+    fp.draft = {
+      month: ym,
+      isNew,
+      activeTrucks: baseRow ? String(baseRow.activeTrucks) : '0',
+      daysInMonth: String(dim),
+      homeTime: baseRow ? String(baseRow.breakdown.homeTime) : '0',
+      shopTruckIssue: baseRow ? String(baseRow.breakdown.shopTruckIssue) : '0',
+      transitEldWeather: baseRow ? String(baseRow.breakdown.transitEldWeather) : '0',
+      dispatchBrokerFault: baseRow ? String(baseRow.breakdown.dispatchBrokerFault) : '0',
+      accident: baseRow ? String(baseRow.breakdown.accident) : '0',
+      hrNoDriver: baseRow ? String(baseRow.breakdown.hrNoDriver) : '0',
+      driverFault: baseRow ? String(baseRow.breakdown.driverFault) : '0',
+      dirtyFields: new Set(),
+    };
+  }
+
+  async function refreshFleetPerformanceData(cardEl, opts = {}) {
+    const fp = state.fleetPerf;
+    const qs = new URLSearchParams({ basis: fp.basis || 'actual' });
+    if (fp.yearFilter) qs.set('year', fp.yearFilter);
+    const incMo = opts.includeMonth || state.month;
+    if (incMo) qs.set('month', incMo);
+    try {
+      const data = await api(`/offdays/fleet-performance?${qs.toString()}`);
+      fp.data = data;
+      fp.error = '';
+      renderFleetPerformanceCard(cardEl);
+    } catch (err) {
+      if (err.message === 'Signed out') return;
+      fp.error = err.message || 'Could not load Fleet Performance Dashboard.';
+      renderFleetPerformanceCard(cardEl);
+    }
+  }
+
+  function renderFleetPerformanceCard(cardEl) {
+    if (!cardEl) return;
+    const fp = state.fleetPerf;
+    const data = fp.data;
+    if (!data) {
+      cardEl.innerHTML = `<div class="od-loading"><div class="od-skel" style="height:200px"></div></div>`;
+      return;
+    }
+
+    const todayYm = data.today ? data.today.slice(0, 7) : state.month || new Date().toISOString().slice(0, 7);
+    if (!fp.pickYear) fp.pickYear = (state.month || todayYm).slice(0, 4);
+    if (!fp.pickMonth) fp.pickMonth = (state.month || todayYm).slice(5, 7);
+
+    // Combine persisted/live rows with a newly-selected draft month if not yet in data.rows
+    let displayRows = [...(data.rows || [])];
+    if (fp.editingMonth && fp.draft && !displayRows.some((r) => r.month === fp.editingMonth)) {
+      const [dy, dm] = fp.editingMonth.split('-').map(Number);
+      const dim = fpDaysInMonth(fp.editingMonth);
+      displayRows.push({
+        month: fp.editingMonth,
+        year: dy,
+        monthNum: dm,
+        monthLabel: monthLabel(fp.editingMonth),
+        activeTrucks: 0,
+        daysInMonth: dim,
+        elapsedDays: 0,
+        totalWorkingDays: 0,
+        formulaWorkingDays: 0,
+        actualFleetWorkingDays: 0,
+        workedDays: 0,
+        nonWorkingDays: 0,
+        downtimePct: 0,
+        availabilityPct: 0,
+        breakdown: {
+          homeTime: 0,
+          shopTruckIssue: 0,
+          transitEldWeather: 0,
+          dispatchBrokerFault: 0,
+          accident: 0,
+          hrNoDriver: 0,
+          driverFault: 0,
+        },
+        fleetCounts: { totalInMonth: 0, activeDrivers: 0, inactiveDrivers: 0, leftFleet: 0 },
+        live: {
+          activeTrucks: 0,
+          daysInMonth: dim,
+          actualFleetWorkingDays: 0,
+          formulaWorkingDays: 0,
+          nonWorkingDays: 0,
+          breakdown: {
+            homeTime: 0,
+            shopTruckIssue: 0,
+            transitEldWeather: 0,
+            dispatchBrokerFault: 0,
+            accident: 0,
+            hrNoDriver: 0,
+            driverFault: 0,
+          },
+        },
+        hasOverride: false,
+        overriddenFields: [],
+        updatedAt: '',
+        updatedBy: '',
+      });
+      displayRows.sort((a, b) => a.month.localeCompare(b.month));
+    }
+
+    const rowMap = new Map(displayRows.map((r) => [r.month, r]));
+    const editingRow = fp.editingMonth ? rowMap.get(fp.editingMonth) : null;
+    const draftMetrics = fp.editingMonth && fp.draft ? fpComputeDraftMetrics(fp.draft, editingRow) : null;
+
+    // Live-updated breakdown totals (reflects unsaved draft edits in real time)
+    const liveTotals = {};
+    for (const c of FP_CATEGORIES) {
+      let sum = 0;
+      for (const r of displayRows) {
+        const val =
+          fp.editingMonth === r.month && draftMetrics ? draftMetrics.breakdown[c.key] : r.breakdown[c.key];
+        sum += Number(val) || 0;
+      }
+      liveTotals[c.key] = fpRound2(sum);
+    }
+
+    // Highlighted month snapshot (selected overview month or latest row)
+    const focusRow =
+      rowMap.get(fp.editingMonth || '') ||
+      rowMap.get(state.month || '') ||
+      displayRows[displayRows.length - 1] ||
+      null;
+
+    const availYears = [...new Set([...(data.availableYears || []), Number(todayYm.slice(0, 4))])].sort((a, b) => a - b);
+    const curPickYear = Number(fp.pickYear) || Number(todayYm.slice(0, 4));
+    const yearChoices = [...new Set([...availYears, curPickYear - 1, curPickYear, curPickYear + 1])].sort((a, b) => a - b);
+
+    const snapshotBarHtml = focusRow
+      ? (() => {
+          const fc = focusRow.fleetCounts || { totalInMonth: 0, activeDrivers: 0, inactiveDrivers: 0, leftFleet: 0 };
+          const isEd = fp.editingMonth === focusRow.month && draftMetrics;
+          const worked = isEd ? draftMetrics.workedDays : focusRow.workedDays;
+          const nonW = isEd ? draftMetrics.nonWorkingDays : focusRow.nonWorkingDays;
+          const avail = isEd ? draftMetrics.availabilityPct : focusRow.availabilityPct;
+          return `
+            <div class="od-fp-snapshot" aria-label="Selected month fleet status breakdown">
+              <span class="od-fp-snap-mo">${esc(focusRow.monthLabel)}</span>
+              <span class="od-fp-snap-pill active" title="Trucks in fleet with active driver at end of period">
+                <span class="od-fs-dot" aria-hidden="true"></span>
+                Active Drivers: <strong class="od-num">${fc.activeDrivers}</strong>
+              </span>
+              <span class="od-fp-snap-pill inactive" title="Trucks in fleet tagged HR / No Driver at end of period">
+                <span class="od-fs-dot" aria-hidden="true"></span>
+                Inactive (No Driver): <strong class="od-num">${fc.inactiveDrivers}</strong>
+              </span>
+              ${
+                fc.leftFleet > 0
+                  ? `<span class="od-fp-snap-pill left" title="Trucks active earlier in ${esc(focusRow.monthLabel)} that left before period end">
+                      <span class="od-fs-dot" aria-hidden="true"></span>
+                      Left Fleet: <strong class="od-num">${fc.leftFleet}</strong>
+                    </span>`
+                  : ''
+              }
+              <span class="od-fp-snap-sep" aria-hidden="true"></span>
+              <span class="od-fp-snap-stat">
+                Worked: <strong class="od-num" style="color:var(--ok)" data-fp-snap="worked">${esc(fpFmtInt(worked))}d</strong>
+              </span>
+              <span class="od-fp-snap-stat">
+                Non-Working: <strong class="od-num" data-fp-snap="nonWorking">${esc(fpFmtDec1(nonW))}d</strong>
+              </span>
+              <span class="od-fp-snap-stat">
+                Availability: <strong class="od-num" style="color:${uptimeColor(avail)}" data-fp-snap="avail">${esc(fpFmtPct(avail))}</strong>
+              </span>
+            </div>`;
+        })()
+      : '';
+
+    cardEl.innerHTML = `
+      <div class="od-fp-head">
+        <div>
+          <h3 class="od-card-title">Fleet Performance Dashboard</h3>
+          <p class="od-card-sub">
+            Pulled from fixed fleet periods &amp; incidents (active/inactive drivers, clipped working &amp; non-working days). Click <strong>Edit</strong> on any month or pick a Month &amp; Year to enter figures.
+          </p>
+        </div>
+
+        <div class="od-fp-controls">
+          <div class="od-seg" role="group" aria-label="Working days calculation basis">
+            <button type="button" data-fp-basis="actual" class="${fp.basis === 'actual' ? 'on' : ''}" title="Uses exact fixed fleet-period working days (accounts for mid-month joins, leaves, and elapsed days)">
+              Fixed Fleet Days
+            </button>
+            <button type="button" data-fp-basis="formula" class="${fp.basis === 'formula' ? 'on' : ''}" title="Uses Active Trucks × Days in Month">
+              Trucks × Days
+            </button>
+          </div>
+
+          <select id="odFpYearFilter" aria-label="Filter by year" class="od-fp-select">
+            <option value="" ${!fp.yearFilter ? 'selected' : ''}>All Years</option>
+            ${availYears.map((y) => `<option value="${y}" ${String(fp.yearFilter) === String(y) ? 'selected' : ''}>${y}</option>`).join('')}
+          </select>
+
+          <div class="od-fp-picker" aria-label="Select or add month and year">
+            <select id="odFpPickMonth" aria-label="Select month" class="od-fp-select">
+              ${FP_MONTH_NAMES.map((name, i) => {
+                const mStr = String(i + 1).padStart(2, '0');
+                return `<option value="${mStr}" ${fp.pickMonth === mStr ? 'selected' : ''}>${esc(name)}</option>`;
+              }).join('')}
+            </select>
+            <select id="odFpPickYear" aria-label="Select year" class="od-fp-select">
+              ${yearChoices.map((y) => `<option value="${y}" ${String(curPickYear) === String(y) ? 'selected' : ''}>${y}</option>`).join('')}
+            </select>
+            <button type="button" class="sm pri" id="odFpPickGo">Edit / Add Month</button>
+          </div>
+        </div>
+      </div>
+
+      ${snapshotBarHtml}
+
+      ${fp.error ? `<div class="od-error-box" style="margin-bottom:12px"><strong>Could not save changes</strong><span>${esc(fp.error)}</span></div>` : ''}
+
+      <!-- Table 1: Fleet Performance Overview -->
+      <div class="od-fp-section-block">
+        <div class="od-fp-table-wrap">
+          <table class="od-fp-table od-fp-overview-table" aria-label="Fleet Performance Overview">
+            <thead>
+              <tr>
+                <th class="od-fp-col-month">MONTH</th>
+                <th class="od-fp-col-num">ACTIVE TRUCKS</th>
+                <th class="od-fp-col-num">DAYS IN MONTH</th>
+                <th class="od-fp-col-num">TOTAL WORKING DAYS</th>
+                <th class="od-fp-col-num">NON-WORKING DAYS</th>
+                <th class="od-fp-col-num">DOWNTIME %</th>
+                <th class="od-fp-col-num">AVAILABILITY %</th>
+                <th class="od-fp-col-act">ACTIONS</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                displayRows.length
+                  ? displayRows
+                      .map((row) => {
+                        const isEdit = fp.editingMonth === row.month && fp.draft && draftMetrics;
+                        const isSel = row.month === state.month;
+                        const fc = row.fleetCounts || { activeDrivers: 0, inactiveDrivers: 0, leftFleet: 0 };
+                        const hasLiveCounts =
+                          fc.totalInMonth > 0 && !(row.overriddenFields || []).includes('activeTrucks');
+                        const showElapsedSub =
+                          row.elapsedDays > 0 &&
+                          row.elapsedDays < row.daysInMonth &&
+                          !(row.overriddenFields || []).includes('daysInMonth');
+
+                        if (isEdit) {
+                          return `
+                            <tr class="od-fp-row is-editing" data-fp-row="${esc(row.month)}">
+                              <td class="od-fp-td-month">
+                                <strong>${esc(row.monthLabel)}</strong>
+                                <span class="od-fp-badge editing">Editing</span>
+                              </td>
+                              <td class="od-fp-td-num">
+                                <input type="number" class="od-fp-input" min="0" max="10000" step="1"
+                                  data-fp-input="activeTrucks" value="${esc(fp.draft.activeTrucks)}" aria-label="Active Trucks for ${esc(row.monthLabel)}">
+                              </td>
+                              <td class="od-fp-td-num">
+                                <input type="number" class="od-fp-input" min="1" max="31" step="1"
+                                  data-fp-input="daysInMonth" value="${esc(fp.draft.daysInMonth)}" aria-label="Days in Month for ${esc(row.monthLabel)}">
+                              </td>
+                              <td class="od-fp-td-num">
+                                <strong class="od-num" data-fp-calc="totalWorkingDays">${esc(fpFmtInt(draftMetrics.totalWorkingDays))}</strong>
+                                <div class="od-fp-sub" data-fp-calc="workedDays">Worked: ${esc(fpFmtInt(draftMetrics.workedDays))}</div>
+                              </td>
+                              <td class="od-fp-td-num">
+                                <strong class="od-num" data-fp-calc="nonWorkingDays">${esc(fpFmtDec1(draftMetrics.nonWorkingDays))}</strong>
+                              </td>
+                              <td class="od-fp-td-pct">
+                                <strong class="od-num" data-fp-calc="downtimePct">${esc(fpFmtPct(draftMetrics.downtimePct))}</strong>
+                              </td>
+                              <td class="od-fp-td-pct">
+                                <strong class="od-num" data-fp-calc="availabilityPct">${esc(fpFmtPct(draftMetrics.availabilityPct))}</strong>
+                              </td>
+                              <td class="od-fp-td-act">
+                                <button type="button" class="sm pri" id="odFpSaveBtn" ${fp.saving ? 'disabled' : ''}>${fp.saving ? 'Saving…' : 'Save'}</button>
+                                <button type="button" class="sm" id="odFpCancelBtn" ${fp.saving ? 'disabled' : ''}>Cancel</button>
+                              </td>
+                            </tr>`;
+                        }
+
+                        const capTitle =
+                          fp.basis === 'actual' && !row.overriddenFields.includes('activeTrucks') && !row.overriddenFields.includes('daysInMonth')
+                            ? `Fixed fleet capacity: ${fpFmtInt(row.actualFleetWorkingDays)} truck-days (Active Trucks × Days in Month = ${fpFmtInt(row.formulaWorkingDays)}) · Actual Worked: ${fpFmtInt(row.workedDays)}`
+                            : `Formula: ${row.activeTrucks} × ${row.daysInMonth} = ${fpFmtInt(row.formulaWorkingDays)} · Actual Worked: ${fpFmtInt(row.workedDays)}`;
+
+                        return `
+                          <tr class="od-fp-row ${isSel ? 'is-selected' : ''}" data-fp-row="${esc(row.month)}">
+                            <td class="od-fp-td-month">
+                              <button type="button" class="od-fp-month-btn" data-fp-focus-month="${esc(row.month)}" title="Switch Overview to ${esc(row.monthLabel)}">
+                                ${esc(row.monthLabel)}
+                              </button>
+                              ${row.hasOverride ? `<span class="od-fp-badge edited" title="Contains saved manual edits${row.updatedBy ? ` by ${esc(row.updatedBy)}` : ''}">Edited</span>` : ''}
+                            </td>
+                            <td class="od-fp-td-num" title="${hasLiveCounts ? `${fc.activeDrivers} active, ${fc.inactiveDrivers} inactive (HR/No Driver)${fc.leftFleet ? `, ${fc.leftFleet} left` : ''}` : ''}">
+                              <span class="od-num">${row.activeTrucks}</span>
+                              ${
+                                hasLiveCounts
+                                  ? `<div class="od-fp-sub">${fc.activeDrivers} act · ${fc.inactiveDrivers} inact${fc.leftFleet ? ` · ${fc.leftFleet} left` : ''}</div>`
+                                  : ''
+                              }
+                            </td>
+                            <td class="od-fp-td-num">
+                              <span class="od-num">${row.daysInMonth}</span>
+                              ${showElapsedSub ? `<div class="od-fp-sub">${row.elapsedDays}d elapsed</div>` : ''}
+                            </td>
+                            <td class="od-fp-td-num" title="${esc(capTitle)}">
+                              <span class="od-num">${esc(fpFmtInt(row.totalWorkingDays))}</span>
+                              <div class="od-fp-sub">Worked: ${esc(fpFmtInt(row.workedDays))}</div>
+                            </td>
+                            <td class="od-fp-td-num">
+                              <span class="od-num">${esc(fpFmtDec1(row.nonWorkingDays))}</span>
+                            </td>
+                            <td class="od-fp-td-pct">
+                              <strong class="od-num">${esc(fpFmtPct(row.downtimePct))}</strong>
+                            </td>
+                            <td class="od-fp-td-pct">
+                              <strong class="od-num">${esc(fpFmtPct(row.availabilityPct))}</strong>
+                            </td>
+                            <td class="od-fp-td-act">
+                              <button type="button" class="sm" data-fp-edit="${esc(row.month)}">Edit</button>
+                              ${
+                                row.hasOverride
+                                  ? `<button type="button" class="sm ghost" data-fp-reset="${esc(row.month)}" title="Reset to live fixed fleet data">Reset</button>`
+                                  : ''
+                              }
+                            </td>
+                          </tr>`;
+                      })
+                      .join('')
+                  : `<tr><td colspan="8" style="text-align:center;padding:24px" class="mut">No months for the selected year. Pick a Month &amp; Year above to add figures.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Table 2: Downtime Breakdown -->
+      <div class="od-fp-section-block">
+        <div class="od-fp-table-wrap">
+          <table class="od-fp-table od-fp-breakdown-table" aria-label="Downtime Breakdown">
+            <thead>
+              <tr>
+                <th class="od-fp-col-month">MONTH</th>
+                ${FP_CATEGORIES.map((c) => `<th class="od-fp-col-num">${esc(c.label)}</th>`).join('')}
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                displayRows.length
+                  ? displayRows
+                      .map((row) => {
+                        const isEdit = fp.editingMonth === row.month && fp.draft && draftMetrics;
+                        const isSel = row.month === state.month;
+
+                        if (isEdit) {
+                          return `
+                            <tr class="od-fp-row is-editing" data-fp-bd-row="${esc(row.month)}">
+                              <td class="od-fp-td-month">
+                                <strong>${esc(row.monthLabel)}</strong>
+                              </td>
+                              ${FP_CATEGORIES.map(
+                                (c) => `
+                                <td class="od-fp-td-num">
+                                  <input type="number" class="od-fp-input" min="0" max="100000" step="0.01"
+                                    data-fp-input="${esc(c.key)}" value="${esc(fp.draft[c.key])}" aria-label="${esc(c.label)} for ${esc(row.monthLabel)}">
+                                </td>`
+                              ).join('')}
+                            </tr>`;
+                        }
+
+                        return `
+                          <tr class="od-fp-row ${isSel ? 'is-selected' : ''}" data-fp-bd-row="${esc(row.month)}">
+                            <td class="od-fp-td-month">
+                              <strong>${esc(row.monthLabel)}</strong>
+                            </td>
+                            ${FP_CATEGORIES.map((c) => {
+                              const val = row.breakdown[c.key];
+                              const isManual = (row.overriddenFields || []).includes(c.key);
+                              const liveVal = row.live?.breakdown?.[c.key] ?? 0;
+                              const tip = isManual ? `Manual override (live fleet data: ${fpFmtBreak(liveVal)})` : `Live fleet data`;
+                              return `
+                                <td class="od-fp-td-num ${isManual ? 'is-overridden' : ''}" title="${esc(tip)}" data-fp-dbl-edit="${esc(row.month)}">
+                                  <span class="od-num">${esc(fpFmtBreak(val))}</span>
+                                </td>`;
+                            }).join('')}
+                          </tr>`;
+                      })
+                      .join('')
+                  : `<tr><td colspan="8" style="text-align:center;padding:24px" class="mut">No downtime breakdown records for the selected year.</td></tr>`
+              }
+            </tbody>
+            <tfoot>
+              <tr class="od-fp-total-row">
+                <td class="od-fp-td-month"><strong>Total</strong></td>
+                ${FP_CATEGORIES.map(
+                  (c) => `
+                  <td class="od-fp-td-num">
+                    <strong class="od-num" data-fp-total="${esc(c.key)}">${esc(fpFmtBreak(liveTotals[c.key]))}</strong>
+                  </td>`
+                ).join('')}
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+    `;
+
+    // Wire Basis toggle (Fixed Fleet Days vs Trucks × Days)
+    cardEl.querySelectorAll('[data-fp-basis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextBasis = btn.dataset.fpBasis === 'formula' ? 'formula' : 'actual';
+        if (fp.basis === nextBasis) return;
+        fp.basis = nextBasis;
+        refreshFleetPerformanceData(cardEl);
+      });
+    });
+
+    // Wire Year filter
+    cardEl.querySelector('#odFpYearFilter')?.addEventListener('change', (e) => {
+      fp.yearFilter = e.target.value || '';
+      fp.editingMonth = null;
+      fp.draft = null;
+      refreshFleetPerformanceData(cardEl);
+    });
+
+    // Wire Month & Year Picker ("Edit / Add Month")
+    cardEl.querySelector('#odFpPickMonth')?.addEventListener('change', (e) => {
+      fp.pickMonth = e.target.value;
+    });
+    cardEl.querySelector('#odFpPickYear')?.addEventListener('change', (e) => {
+      fp.pickYear = e.target.value;
+    });
+    cardEl.querySelector('#odFpPickGo')?.addEventListener('click', async () => {
+      const m = cardEl.querySelector('#odFpPickMonth')?.value || fp.pickMonth || todayYm.slice(5, 7);
+      const y = cardEl.querySelector('#odFpPickYear')?.value || fp.pickYear || todayYm.slice(0, 4);
+      const targetYm = `${y}-${m}`;
+      fp.pickMonth = m;
+      fp.pickYear = y;
+      // If year filter would hide the chosen year, switch to that year or All Years
+      if (fp.yearFilter && String(fp.yearFilter) !== String(y)) {
+        fp.yearFilter = '';
+        await refreshFleetPerformanceData(cardEl, { includeMonth: targetYm });
+      }
+      const existing = (fp.data?.rows || []).find((r) => r.month === targetYm) || null;
+      fpStartEditingMonth(targetYm, existing);
+      renderFleetPerformanceCard(cardEl);
+      cardEl.querySelector('[data-fp-input="activeTrucks"]')?.focus();
+    });
+
+    // Wire clicking a month name to focus Overview on that month
+    cardEl.querySelectorAll('[data-fp-focus-month]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ym = btn.dataset.fpFocusMonth;
+        if (ym && ym !== state.month) {
+          state.month = ym;
+          state.selectedWeek = null;
+          renderCurrentTabContent();
+        }
+      });
+    });
+
+    // Wire Edit button & double-click edit on breakdown cells
+    cardEl.querySelectorAll('[data-fp-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ym = btn.dataset.fpEdit;
+        fpStartEditingMonth(ym, rowMap.get(ym) || null);
+        renderFleetPerformanceCard(cardEl);
+        cardEl.querySelector('[data-fp-input="activeTrucks"]')?.focus();
+      });
+    });
+    cardEl.querySelectorAll('[data-fp-dbl-edit]').forEach((td) => {
+      td.addEventListener('dblclick', () => {
+        const ym = td.dataset.fpDblEdit;
+        fpStartEditingMonth(ym, rowMap.get(ym) || null);
+        renderFleetPerformanceCard(cardEl);
+      });
+    });
+
+    // Wire Reset to Live button
+    cardEl.querySelectorAll('[data-fp-reset]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const ym = btn.dataset.fpReset;
+        const ok = await ask({
+          title: `Reset ${monthLabel(ym)} to live fleet data?`,
+          body: 'This removes your manual overrides for this month and restores the live fixed fleet figures.',
+          confirm: 'Reset to Live',
+        });
+        if (!ok) return;
+        try {
+          const qs = new URLSearchParams({ basis: fp.basis || 'actual' });
+          if (fp.yearFilter) qs.set('year', fp.yearFilter);
+          const res = await api(`/offdays/fleet-performance/${encodeURIComponent(ym)}?${qs.toString()}`, 'DELETE');
+          fp.data = res.dashboard;
+          fp.editingMonth = null;
+          fp.draft = null;
+          fp.error = '';
+          toast(`${monthLabel(ym)} reset to live fleet data`);
+          renderFleetPerformanceCard(cardEl);
+        } catch (err) {
+          toast(err.message || 'Could not reset month', 'bad');
+        }
+      });
+    });
+
+    // Wire inline editing live auto-recalculation, Save, Cancel, Enter/Escape
+    if (fp.editingMonth && fp.draft) {
+      const updateLivePreview = () => {
+        const m = fpComputeDraftMetrics(fp.draft, editingRow);
+        const setTxt = (sel, txt) => {
+          const el = cardEl.querySelector(sel);
+          if (el) el.textContent = txt;
+        };
+        setTxt('[data-fp-calc="totalWorkingDays"]', fpFmtInt(m.totalWorkingDays));
+        setTxt('[data-fp-calc="workedDays"]', `Worked: ${fpFmtInt(m.workedDays)}`);
+        setTxt('[data-fp-calc="nonWorkingDays"]', fpFmtDec1(m.nonWorkingDays));
+        setTxt('[data-fp-calc="downtimePct"]', fpFmtPct(m.downtimePct));
+        setTxt('[data-fp-calc="availabilityPct"]', fpFmtPct(m.availabilityPct));
+
+        // Update snapshot bar if focused on the edited month
+        if (focusRow && focusRow.month === fp.editingMonth) {
+          setTxt('[data-fp-snap="worked"]', `${fpFmtInt(m.workedDays)}d`);
+          setTxt('[data-fp-snap="nonWorking"]', `${fpFmtDec1(m.nonWorkingDays)}d`);
+          const availEl = cardEl.querySelector('[data-fp-snap="avail"]');
+          if (availEl) {
+            availEl.textContent = fpFmtPct(m.availabilityPct);
+            availEl.style.color = uptimeColor(m.availabilityPct);
+          }
+        }
+
+        // Update Table 2 Total row live
+        for (const c of FP_CATEGORIES) {
+          let sum = 0;
+          for (const r of displayRows) {
+            const v = r.month === fp.editingMonth ? m.breakdown[c.key] : r.breakdown[c.key];
+            sum += Number(v) || 0;
+          }
+          setTxt(`[data-fp-total="${c.key}"]`, fpFmtBreak(fpRound2(sum)));
+        }
+      };
+
+      const doSave = async () => {
+        if (fp.saving) return;
+        const dft = fp.draft;
+        const base = editingRow;
+        const prevOverrides = new Set(base?.overriddenFields || []);
+
+        const payload = {
+          basis: fp.basis || 'actual',
+          yearFilter: fp.yearFilter || null,
+        };
+
+        const resolveField = (field, liveVal, isInt = false) => {
+          const rawStr = String(dft[field] ?? '').trim();
+          if (rawStr === '') return null;
+          const num = Number(rawStr);
+          if (!Number.isFinite(num) || num < 0) return num; // let server return clean validation error
+          const norm = isInt ? num : fpRound2(num);
+          // Persist explicit value if: new month, previously overridden, or user changed it from live
+          if (dft.isNew || prevOverrides.has(field) || dft.dirtyFields.has(field) || norm !== liveVal) {
+            return norm;
+          }
+          return null;
+        };
+
+        payload.activeTrucks = resolveField('activeTrucks', base?.live?.activeTrucks ?? 0, true);
+        payload.daysInMonth = resolveField('daysInMonth', base?.live?.daysInMonth ?? fpDaysInMonth(dft.month), true);
+        for (const c of FP_CATEGORIES) {
+          payload[c.key] = resolveField(c.key, base?.live?.breakdown?.[c.key] ?? 0, false);
+        }
+
+        fp.saving = true;
+        fp.error = '';
+        const saveBtn = cardEl.querySelector('#odFpSaveBtn');
+        if (saveBtn) {
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Saving…';
+        }
+
+        try {
+          const res = await api(`/offdays/fleet-performance/${encodeURIComponent(dft.month)}`, 'PUT', payload);
+          fp.data = res.dashboard;
+          fp.editingMonth = null;
+          fp.draft = null;
+          fp.saving = false;
+          fp.error = '';
+          toast(`Saved ${monthLabel(dft.month)} Fleet Performance figures`);
+          renderFleetPerformanceCard(cardEl);
+        } catch (err) {
+          fp.saving = false;
+          fp.error = err.message || 'Could not save Fleet Performance figures.';
+          renderFleetPerformanceCard(cardEl);
+        }
+      };
+
+      cardEl.querySelectorAll('[data-fp-input]').forEach((inp) => {
+        const field = inp.dataset.fpInput;
+        inp.addEventListener('input', () => {
+          fp.draft[field] = inp.value;
+          fp.draft.dirtyFields.add(field);
+          updateLivePreview();
+        });
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            doSave();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            fp.editingMonth = null;
+            fp.draft = null;
+            fp.error = '';
+            renderFleetPerformanceCard(cardEl);
+          }
+        });
+      });
+
+      cardEl.querySelector('#odFpSaveBtn')?.addEventListener('click', doSave);
+      cardEl.querySelector('#odFpCancelBtn')?.addEventListener('click', () => {
+        fp.editingMonth = null;
+        fp.draft = null;
+        fp.error = '';
+        renderFleetPerformanceCard(cardEl);
+      });
+    }
   }
 
   function renderParetoHtml(d) {
@@ -7359,6 +8117,13 @@
     handleEscape() {
       if (state.drawerMode) {
         closeDrawer();
+        return true;
+      }
+      if (state.fleetPerf.editingMonth) {
+        state.fleetPerf.editingMonth = null;
+        state.fleetPerf.draft = null;
+        state.fleetPerf.error = '';
+        renderFleetPerformanceCard(document.getElementById('odFleetPerfCard'));
         return true;
       }
       return false;

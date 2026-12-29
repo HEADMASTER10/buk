@@ -150,6 +150,20 @@ const HEADERS = {
   offday_reasons: ['id', 'party', 'name', 'active'],
   offday_fleet: ['unit', 'active_from', 'active_to'],
   offday_settings: ['key', 'value'],
+  fleet_performance_monthly: [
+    'month',
+    'active_trucks',
+    'days_in_month',
+    'home_time',
+    'shop_truck_issue',
+    'transit_eld_weather',
+    'dispatch_broker_fault',
+    'accident',
+    'hr_no_driver',
+    'driver_fault',
+    'updated_at',
+    'updated_by',
+  ],
   // AI-analyzed pinned loads saved in their own sheet tab so AI tokens are never spent twice (see loadAudit.ts)
   ai_load_audit: [
     'unit',

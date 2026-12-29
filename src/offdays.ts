@@ -2845,6 +2845,533 @@ export function buildFleetStatusXlsx(params: {
   ]);
 }
 
+// ───────────────────────── Fleet Performance Dashboard (Monthly Overview & Breakdown) ─────────────────────────
+
+const MONTHS_FULL = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+export const FLEET_PERF_CATEGORIES = [
+  { key: 'homeTime', label: 'Home Time' },
+  { key: 'shopTruckIssue', label: 'Shop / Truck Issue' },
+  { key: 'transitEldWeather', label: 'Transit / ELD / Weather' },
+  { key: 'dispatchBrokerFault', label: 'Dispatch / Broker Fault' },
+  { key: 'accident', label: 'Accident' },
+  { key: 'hrNoDriver', label: 'HR / No Driver' },
+  { key: 'driverFault', label: 'Driver Fault' },
+] as const;
+
+export type FleetPerformanceCategoryKey = (typeof FLEET_PERF_CATEGORIES)[number]['key'];
+export type FleetPerformanceBasis = 'actual' | 'formula';
+
+export interface FleetPerformanceBreakdown {
+  homeTime: number;
+  shopTruckIssue: number;
+  transitEldWeather: number;
+  dispatchBrokerFault: number;
+  accident: number;
+  hrNoDriver: number;
+  driverFault: number;
+}
+
+export interface FleetPerformanceOverride {
+  month: string; // YYYY-MM
+  activeTrucks: number | null;
+  daysInMonth: number | null;
+  homeTime: number | null;
+  shopTruckIssue: number | null;
+  transitEldWeather: number | null;
+  dispatchBrokerFault: number | null;
+  accident: number | null;
+  hrNoDriver: number | null;
+  driverFault: number | null;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface FleetPerformanceMonthRow {
+  month: string; // YYYY-MM
+  year: number;
+  monthNum: number; // 1..12
+  monthLabel: string; // e.g. "December 2026"
+  activeTrucks: number;
+  daysInMonth: number;
+  elapsedDays: number;
+  totalWorkingDays: number;
+  formulaWorkingDays: number;
+  actualFleetWorkingDays: number;
+  workedDays: number;
+  nonWorkingDays: number;
+  downtimePct: number;
+  availabilityPct: number;
+  breakdown: FleetPerformanceBreakdown;
+  fleetCounts: {
+    totalInMonth: number;
+    activeDrivers: number;
+    inactiveDrivers: number;
+    leftFleet: number;
+  };
+  live: {
+    activeTrucks: number;
+    daysInMonth: number;
+    actualFleetWorkingDays: number;
+    formulaWorkingDays: number;
+    nonWorkingDays: number;
+    breakdown: FleetPerformanceBreakdown;
+  };
+  hasOverride: boolean;
+  overriddenFields: string[];
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface FleetPerformanceDashboard {
+  today: string;
+  basis: FleetPerformanceBasis;
+  yearFilter: number | null;
+  rows: FleetPerformanceMonthRow[];
+  breakdownTotals: FleetPerformanceBreakdown;
+  overviewTotals: {
+    totalWorkingDays: number;
+    workedDays: number;
+    nonWorkingDays: number;
+    downtimePct: number;
+    availabilityPct: number;
+  };
+  availableYears: number[];
+}
+
+function emptyFleetPerformanceBreakdown(): FleetPerformanceBreakdown {
+  return {
+    homeTime: 0,
+    shopTruckIssue: 0,
+    transitEldWeather: 0,
+    dispatchBrokerFault: 0,
+    accident: 0,
+    hrNoDriver: 0,
+    driverFault: 0,
+  };
+}
+
+function partyToBreakdownKey(party: OffdayParty): FleetPerformanceCategoryKey {
+  switch (party) {
+    case 'Home time':
+      return 'homeTime';
+    case 'Shop/Truck':
+      return 'shopTruckIssue';
+    case 'Weather/ELD/Transit':
+      return 'transitEldWeather';
+    case 'Dispatch':
+    case 'Broker':
+      return 'dispatchBrokerFault';
+    case 'Accident':
+      return 'accident';
+    case 'HR/No driver':
+      return 'hrNoDriver';
+    case 'Driver':
+      return 'driverFault';
+  }
+}
+
+export function formatMonthFull(ym: string): string {
+  if (!isYm(ym)) return ym;
+  const [y, m] = ym.split('-').map(Number);
+  return `${MONTHS_FULL[m - 1] ?? ''} ${y}`;
+}
+
+export function validateFleetPerformanceOverrideInput(
+  month: string,
+  body: Record<string, unknown>,
+  actor: string
+): FleetPerformanceOverride {
+  if (!isYm(month)) {
+    throw new UserError('Month must be in YYYY-MM format');
+  }
+
+  const parseOptNum = (
+    val: unknown,
+    label: string,
+    opts: { min: number; max: number; integer?: boolean }
+  ): number | null => {
+    if (val === undefined || val === null || String(val).trim() === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n)) {
+      throw new UserError(`${label} must be a valid number`);
+    }
+    if (opts.integer && !Number.isInteger(n)) {
+      throw new UserError(`${label} must be a whole number`);
+    }
+    if (n < opts.min || n > opts.max) {
+      throw new UserError(`${label} must be between ${opts.min} and ${opts.max}`);
+    }
+    return opts.integer ? n : r2(n);
+  };
+
+  return {
+    month,
+    activeTrucks: parseOptNum(body.activeTrucks, 'Active Trucks', { min: 0, max: 10000, integer: true }),
+    daysInMonth: parseOptNum(body.daysInMonth, 'Days in Month', { min: 1, max: 31, integer: true }),
+    homeTime: parseOptNum(body.homeTime, 'Home Time', { min: 0, max: 100000 }),
+    shopTruckIssue: parseOptNum(body.shopTruckIssue, 'Shop / Truck Issue', { min: 0, max: 100000 }),
+    transitEldWeather: parseOptNum(body.transitEldWeather, 'Transit / ELD / Weather', { min: 0, max: 100000 }),
+    dispatchBrokerFault: parseOptNum(body.dispatchBrokerFault, 'Dispatch / Broker Fault', { min: 0, max: 100000 }),
+    accident: parseOptNum(body.accident, 'Accident', { min: 0, max: 100000 }),
+    hrNoDriver: parseOptNum(body.hrNoDriver, 'HR / No Driver', { min: 0, max: 100000 }),
+    driverFault: parseOptNum(body.driverFault, 'Driver Fault', { min: 0, max: 100000 }),
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor,
+  };
+}
+
+/**
+ * Pure Fleet Performance Dashboard computation combining fixed fleet-period data
+ * (active/inactive/left drivers, clipped working & non-working days, zero double-counting)
+ * with persisted manual monthly overrides.
+ */
+export function computeFleetPerformanceDashboard(params: {
+  today: string;
+  fleet: OffdayFleetRow[];
+  incidents: OffdayIncident[];
+  overrides?: Iterable<FleetPerformanceOverride>;
+  basis?: FleetPerformanceBasis;
+  yearFilter?: number | null;
+  includeMonths?: string[];
+}): FleetPerformanceDashboard {
+  const { today, fleet, incidents } = params;
+  const basis: FleetPerformanceBasis = params.basis === 'formula' ? 'formula' : 'actual';
+  const yearFilter =
+    params.yearFilter !== undefined && params.yearFilter !== null && Number.isInteger(params.yearFilter)
+      ? params.yearFilter
+      : null;
+
+  const overrideMap = new Map<string, FleetPerformanceOverride>();
+  if (params.overrides) {
+    for (const ov of params.overrides) {
+      if (isYm(ov.month)) overrideMap.set(ov.month, ov);
+    }
+  }
+
+  // Index fleet periods by unit (same fixed logic as computeFleetStatus)
+  const fleetByUnit = new Map<string, OffdayFleetRow[]>();
+  for (const f of fleet) {
+    if (!f.unit || !isYmd(f.activeFrom)) continue;
+    const list = fleetByUnit.get(f.unit) ?? [];
+    list.push({ unit: f.unit, activeFrom: f.activeFrom, activeTo: f.activeTo || '' });
+    fleetByUnit.set(f.unit, list);
+  }
+  const unitInFleet = (unit: string, date: string): boolean => {
+    const periods = fleetByUnit.get(unit);
+    if (!periods?.length) return false;
+    for (const p of periods) {
+      if (p.activeFrom > date) continue;
+      if (p.activeTo && date > p.activeTo) continue;
+      return true;
+    }
+    return false;
+  };
+
+  const liveIncidents = incidents.filter((inc) => !inc.voided && isYmd(inc.startDate));
+  const incidentCoversDate = (inc: OffdayIncident, date: string): boolean => {
+    if (inc.hoursLost !== null) return inc.startDate === date;
+    const end = effectiveEndDate(inc, today);
+    return inc.startDate <= date && date <= end;
+  };
+
+  // Discover all relevant months from fleet, incidents, overrides, and explicit includeMonths
+  const todayYm = today.slice(0, 7);
+  const discovered = new Set<string>([todayYm]);
+  for (const f of fleet) {
+    if (isYmd(f.activeFrom)) {
+      const m = f.activeFrom.slice(0, 7);
+      if (m <= todayYm) discovered.add(m);
+    }
+  }
+  for (const inc of liveIncidents) {
+    if (inc.startDate <= today) discovered.add(inc.startDate.slice(0, 7));
+    const end = effectiveEndDate(inc, today);
+    const clippedEnd = end <= today ? end : today;
+    if (isYmd(clippedEnd) && clippedEnd >= inc.startDate) {
+      discovered.add(clippedEnd.slice(0, 7));
+    }
+  }
+
+  // Contiguous months between earliest discovered operational month and todayYm (up to 36 months)
+  const opSorted = [...discovered].filter((m) => m <= todayYm).sort();
+  const monthSet = new Set<string>();
+  if (opSorted.length) {
+    let cur = opSorted[0];
+    let guard = 0;
+    while (cur <= todayYm && guard < 36) {
+      monthSet.add(cur);
+      cur = nextMonth(cur);
+      guard++;
+    }
+  } else {
+    monthSet.add(todayYm);
+  }
+  for (const m of overrideMap.keys()) monthSet.add(m);
+  if (params.includeMonths) {
+    for (const m of params.includeMonths) {
+      if (isYm(m)) monthSet.add(m);
+    }
+  }
+
+  const orderedMonths = [...monthSet].sort();
+  const allRows: FleetPerformanceMonthRow[] = [];
+
+  for (const ym of orderedMonths) {
+    const [year, monthNum] = ym.split('-').map(Number);
+    const mStart = monthStart(ym);
+    const mEnd = monthEnd(ym);
+    const dim = daysInMonth(ym);
+    const effEnd = mEnd <= today ? mEnd : today;
+    const elapsedDays = effEnd >= mStart ? daysInclusive(mStart, effEnd) : 0;
+
+    // 1. Exact fixed fleet capacity & units active in month
+    const inMonthUnits = new Set<string>();
+    let actualFleetWorkingDays = 0;
+    if (elapsedDays > 0) {
+      for (let d = mStart; d <= effEnd; d = addDays(d, 1)) {
+        const on = activeTrucksOnDate(fleet, d);
+        actualFleetWorkingDays += on.size;
+        for (const u of on) inMonthUnits.add(u);
+      }
+    }
+
+    // 2. Exact fixed clipped non-working breakdown by (unit, date), capped at 1.0/day (zero double-counting)
+    const unitDayBuckets = new Map<string, FleetPerformanceBreakdown>();
+    if (elapsedDays > 0) {
+      for (const inc of liveIncidents) {
+        if (inc.startDate > effEnd) continue;
+        const incEnd = effectiveEndDate(inc, today);
+        const clippedEnd = incEnd <= effEnd ? incEnd : effEnd;
+        if (clippedEnd < mStart) continue;
+
+        const segStart = inc.startDate < mStart ? mStart : inc.startDate;
+        const segEnd = clippedEnd;
+        const parties = incidentParties(inc);
+        const dayWeight = inc.hoursLost !== null ? Math.min(1, Math.max(0, inc.hoursLost / 24)) : 1;
+        const share = dayWeight / parties.length;
+
+        const applyDate = (d: string) => {
+          if (!unitInFleet(inc.unit, d)) return;
+          const key = `${inc.unit}|${d}`;
+          const b = unitDayBuckets.get(key) ?? emptyFleetPerformanceBreakdown();
+          for (const p of parties) {
+            const catKey = partyToBreakdownKey(p);
+            b[catKey] += share;
+          }
+          unitDayBuckets.set(key, b);
+        };
+
+        if (inc.hoursLost !== null) {
+          if (inc.startDate >= mStart && inc.startDate <= effEnd) applyDate(inc.startDate);
+        } else {
+          for (let d = segStart; d <= segEnd; d = addDays(d, 1)) {
+            applyDate(d);
+          }
+        }
+      }
+    }
+
+    const liveBreakdownRaw = emptyFleetPerformanceBreakdown();
+    for (const b of unitDayBuckets.values()) {
+      const dayTotal =
+        b.homeTime +
+        b.shopTruckIssue +
+        b.transitEldWeather +
+        b.dispatchBrokerFault +
+        b.accident +
+        b.hrNoDriver +
+        b.driverFault;
+      const scale = dayTotal > 1 ? 1 / dayTotal : 1;
+      for (const cat of FLEET_PERF_CATEGORIES) {
+        liveBreakdownRaw[cat.key] += b[cat.key] * scale;
+      }
+    }
+
+    const liveBreakdown: FleetPerformanceBreakdown = {
+      homeTime: r2(liveBreakdownRaw.homeTime),
+      shopTruckIssue: r2(liveBreakdownRaw.shopTruckIssue),
+      transitEldWeather: r2(liveBreakdownRaw.transitEldWeather),
+      dispatchBrokerFault: r2(liveBreakdownRaw.dispatchBrokerFault),
+      accident: r2(liveBreakdownRaw.accident),
+      hrNoDriver: r2(liveBreakdownRaw.hrNoDriver),
+      driverFault: r2(liveBreakdownRaw.driverFault),
+    };
+    const liveNonWorkingDays = r2(
+      liveBreakdown.homeTime +
+        liveBreakdown.shopTruckIssue +
+        liveBreakdown.transitEldWeather +
+        liveBreakdown.dispatchBrokerFault +
+        liveBreakdown.accident +
+        liveBreakdown.hrNoDriver +
+        liveBreakdown.driverFault
+    );
+
+    // 3. Exact active / inactive (HR/No driver) / left counts as of effEnd
+    let activeDrivers = 0;
+    let inactiveDrivers = 0;
+    let leftFleet = 0;
+    if (elapsedDays > 0 && inMonthUnits.size > 0) {
+      for (const unit of inMonthUnits) {
+        if (!unitInFleet(unit, effEnd)) {
+          leftFleet++;
+        } else {
+          const isHrAtEnd = liveIncidents.some(
+            (inc) =>
+              inc.unit === unit &&
+              incidentCoversDate(inc, effEnd) &&
+              incidentParties(inc).includes('HR/No driver')
+          );
+          if (isHrAtEnd) inactiveDrivers++;
+          else activeDrivers++;
+        }
+      }
+    }
+
+    const liveActiveTrucks = inMonthUnits.size;
+    const liveFormulaWorkingDays = r2(liveActiveTrucks * dim);
+    const ov = overrideMap.get(ym);
+
+    // Skip empty operational months that have neither fleet data nor saved overrides nor explicit inclusion
+    const explicitlyIncluded = Boolean(params.includeMonths?.includes(ym));
+    if (!ov && !explicitlyIncluded && actualFleetWorkingDays === 0 && liveNonWorkingDays === 0 && ym !== todayYm) {
+      continue;
+    }
+
+    const overriddenFields: string[] = [];
+    const pick = <T extends number>(field: string, ovVal: T | null | undefined, liveVal: number): number => {
+      if (ovVal !== null && ovVal !== undefined) {
+        overriddenFields.push(field);
+        return ovVal;
+      }
+      return liveVal;
+    };
+
+    const activeTrucks = pick('activeTrucks', ov?.activeTrucks, liveActiveTrucks);
+    const daysInMo = pick('daysInMonth', ov?.daysInMonth, dim);
+    const breakdown: FleetPerformanceBreakdown = {
+      homeTime: pick('homeTime', ov?.homeTime, liveBreakdown.homeTime),
+      shopTruckIssue: pick('shopTruckIssue', ov?.shopTruckIssue, liveBreakdown.shopTruckIssue),
+      transitEldWeather: pick('transitEldWeather', ov?.transitEldWeather, liveBreakdown.transitEldWeather),
+      dispatchBrokerFault: pick('dispatchBrokerFault', ov?.dispatchBrokerFault, liveBreakdown.dispatchBrokerFault),
+      accident: pick('accident', ov?.accident, liveBreakdown.accident),
+      hrNoDriver: pick('hrNoDriver', ov?.hrNoDriver, liveBreakdown.hrNoDriver),
+      driverFault: pick('driverFault', ov?.driverFault, liveBreakdown.driverFault),
+    };
+
+    const nonWorkingDays = r2(
+      breakdown.homeTime +
+        breakdown.shopTruckIssue +
+        breakdown.transitEldWeather +
+        breakdown.dispatchBrokerFault +
+        breakdown.accident +
+        breakdown.hrNoDriver +
+        breakdown.driverFault
+    );
+
+    const formulaWorkingDays = r2(activeTrucks * daysInMo);
+    const hasCapacityOverride =
+      (ov?.activeTrucks !== null && ov?.activeTrucks !== undefined) ||
+      (ov?.daysInMonth !== null && ov?.daysInMonth !== undefined);
+
+    const totalWorkingDays =
+      basis === 'formula' || hasCapacityOverride || (actualFleetWorkingDays === 0 && formulaWorkingDays > 0)
+        ? formulaWorkingDays
+        : r2(actualFleetWorkingDays);
+
+    const workedDays = r2(Math.max(0, totalWorkingDays - nonWorkingDays));
+    const downtimePct =
+      totalWorkingDays > 0 ? r1(Math.min(100, Math.max(0, (nonWorkingDays / totalWorkingDays) * 100))) : 0;
+    const availabilityPct = totalWorkingDays > 0 ? r1(Math.max(0, 100 - downtimePct)) : 0;
+
+    allRows.push({
+      month: ym,
+      year,
+      monthNum,
+      monthLabel: formatMonthFull(ym),
+      activeTrucks,
+      daysInMonth: daysInMo,
+      elapsedDays,
+      totalWorkingDays,
+      formulaWorkingDays,
+      actualFleetWorkingDays: r2(actualFleetWorkingDays),
+      workedDays,
+      nonWorkingDays,
+      downtimePct,
+      availabilityPct,
+      breakdown,
+      fleetCounts: {
+        totalInMonth: liveActiveTrucks,
+        activeDrivers,
+        inactiveDrivers,
+        leftFleet,
+      },
+      live: {
+        activeTrucks: liveActiveTrucks,
+        daysInMonth: dim,
+        actualFleetWorkingDays: r2(actualFleetWorkingDays),
+        formulaWorkingDays: liveFormulaWorkingDays,
+        nonWorkingDays: liveNonWorkingDays,
+        breakdown: liveBreakdown,
+      },
+      hasOverride: Boolean(ov),
+      overriddenFields,
+      updatedAt: ov?.updatedAt ?? '',
+      updatedBy: ov?.updatedBy ?? '',
+    });
+  }
+
+  const availableYears = [...new Set([...allRows.map((r) => r.year), Number(today.slice(0, 4))])].sort((a, b) => a - b);
+  const rows = yearFilter !== null ? allRows.filter((r) => r.year === yearFilter) : allRows;
+
+  const breakdownTotals = emptyFleetPerformanceBreakdown();
+  let sumWorking = 0;
+  let sumNonWorking = 0;
+  let sumWorked = 0;
+
+  for (const row of rows) {
+    for (const cat of FLEET_PERF_CATEGORIES) {
+      breakdownTotals[cat.key] = r2(breakdownTotals[cat.key] + row.breakdown[cat.key]);
+    }
+    sumWorking = r2(sumWorking + row.totalWorkingDays);
+    sumNonWorking = r2(sumNonWorking + row.nonWorkingDays);
+    sumWorked = r2(sumWorked + row.workedDays);
+  }
+
+  const totDowntimePct =
+    sumWorking > 0 ? r1(Math.min(100, Math.max(0, (sumNonWorking / sumWorking) * 100))) : 0;
+  const totAvailabilityPct = sumWorking > 0 ? r1(Math.max(0, 100 - totDowntimePct)) : 0;
+
+  return {
+    today,
+    basis,
+    yearFilter,
+    rows,
+    breakdownTotals,
+    overviewTotals: {
+      totalWorkingDays: sumWorking,
+      workedDays: sumWorked,
+      nonWorkingDays: sumNonWorking,
+      downtimePct: totDowntimePct,
+      availabilityPct: totAvailabilityPct,
+    },
+    availableYears,
+  };
+}
+
 // ───────────────────────── Pure Validation & Overlap Detection ─────────────────────────
 
 export function findOverlappingIncidents(
@@ -3985,7 +4512,8 @@ interface OffdaysState {
   reasons: OffdayReason[];
   fleet: OffdayFleetRow[];
   settings: OffdaySettings;
-  rowCounts: { reasons: number; fleet: number; settings: number };
+  fleetPerformanceOverrides: Map<string, FleetPerformanceOverride>;
+  rowCounts: { reasons: number; fleet: number; settings: number; fleetPerformance: number };
   loaded: boolean;
 }
 
@@ -3995,7 +4523,8 @@ let odState: OffdaysState = {
   reasons: [],
   fleet: [],
   settings: { freeHomeDaysPerMonth: DEFAULT_FREE_HOME_DAYS },
-  rowCounts: { reasons: 0, fleet: 0, settings: 0 },
+  fleetPerformanceOverrides: new Map(),
+  rowCounts: { reasons: 0, fleet: 0, settings: 0, fleetPerformance: 0 },
   loaded: false,
 };
 
@@ -4031,6 +4560,45 @@ const fleetToRow = (f: OffdayFleetRow): unknown[] => [f.unit, f.activeFrom, f.ac
 const settingsToRows = (s: OffdaySettings): unknown[][] => [
   ['free_home_days_per_month', String(s.freeHomeDaysPerMonth)],
 ];
+const fleetPerfOverrideToRow = (o: FleetPerformanceOverride): unknown[] => [
+  o.month,
+  o.activeTrucks === null ? '' : o.activeTrucks,
+  o.daysInMonth === null ? '' : o.daysInMonth,
+  o.homeTime === null ? '' : o.homeTime,
+  o.shopTruckIssue === null ? '' : o.shopTruckIssue,
+  o.transitEldWeather === null ? '' : o.transitEldWeather,
+  o.dispatchBrokerFault === null ? '' : o.dispatchBrokerFault,
+  o.accident === null ? '' : o.accident,
+  o.hrNoDriver === null ? '' : o.hrNoDriver,
+  o.driverFault === null ? '' : o.driverFault,
+  o.updatedAt,
+  o.updatedBy,
+];
+
+function parseFleetPerfOverrideRow(r: unknown[]): FleetPerformanceOverride | null {
+  const month = str(r[0]).trim();
+  if (!isYm(month)) return null;
+  const numOrNull = (v: unknown): number | null => {
+    const s = str(v).trim();
+    if (s === '') return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  return {
+    month,
+    activeTrucks: numOrNull(r[1]),
+    daysInMonth: numOrNull(r[2]),
+    homeTime: numOrNull(r[3]),
+    shopTruckIssue: numOrNull(r[4]),
+    transitEldWeather: numOrNull(r[5]),
+    dispatchBrokerFault: numOrNull(r[6]),
+    accident: numOrNull(r[7]),
+    hrNoDriver: numOrNull(r[8]),
+    driverFault: numOrNull(r[9]),
+    updatedAt: str(r[10]).trim(),
+    updatedBy: str(r[11]).trim(),
+  };
+}
 
 function parseIncidentRow(r: unknown[]): OffdayIncident | null {
   const id = str(r[0]).trim();
@@ -4070,7 +4638,13 @@ async function getSheets() {
   return import('./sheets.js');
 }
 
-export const OFFDAY_TABS = ['offdays', 'offday_reasons', 'offday_fleet', 'offday_settings'] as const;
+export const OFFDAY_TABS = [
+  'offdays',
+  'offday_reasons',
+  'offday_fleet',
+  'offday_settings',
+  'fleet_performance_monthly',
+] as const;
 
 export async function refreshOffdays(prefetched?: Record<string, unknown[][]>): Promise<void> {
   const data = prefetched ?? (await (await getSheets()).readTabs(OFFDAY_TABS));
@@ -4078,6 +4652,7 @@ export async function refreshOffdays(prefetched?: Record<string, unknown[][]>): 
   const reasonRows = data.offday_reasons ?? [];
   const fleetRows = data.offday_fleet ?? [];
   const settingRows = data.offday_settings ?? [];
+  const fleetPerfRows = data.fleet_performance_monthly ?? [];
 
   const versions = new Map<string, OffdayIncident[]>();
   for (const r of incRows) {
@@ -4129,16 +4704,24 @@ export async function refreshOffdays(prefetched?: Record<string, unknown[][]>): 
     }
   }
 
+  const fleetPerformanceOverrides = new Map<string, FleetPerformanceOverride>();
+  for (const r of fleetPerfRows) {
+    const ov = parseFleetPerfOverrideRow(r);
+    if (ov) fleetPerformanceOverrides.set(ov.month, ov);
+  }
+
   odState = {
     latest,
     versions,
     reasons,
     fleet,
     settings: { freeHomeDaysPerMonth },
+    fleetPerformanceOverrides,
     rowCounts: {
       reasons: reasonRows.length,
       fleet: fleetRows.length,
       settings: settingRows.length,
+      fleetPerformance: fleetPerfRows.length,
     },
     loaded: true,
   };
@@ -4228,6 +4811,17 @@ async function saveFleet(next: OffdayFleetRow[]): Promise<void> {
 async function saveSettings(next: OffdaySettings): Promise<void> {
   const sheets = await getSheets();
   await sheets.replaceRows('offday_settings', settingsToRows(next), odState.rowCounts.settings);
+  await refreshOffdays();
+}
+
+async function saveFleetPerformanceOverrides(next: Map<string, FleetPerformanceOverride>): Promise<void> {
+  const sheets = await getSheets();
+  const sorted = [...next.values()].sort((a, b) => a.month.localeCompare(b.month));
+  await sheets.replaceRows(
+    'fleet_performance_monthly',
+    sorted.map(fleetPerfOverrideToRow),
+    odState.rowCounts.fleetPerformance
+  );
   await refreshOffdays();
 }
 
@@ -5182,6 +5776,93 @@ export function registerOffdays(app: Express): void {
       );
       res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
       res.send(xlsxBuf);
+    })
+  );
+
+  // Fleet Performance Dashboard (monthly overview & downtime breakdown with live fixed fleet data + persisted overrides)
+  app.get(
+    '/api/offdays/fleet-performance',
+    h((req, res) => {
+      const today = todayET();
+      const basis: FleetPerformanceBasis = req.query.basis === 'formula' ? 'formula' : 'actual';
+      const rawYear = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+      const yearNum = rawYear && /^\d{4}$/.test(rawYear) ? Number(rawYear) : null;
+      const includeMonth =
+        typeof req.query.month === 'string' && isYm(req.query.month.trim()) ? [req.query.month.trim()] : undefined;
+
+      const data = computeFleetPerformanceDashboard({
+        today,
+        fleet: odState.fleet,
+        incidents: [...odState.latest.values()],
+        overrides: odState.fleetPerformanceOverrides.values(),
+        basis,
+        yearFilter: yearNum,
+        includeMonths: includeMonth,
+      });
+      res.json(data);
+    })
+  );
+
+  // Upsert editable monthly Fleet Performance figures (persisted in Google Sheets tab fleet_performance_monthly)
+  app.put(
+    '/api/offdays/fleet-performance/:month',
+    h(async (req, res) => {
+      const month = String(req.params.month ?? '').trim();
+      const actor = actorOf(res);
+      const override = validateFleetPerformanceOverrideInput(month, req.body ?? {}, actor);
+      const basis: FleetPerformanceBasis = req.body?.basis === 'formula' ? 'formula' : 'actual';
+      const rawYear = req.body?.yearFilter;
+      const yearFilter =
+        rawYear !== undefined && rawYear !== null && String(rawYear).trim() !== '' && /^\d{4}$/.test(String(rawYear))
+          ? Number(rawYear)
+          : null;
+
+      const sheets = await getSheets();
+      await sheets.runSerial(async () => {
+        const next = new Map(odState.fleetPerformanceOverrides);
+        next.set(month, override);
+        await saveFleetPerformanceOverrides(next);
+      });
+
+      const dashboard = computeFleetPerformanceDashboard({
+        today: todayET(),
+        fleet: odState.fleet,
+        incidents: [...odState.latest.values()],
+        overrides: odState.fleetPerformanceOverrides.values(),
+        basis,
+        yearFilter,
+      });
+      res.json({ ok: true, dashboard });
+    })
+  );
+
+  // Reset a month back to pure live fixed fleet data (removes manual override)
+  app.delete(
+    '/api/offdays/fleet-performance/:month',
+    h(async (req, res) => {
+      const month = String(req.params.month ?? '').trim();
+      if (!isYm(month)) throw new UserError('Month must be in YYYY-MM format');
+      const basis: FleetPerformanceBasis = req.query.basis === 'formula' ? 'formula' : 'actual';
+      const rawYear = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+      const yearFilter = rawYear && /^\d{4}$/.test(rawYear) ? Number(rawYear) : null;
+
+      const sheets = await getSheets();
+      await sheets.runSerial(async () => {
+        if (!odState.fleetPerformanceOverrides.has(month)) return;
+        const next = new Map(odState.fleetPerformanceOverrides);
+        next.delete(month);
+        await saveFleetPerformanceOverrides(next);
+      });
+
+      const dashboard = computeFleetPerformanceDashboard({
+        today: todayET(),
+        fleet: odState.fleet,
+        incidents: [...odState.latest.values()],
+        overrides: odState.fleetPerformanceOverrides.values(),
+        basis,
+        yearFilter,
+      });
+      res.json({ ok: true, dashboard });
     })
   );
 
