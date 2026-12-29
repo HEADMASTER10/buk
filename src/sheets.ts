@@ -175,6 +175,36 @@ const HEADERS = {
   ],
   // Site & API access audit log (see access.ts)
   access_log: ['id', 'at', 'event', 'user', 'channel', 'ip', 'client', 'path', 'details', 'user_agent'],
+  // Persistent Local AI off-day review proposals (see loadAudit.ts)
+  ai_offday_proposals: [
+    'id',
+    'chat_id',
+    'unit',
+    'driver',
+    'chat_title',
+    'trigger_type',
+    'certainty',
+    'confidence_score',
+    'start_date',
+    'end_date',
+    'hours_lost',
+    'parties',
+    'reason_id',
+    'reason_name',
+    'load_no',
+    'scheduled_del',
+    'actual_del',
+    'actual_del_source',
+    'delivery_delay_hours',
+    'next_pu',
+    'gap_hours',
+    'why_late',
+    'verify_with',
+    'note',
+    'evidence_json',
+    'dismissed',
+    'updated_at',
+  ],
 };
 
 if (!process.env.GOOGLE_SERVICE_ACCOUNT_JSON) {

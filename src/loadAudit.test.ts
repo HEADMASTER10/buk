@@ -10,6 +10,8 @@ import {
   extractUnitFromChatTitle,
   normalizeDateYmd,
   normalizeTime24,
+  storedProposalFromRow,
+  storedProposalToRow,
   type CachedExtraction,
   type ExtractedLoad,
 } from './loadAudit.js';
@@ -819,5 +821,16 @@ describe('Local AI Full-Chat BOL/POD Evidence & Off-Day Proposals', () => {
     assert.equal(sheets[2].name, 'AI Off-Day Proposals');
     assert.equal(sheets[2].rows[1].cells.C, 'SURE');
     assert.equal(sheets[2].rows[2].cells.C, 'UNSURE');
+
+    // Stored proposal Google Sheets row round-trip (preserves chats/evidence & dismissed state)
+    const row = storedProposalToRow({ ...p1, dismissed: false, updatedAt: '2026-12-29T01:00:00Z' });
+    assert.equal(row.length, 27);
+    const restored = storedProposalFromRow(row);
+    assert.ok(restored);
+    assert.equal(restored.id, p1.id);
+    assert.equal(restored.certainty, 'sure');
+    assert.equal(restored.whyLate, p1.whyLate);
+    assert.equal(restored.actualDel, p1.actualDel);
+    assert.equal(restored.evidence.length, p1.evidence.length);
   });
 });

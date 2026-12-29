@@ -73,6 +73,7 @@ import {
 } from './offdays.js';
 import {
   LOAD_AUDIT_TAB,
+  PROPOSALS_TAB,
   flushLoadAuditCache,
   initLoadAuditCache,
   registerLoadAudit,
@@ -1039,7 +1040,7 @@ app.get(
 );
 
 const ALL_POLL_TABS = [...CORE_TABS, ...OFFDAY_TABS] as const;
-const STARTUP_TABS = [...ALL_POLL_TABS, ACCESS_LOG_TAB, LOAD_AUDIT_TAB] as const;
+const STARTUP_TABS = [...ALL_POLL_TABS, ACCESS_LOG_TAB, LOAD_AUDIT_TAB, PROPOSALS_TAB] as const;
 
 await ensureHeaders();
 await initPinnedStore(); // load pinned-message history from Google Sheets (must finish before the Telegram listener starts)

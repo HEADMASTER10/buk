@@ -15,6 +15,7 @@ import {
   daysInclusive,
   effectiveEndDate,
   incidentParties,
+  isOffdayParty,
   isYmd,
   offdaysSnapshot,
   type OffdayIncident,
@@ -629,6 +630,178 @@ export function extractLoadRegex(
 // columns so the user can view it directly in Sheets AND future runs reuse saved rows with 0 AI tokens.
 
 export const LOAD_AUDIT_TAB = 'ai_load_audit';
+export const PROPOSALS_TAB = 'ai_offday_proposals';
+
+export interface StoredProposal extends OffdayProposal {
+  dismissed: boolean;
+  updatedAt: string;
+}
+
+const MAX_PROPOSAL_ROWS = 2000;
+const proposalStore = new Map<string, StoredProposal>();
+let proposalsDirty = false;
+let proposalsRowCount = 0;
+
+export function storedProposalToRow(p: StoredProposal): unknown[] {
+  let evJson = '[]';
+  try {
+    evJson = JSON.stringify((p.evidence || []).slice(0, 10)).slice(0, 45000);
+  } catch {}
+  return [
+    p.id,
+    p.chatId,
+    p.unit,
+    p.driver,
+    p.chatTitle,
+    p.triggerType,
+    p.certainty,
+    p.confidenceScore,
+    p.startDate,
+    p.endDate,
+    p.hoursLost ?? '',
+    p.parties.join(', '),
+    p.reasonId,
+    p.reasonName,
+    p.loadNo,
+    p.scheduledDel ?? '',
+    p.actualDel ?? '',
+    p.actualDelSource ?? '',
+    p.deliveryDelayHours ?? '',
+    p.nextPu ?? '',
+    p.gapHours ?? '',
+    p.whyLate,
+    p.verifyWith,
+    p.note,
+    evJson,
+    p.dismissed,
+    p.updatedAt,
+  ];
+}
+
+export function storedProposalFromRow(r: unknown[]): StoredProposal | null {
+  const id = strCell(r[0]);
+  const chatId = strCell(r[1]);
+  const startDate = strCell(r[8]);
+  if (!id || !chatId || !isYmd(startDate)) return null;
+  const endDateRaw = strCell(r[9]);
+  const endDate = isYmd(endDateRaw) ? endDateRaw : startDate;
+  const rawHrs = strCell(r[10]);
+  const hrsNum = rawHrs ? Number(rawHrs) : NaN;
+  const hoursLost = Number.isFinite(hrsNum) && hrsNum > 0 && hrsNum < 24 ? hrsNum : null;
+  const parties: OffdayParty[] = [];
+  for (const tok of strCell(r[11]).split(/[,|]/)) {
+    const t = tok.trim();
+    if (isOffdayParty(t) && !parties.includes(t)) parties.push(t);
+  }
+  if (!parties.length) parties.push('Dispatch');
+  const rawDelay = strCell(r[18]);
+  const delayNum = rawDelay !== '' ? Number(rawDelay) : NaN;
+  const rawGap = strCell(r[20]);
+  const gapNum = rawGap !== '' ? Number(rawGap) : NaN;
+  let evidence: OffdayProposal['evidence'] = [];
+  try {
+    const parsed = JSON.parse(strCell(r[24]) || '[]');
+    if (Array.isArray(parsed)) evidence = parsed;
+  } catch {}
+  const trigRaw = strCell(r[5]);
+  const triggerType: OffdayProposal['triggerType'] =
+    trigRaw === 'late_delivery' || trigRaw === 'empty_days' || trigRaw === 'chat_incident' ? trigRaw : 'gap';
+  const certainty: 'sure' | 'unsure' = strCell(r[6]) === 'sure' ? 'sure' : 'unsure';
+  const conf = Number(r[7]);
+
+  return {
+    id,
+    chatId,
+    unit: strCell(r[2]),
+    driver: strCell(r[3]),
+    chatTitle: strCell(r[4]),
+    triggerType,
+    certainty,
+    confidenceScore: Number.isFinite(conf) ? conf : certainty === 'sure' ? 85 : 45,
+    status: 'pending',
+    startDate,
+    endDate,
+    hoursLost,
+    parties,
+    reasonId: strCell(r[12]) || 'dsp_other',
+    reasonName: strCell(r[13]) || strCell(r[12]) || 'Other',
+    loadNo: strCell(r[14]),
+    scheduledDel: strCell(r[15]) || null,
+    actualDel: strCell(r[16]) || null,
+    actualDelSource: strCell(r[17]),
+    deliveryDelayHours: Number.isFinite(delayNum) ? delayNum : null,
+    nextPu: strCell(r[19]) || null,
+    gapHours: Number.isFinite(gapNum) ? gapNum : null,
+    whyLate: strCell(r[21]),
+    verifyWith: strCell(r[22]),
+    note: strCell(r[23]),
+    evidence,
+    loggedOffdays: [],
+    dismissed: boolCell(r[25]),
+    updatedAt: strCell(r[26]),
+  };
+}
+
+function hydrateStoredProposals(opts?: {
+  chatIds?: string[];
+  fromDate?: string;
+  toDate?: string;
+  includeDismissed?: boolean;
+}): OffdayProposal[] {
+  const od = offdaysSnapshot();
+  const today = todayET();
+  const allLive = [...od.latest.values()].filter((e) => !e.voided);
+  const reasonMap = new Map(od.reasons.map((r) => [r.id, r.name]));
+  const chatSet = opts?.chatIds?.length ? new Set(opts.chatIds) : null;
+
+  const out: OffdayProposal[] = [];
+  for (const p of proposalStore.values()) {
+    if (!opts?.includeDismissed && p.dismissed) continue;
+    if (chatSet && !chatSet.has(p.chatId)) continue;
+    if (opts?.fromDate && p.endDate < opts.fromDate) continue;
+    if (opts?.toDate && p.startDate > opts.toDate) continue;
+
+    const loggedOffdays: LoggedOffdayRef[] = [];
+    if (p.unit) {
+      for (const inc of allLive) {
+        if (inc.unit !== p.unit) continue;
+        const iEnd = effectiveEndDate(inc, today);
+        if (inc.startDate <= p.endDate && iEnd >= p.startDate) {
+          const ps = incidentParties(inc);
+          loggedOffdays.push({
+            id: inc.id,
+            version: inc.version,
+            unit: inc.unit,
+            driver: inc.driver,
+            party: ps[0] ?? inc.party,
+            parties: ps,
+            reasonId: inc.reasonId,
+            reasonName: reasonMap.get(inc.reasonId) ?? inc.reasonId,
+            startDate: inc.startDate,
+            endDate: inc.ongoing ? '' : inc.endDate || inc.startDate,
+            ongoing: inc.ongoing,
+            loadNo: inc.loadNo,
+            note: inc.note,
+          });
+        }
+      }
+    }
+
+    out.push({
+      ...p,
+      status: loggedOffdays.length > 0 ? 'already_logged' : 'pending',
+      loggedOffdays,
+    });
+  }
+
+  return out.sort(
+    (a, b) =>
+      (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) ||
+      (a.certainty === 'unsure' ? 0 : 1) - (b.certainty === 'unsure' ? 0 : 1) ||
+      b.startDate.localeCompare(a.startDate) ||
+      natCompare(a.unit, b.unit)
+  );
+}
 
 export interface CachedExtraction {
   cacheKey: string;
@@ -750,21 +923,35 @@ export function cachedLoadFromRow(r: unknown[]): CachedExtraction | null {
   };
 }
 
-/** Loads previously analyzed loads from the Google Sheets `ai_load_audit` tab (call once at startup). */
+/** Loads previously analyzed loads & stored AI off-day proposals from Google Sheets (call once at startup). */
 export async function initLoadAuditCache(prefetched?: Record<string, unknown[][]>): Promise<void> {
   try {
-    const rows =
-      prefetched?.[LOAD_AUDIT_TAB] ?? (await (await import('./sheets.js')).readTab(LOAD_AUDIT_TAB));
+    const sheetsMod = await import('./sheets.js');
+    const rows = prefetched?.[LOAD_AUDIT_TAB] ?? (await sheetsMod.readTab(LOAD_AUDIT_TAB));
     loadCache.clear();
     cacheRowCount = rows.length;
     for (const r of rows) {
       const parsed = cachedLoadFromRow(r);
       if (parsed) loadCache.set(parsed.cacheKey, parsed);
     }
-    cacheLoaded = true;
     cacheDirty = false;
+
+    try {
+      const propRows = prefetched?.[PROPOSALS_TAB] ?? (await sheetsMod.readTab(PROPOSALS_TAB));
+      proposalStore.clear();
+      proposalsRowCount = propRows.length;
+      for (const r of propRows) {
+        const parsed = storedProposalFromRow(r);
+        if (parsed) proposalStore.set(parsed.id, parsed);
+      }
+      proposalsDirty = false;
+    } catch (pErr) {
+      console.warn(`[LoadAudit] Could not load "${PROPOSALS_TAB}":`, (pErr as any)?.message || pErr);
+    }
+
+    cacheLoaded = true;
     console.log(
-      `[LoadAudit] Loaded ${loadCache.size} saved AI load extraction(s) from Google Sheets tab "${LOAD_AUDIT_TAB}".`
+      `[LoadAudit] Loaded ${loadCache.size} load(s) from "${LOAD_AUDIT_TAB}" and ${proposalStore.size} stored proposal(s) from "${PROPOSALS_TAB}".`
     );
   } catch (err) {
     cacheLoaded = true;
@@ -780,28 +967,39 @@ async function ensureCacheLoaded(): Promise<void> {
   await initLoadAuditCache();
 }
 
-/** Immediately writes all cached extractions to the Google Sheets `ai_load_audit` tab. */
+/** Immediately writes cached load extractions & stored AI proposals to Google Sheets. */
 export async function flushLoadAuditCache(): Promise<boolean> {
-  if (!cacheDirty) return true;
+  if (!cacheDirty && !proposalsDirty) return true;
   try {
     const sheets = await import('./sheets.js');
-    const items = [...loadCache.values()]
-      .sort(
-        (a, b) =>
-          natCompare(a.unit, b.unit) ||
-          (b.data.puDate ?? '').localeCompare(a.data.puDate ?? '') ||
-          b.messageId - a.messageId
-      )
-      .slice(0, MAX_CACHE_ROWS);
-    const rows = items.map(cachedLoadToRow);
     await sheets.runSerial(async () => {
-      await sheets.replaceRows(LOAD_AUDIT_TAB, rows, cacheRowCount);
-      cacheRowCount = rows.length;
+      if (cacheDirty) {
+        const items = [...loadCache.values()]
+          .sort(
+            (a, b) =>
+              natCompare(a.unit, b.unit) ||
+              (b.data.puDate ?? '').localeCompare(a.data.puDate ?? '') ||
+              b.messageId - a.messageId
+          )
+          .slice(0, MAX_CACHE_ROWS);
+        const rows = items.map(cachedLoadToRow);
+        await sheets.replaceRows(LOAD_AUDIT_TAB, rows, cacheRowCount);
+        cacheRowCount = rows.length;
+        cacheDirty = false;
+      }
+      if (proposalsDirty) {
+        const pItems = [...proposalStore.values()]
+          .sort((a, b) => b.startDate.localeCompare(a.startDate) || natCompare(a.unit, b.unit))
+          .slice(0, MAX_PROPOSAL_ROWS);
+        const pRows = pItems.map(storedProposalToRow);
+        await sheets.replaceRows(PROPOSALS_TAB, pRows, proposalsRowCount);
+        proposalsRowCount = pRows.length;
+        proposalsDirty = false;
+      }
     });
-    cacheDirty = false;
     return true;
   } catch (err) {
-    console.warn(`[LoadAudit] Failed to save to "${LOAD_AUDIT_TAB}":`, (err as any)?.message || err);
+    console.warn(`[LoadAudit] Failed to save to Google Sheets:`, (err as any)?.message || err);
     return false;
   }
 }
@@ -1779,6 +1977,36 @@ export function registerLoadAudit(app: Express): void {
     })
   );
 
+  // Instant 0-AI-token fetch of all stored Off-Day proposals from Google Sheets (`ai_offday_proposals`)
+  app.get(
+    '/api/offdays/ai-audit/proposals',
+    h(async (req, res) => {
+      await ensureCacheLoaded();
+      const chatIds = parseChatIdsParam(req.query.chatIds);
+      const fromDate = typeof req.query.fromDate === 'string' && isYmd(req.query.fromDate.trim()) ? req.query.fromDate.trim() : undefined;
+      const toDate = typeof req.query.toDate === 'string' && isYmd(req.query.toDate.trim()) ? req.query.toDate.trim() : undefined;
+      const proposals = hydrateStoredProposals({ chatIds, fromDate, toDate });
+      res.json({ proposals, totalStored: proposalStore.size });
+    })
+  );
+
+  // Permanently dismiss a stored proposal so it doesn't come back on page reload
+  app.post(
+    '/api/offdays/ai-audit/proposals/:id/dismiss',
+    h(async (req, res) => {
+      await ensureCacheLoaded();
+      const id = decodeURIComponent(String(req.params.id || ''));
+      const cur = proposalStore.get(id);
+      if (cur) {
+        cur.dismissed = true;
+        cur.updatedAt = new Date().toISOString();
+        proposalsDirty = true;
+        await flushLoadAuditCache();
+      }
+      res.json({ ok: true });
+    })
+  );
+
   // Approve 1 or multiple AI-generated Off-Day proposals directly into Off Days (Google Sheets)
   app.post(
     '/api/offdays/ai-audit/approve',
@@ -1932,6 +2160,12 @@ export function registerLoadAudit(app: Express): void {
         totalFlaggedHours: r1(truckResults.reduce((a, t) => a + t.totalFlaggedHours, 0)),
       };
 
+      const storedProposals = hydrateStoredProposals({
+        chatIds: scope === 'selected' ? reqChatIds : undefined,
+        fromDate,
+        toDate,
+      });
+
       res.json({
         scope,
         chatIds: reqChatIds,
@@ -1950,6 +2184,7 @@ export function registerLoadAudit(app: Express): void {
         telegramRefreshed: false,
         telegramRefreshNote: '',
         fromSavedOnly: true,
+        proposals: storedProposals,
         summary,
         trucks: truckResults,
       });
@@ -1990,16 +2225,15 @@ export function registerLoadAudit(app: Express): void {
 
       const localAiStatus = await checkLocalAiStatus(3500);
       const localAiOnline = Boolean(localAiStatus.online && localAiStatus.modelReady);
+      // STRICT GUARANTEE: Full Telegram chat reading NEVER uses Groq — ONLY Local AI!
+      if (scanFullChat && !localAiOnline) {
+        throw new UserError(
+          'Local AI is offline. Turn on Ollama + Laptop Bridge first — Telegram chats are only read by Local AI (never Groq).',
+          503
+        );
+      }
       const aiEngineUsed: 'local' | 'groq' =
-        reqAiEngine === 'groq'
-          ? 'groq'
-          : reqAiEngine === 'local'
-          ? 'local'
-          : localAiOnline
-          ? 'local'
-          : process.env.GROQ?.trim()
-          ? 'groq'
-          : 'local';
+        reqAiEngine === 'groq' && !scanFullChat ? 'groq' : 'local';
 
       const { knownUnits, activeUnits, driverByUnit } = await getFleetLookup();
       let snapshots = getMergedAuditSnapshots();
@@ -2161,23 +2395,41 @@ export function registerLoadAudit(app: Express): void {
         truckResults.push(analyzed);
       }
 
-      // Immediately save newly analyzed loads to Google Sheets tab `ai_load_audit` so AI tokens are never spent twice
-      const savedToSheet = totalNewlyAnalyzed > 0 ? await flushLoadAuditCache() : true;
+      // Store newly generated proposals in Google Sheets (`ai_offday_proposals`) so results persist across reloads!
+      if (scanFullChat) {
+        const nowIso = new Date().toISOString();
+        for (const t of truckResults) {
+          for (const p of t.proposals ?? []) {
+            const prev = proposalStore.get(p.id);
+            proposalStore.set(p.id, {
+              ...p,
+              dismissed: prev?.dismissed ?? false,
+              updatedAt: nowIso,
+            });
+            proposalsDirty = true;
+          }
+        }
+      }
+
+      // Immediately save newly analyzed loads & proposals to Google Sheets
+      const savedToSheet = totalNewlyAnalyzed > 0 || proposalsDirty ? await flushLoadAuditCache() : true;
       const cacheStats = getLoadAuditCacheStats();
 
       // Build calendar header dates
       const dates: string[] = [];
       for (let i = 0; i < spanDays; i++) dates.push(addDays(fromDate, i));
 
-      const allProposals = truckResults
-        .flatMap((t) => t.proposals ?? [])
-        .sort(
-          (a, b) =>
-            (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) ||
-            (a.certainty === 'unsure' ? 0 : 1) - (b.certainty === 'unsure' ? 0 : 1) ||
-            a.startDate.localeCompare(b.startDate) ||
-            natCompare(a.unit, b.unit)
-        );
+      const allProposals = scanFullChat
+        ? hydrateStoredProposals({
+            chatIds: targetGroups.map((g) => g.chatId),
+            fromDate,
+            toDate,
+          })
+        : hydrateStoredProposals({
+            chatIds: targetGroups.map((g) => g.chatId),
+            fromDate,
+            toDate,
+          });
 
       const chatSummary = {
         scanned: scanFullChat,
