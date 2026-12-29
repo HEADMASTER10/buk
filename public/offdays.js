@@ -5244,10 +5244,6 @@
                     <span class="od-ai-lbl">Model</span>
                     <input type="text" id="odAiBridgeModel" value="${esc(localAiInfo?.model || 'gemma3:4b')}">
                   </label>
-                  <label class="od-ai-field" style="min-width:0">
-                    <span class="od-ai-lbl">Bridge Key</span>
-                    <input type="password" id="odAiBridgeKey" value="" placeholder="${localAiInfo?.hasApiKey ? '••••••••' : 'API key'}">
-                  </label>
                   <div style="display:flex;gap:6px">
                     <button type="button" class="sm pri" id="odAiBridgeSave" ${ai.bridgeSaving ? 'disabled' : ''}>${ai.bridgeSaving ? 'Testing…' : 'Save & Test'}</button>
                     <button type="button" class="sm" id="odAiBridgeReset" ${ai.bridgeSaving ? 'disabled' : ''}>Reset</button>
@@ -5643,14 +5639,11 @@
     document.getElementById('odAiBridgeSave')?.addEventListener('click', async () => {
       const url = document.getElementById('odAiBridgeUrl')?.value?.trim() || '';
       const model = document.getElementById('odAiBridgeModel')?.value?.trim() || '';
-      const apiKeyRaw = document.getElementById('odAiBridgeKey')?.value;
       ai.bridgeSaving = true;
       ai.bridgeMsg = '';
       paintAiAudit(container);
       try {
-        const body = { url, model };
-        if (apiKeyRaw && apiKeyRaw.trim()) body.apiKey = apiKeyRaw.trim();
-        const out = await api('/offdays/ai-audit/local-ai', 'POST', body);
+        const out = await api('/offdays/ai-audit/local-ai', 'POST', { url, model });
         if (ai.groups) ai.groups.localAi = out.localAi;
         if (ai.result) ai.result.localAi = out.localAi;
         ai.bridgeMsg = out.localAi?.message || 'Saved';

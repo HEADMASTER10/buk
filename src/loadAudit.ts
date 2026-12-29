@@ -1957,7 +1957,7 @@ export function registerLoadAudit(app: Express): void {
     })
   );
 
-  // Update runtime Local AI endpoint (URL, model, API key) so published Render app can connect to laptop GPU bridge
+  // Update runtime Local AI endpoint (URL, model) so published Render app can connect to laptop GPU bridge
   app.post(
     '/api/offdays/ai-audit/local-ai',
     h(async (req, res) => {
@@ -1966,7 +1966,6 @@ export function registerLoadAudit(app: Express): void {
           url: req.body?.url !== undefined ? String(req.body.url) : undefined,
           model: req.body?.model !== undefined ? String(req.body.model) : undefined,
           numCtx: req.body?.numCtx !== undefined ? Number(req.body.numCtx) : undefined,
-          apiKey: req.body?.apiKey !== undefined ? String(req.body.apiKey) : undefined,
           reset: Boolean(req.body?.reset),
         });
       } catch (err: any) {

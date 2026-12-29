@@ -2277,7 +2277,7 @@ html[data-theme="dark"] .od-ai-logged-mark {
 
 .od-ai-bridge-grid {
   display: grid;
-  grid-template-columns: 2fr 1fr 1.2fr auto;
+  grid-template-columns: 2fr 1fr auto;
   gap: 8px;
   align-items: end;
 }

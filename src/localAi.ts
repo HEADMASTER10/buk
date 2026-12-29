@@ -1,7 +1,7 @@
 // Local AI (Ollama) & Document OCR Module.
 // Handles:
 // 1. Local Ollama chat + vision calls (defaults to http://127.0.0.1:11434, gemma3:4b, num_ctx 4096)
-// 2. Runtime URL / API-key override so a published Render app can connect to a laptop's Local AI bridge
+// 2. Runtime URL override so a published Render app can connect to a laptop's Local AI bridge
 // 3. Local OCR for Telegram photos, PDFs (via pdftoppm + tesseract + Ollama Vision), and public CamScanner links
 // 4. Persistent disk cache (.tg-ocr-cache.json) so attachments/links are never OCR'd twice
 
@@ -21,7 +21,6 @@ export interface LocalAiConfig {
   model: string;
   numCtx: number;
   keepAlive: string;
-  apiKey: string;
   source: 'env' | 'runtime';
 }
 
@@ -29,7 +28,7 @@ const RUNTIME_CONFIG_FILE = path.resolve('.local-ai-config.json');
 const OCR_CACHE_FILE = path.resolve('.tg-ocr-cache.json');
 const MAX_OCR_CACHE_ENTRIES = 1500;
 
-let runtimeOverride: Partial<Pick<LocalAiConfig, 'url' | 'model' | 'numCtx' | 'apiKey'>> = {};
+let runtimeOverride: Partial<Pick<LocalAiConfig, 'url' | 'model' | 'numCtx'>> = {};
 
 function loadRuntimeOverride(): void {
   try {
@@ -40,7 +39,6 @@ function loadRuntimeOverride(): void {
           url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url.trim().replace(/\/+$/, '') : undefined,
           model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined,
           numCtx: Number.isFinite(Number(parsed.numCtx)) && Number(parsed.numCtx) >= 1024 ? Number(parsed.numCtx) : undefined,
-          apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : undefined,
         };
       }
     }
@@ -58,16 +56,14 @@ export function getLocalAiConfig(): LocalAiConfig {
   const envModel = (process.env.LOCAL_AI_MODEL || process.env.OLLAMA_MODEL || 'gemma3:4b').trim() || 'gemma3:4b';
   const envCtx = Number(process.env.LOCAL_AI_NUM_CTX || process.env.OLLAMA_NUM_CTX || '4096');
   const envKeepAlive = (process.env.OLLAMA_KEEP_ALIVE || '10m').trim() || '10m';
-  const envKey = (process.env.LOCAL_AI_API_KEY || process.env.OLLAMA_API_KEY || '').trim();
 
-  const hasRuntime = Boolean(runtimeOverride.url || runtimeOverride.model || runtimeOverride.numCtx || runtimeOverride.apiKey);
+  const hasRuntime = Boolean(runtimeOverride.url || runtimeOverride.model || runtimeOverride.numCtx);
 
   return {
     url: runtimeOverride.url || envUrl,
     model: runtimeOverride.model || envModel,
     numCtx: runtimeOverride.numCtx || (Number.isFinite(envCtx) && envCtx >= 1024 ? envCtx : 4096),
     keepAlive: envKeepAlive,
-    apiKey: runtimeOverride.apiKey !== undefined ? runtimeOverride.apiKey : envKey,
     source: hasRuntime ? 'runtime' : 'env',
   };
 }
@@ -76,7 +72,6 @@ export function updateLocalAiConfig(patch: {
   url?: string;
   model?: string;
   numCtx?: number;
-  apiKey?: string;
   reset?: boolean;
 }): LocalAiConfig {
   if (patch.reset) {
@@ -103,9 +98,6 @@ export function updateLocalAiConfig(patch: {
       runtimeOverride.numCtx = Math.round(n);
     }
   }
-  if (patch.apiKey !== undefined) {
-    runtimeOverride.apiKey = patch.apiKey.trim();
-  }
 
   try {
     fs.writeFileSync(RUNTIME_CONFIG_FILE, JSON.stringify(runtimeOverride, null, 2));
@@ -115,13 +107,8 @@ export function updateLocalAiConfig(patch: {
   return getLocalAiConfig();
 }
 
-function buildAuthHeaders(cfg: LocalAiConfig): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (cfg.apiKey) {
-    headers['Authorization'] = `Bearer ${cfg.apiKey}`;
-    headers['x-local-ai-key'] = cfg.apiKey;
-  }
-  return headers;
+function buildHeaders(): Record<string, string> {
+  return { 'Content-Type': 'application/json' };
 }
 
 export interface LocalAiStatus {
@@ -129,7 +116,6 @@ export interface LocalAiStatus {
   url: string;
   model: string;
   numCtx: number;
-  hasApiKey: boolean;
   source: 'env' | 'runtime';
   installedModels: string[];
   modelReady: boolean;
@@ -143,7 +129,6 @@ export async function checkLocalAiStatus(timeoutMs = 5000): Promise<LocalAiStatu
     url: cfg.url,
     model: cfg.model,
     numCtx: cfg.numCtx,
-    hasApiKey: Boolean(cfg.apiKey),
     source: cfg.source,
     installedModels: [],
     modelReady: false,
@@ -155,7 +140,7 @@ export async function checkLocalAiStatus(timeoutMs = 5000): Promise<LocalAiStatu
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const res = await fetch(`${cfg.url}/api/tags`, {
       method: 'GET',
-      headers: buildAuthHeaders(cfg),
+      headers: buildHeaders(),
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -235,7 +220,7 @@ export async function callLocalAiChat(params: {
   try {
     const res = await fetch(`${cfg.url}/api/chat`, {
       method: 'POST',
-      headers: buildAuthHeaders(cfg),
+      headers: buildHeaders(),
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -438,7 +423,7 @@ export async function renderPdfToPngs(pdfBuffer: Buffer, maxPages = 2): Promise<
       try {
         const res = await fetch(`${cfg.url}/bridge/pdf-to-png`, {
           method: 'POST',
-          headers: buildAuthHeaders(cfg),
+          headers: buildHeaders(),
           body: JSON.stringify({ pdfBase64: pdfBuffer.toString('base64'), maxPages }),
         });
         if (res.ok) {
