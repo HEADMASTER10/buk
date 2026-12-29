@@ -66,6 +66,7 @@
     { id: 'weeks', label: 'Weeks' },
     { id: 'incidents', label: 'Incidents' },
     { id: 'trucks', label: 'Trucks' },
+    { id: 'fleet-status', label: 'Fleet Status' },
     { id: 'ai-audit', label: 'AI Load Audit' },
     { id: 'settings', label: 'Settings' },
   ];
@@ -125,6 +126,19 @@
       q: '',
       onlyAffected: false,
       sortBy: 'unit', // 'unit' | 'lost'
+    },
+    fleetStatus: {
+      preset: 'this_month', // 'this_month' | 'last_month' | 'custom'
+      startDate: '',
+      endDate: '',
+      filter: 'all', // 'all' | 'active' | 'inactive' | 'was_inactive' | 'left'
+      q: '',
+      sortBy: 'unit',
+      sortDir: 'asc',
+      data: null,
+      loading: false,
+      error: '',
+      timelineOnlyOff: false,
     },
     importPreview: null,
     importViewFilter: 'all',
@@ -423,7 +437,7 @@
   }
 
   function renderShellHtml(bodyHtml) {
-    const showMonthPicker = state.tab !== 'settings' && state.tab !== 'ai-audit';
+    const showMonthPicker = state.tab !== 'settings' && state.tab !== 'ai-audit' && state.tab !== 'fleet-status';
     const curMonthLbl = state.month ? monthLabel(state.month) : 'Loading...';
     const ongoing = state.bootstrap?.ongoingCount || 0;
 
@@ -527,6 +541,8 @@
       const data = await api(`/offdays/trucks?month=${encodeURIComponent(state.month)}`);
       state.trucksData = data;
       renderTrucks(body, data);
+    } else if (state.tab === 'fleet-status') {
+      await renderFleetStatus(body);
     } else if (state.tab === 'ai-audit') {
       await renderAiAudit(body, { refreshSaved: true });
     } else if (state.tab === 'settings') {
@@ -6626,6 +6642,713 @@
     if (opts.focusTag) {
       setTimeout(() => document.getElementById('odAiTagCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 40);
     }
+  }
+
+  // ───────────────────────── TAB: FLEET STATUS ─────────────────────────
+  const fsMonthStart = (ym) => `${ym}-01`;
+  const fsMonthEnd = (ym) => {
+    const [y, m] = ym.split('-').map(Number);
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return `${ym}-${String(last).padStart(2, '0')}`;
+  };
+
+  const fmtFsNum = (n) => {
+    if (n === null || n === undefined || !Number.isFinite(Number(n))) return '0';
+    const v = Math.round(Number(n) * 100) / 100;
+    return String(v);
+  };
+
+  const fsNatCompare = (a, b) =>
+    String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+
+  function fsEnsureDates() {
+    const fs = state.fleetStatus;
+    const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
+    const curYm = today.slice(0, 7);
+    if (!fs.startDate || !fs.endDate) {
+      fs.preset = 'this_month';
+      fs.startDate = fsMonthStart(curYm);
+      fs.endDate = fsMonthEnd(curYm);
+    }
+  }
+
+  function fsExportUrl() {
+    const fs = state.fleetStatus;
+    const qs = new URLSearchParams({
+      startDate: fs.startDate,
+      endDate: fs.endDate,
+      filter: fs.filter,
+      q: fs.q.trim(),
+      sortBy: fs.sortBy,
+      sortDir: fs.sortDir,
+    });
+    return `/api/offdays/fleet-status/export.xlsx?${qs.toString()}`;
+  }
+
+  function fsFilterAndSort(rows) {
+    const fs = state.fleetStatus;
+    const q = fs.q.trim().toLowerCase();
+    const filtered = (rows || []).filter((r) => {
+      if (fs.filter === 'active' && r.status !== 'active') return false;
+      if (fs.filter === 'inactive' && r.status !== 'inactive') return false;
+      if (fs.filter === 'was_inactive' && !r.wasInactive) return false;
+      if (fs.filter === 'left' && r.status !== 'left') return false;
+      if (q) {
+        const hay = `${r.unit || ''} ${r.owner || ''} ${r.driver || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const statusOrder = { active: 0, inactive: 1, left: 2 };
+    const dir = fs.sortDir === 'desc' ? -1 : 1;
+
+    return filtered.sort((a, b) => {
+      let cmp = 0;
+      switch (fs.sortBy) {
+        case 'owner':
+          cmp = (a.owner || '').localeCompare(b.owner || '', undefined, { sensitivity: 'base' });
+          break;
+        case 'driver':
+          cmp = (a.driver || '').localeCompare(b.driver || '', undefined, { sensitivity: 'base' });
+          break;
+        case 'status':
+          cmp = (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9);
+          break;
+        case 'supposed':
+          cmp = (a.supposed || 0) - (b.supposed || 0);
+          break;
+        case 'worked':
+          cmp = (a.worked || 0) - (b.worked || 0);
+          break;
+        case 'inactive':
+          cmp = (a.inactive || 0) - (b.inactive || 0);
+          break;
+        case 'otherOff':
+          cmp = (a.otherOff || 0) - (b.otherOff || 0);
+          break;
+        case 'inactiveRanges': {
+          const ak = a.inactiveRanges?.[0]?.startDate || '9999-99-99';
+          const bk = b.inactiveRanges?.[0]?.startDate || '9999-99-99';
+          cmp = ak.localeCompare(bk);
+          break;
+        }
+        case 'unit':
+        default:
+          cmp = fsNatCompare(a.unit, b.unit);
+          break;
+      }
+      return cmp !== 0 ? cmp * dir : fsNatCompare(a.unit, b.unit);
+    });
+  }
+
+  function fsSummarize(rows) {
+    const sum = (list) => {
+      const supposed = Math.round(list.reduce((a, r) => a + (r.supposed || 0), 0) * 100) / 100;
+      const inactive = Math.round(list.reduce((a, r) => a + (r.inactive || 0), 0) * 100) / 100;
+      const otherOff = Math.round(list.reduce((a, r) => a + (r.otherOff || 0), 0) * 100) / 100;
+      const worked = Math.round(Math.max(0, supposed - inactive - otherOff) * 100) / 100;
+      return { trucks: list.length, supposed, worked, inactive, otherOff };
+    };
+    return {
+      totals: sum(rows),
+      groupTotals: {
+        active: sum(rows.filter((r) => r.status === 'active')),
+        inactive: sum(rows.filter((r) => r.status === 'inactive')),
+        left: sum(rows.filter((r) => r.status === 'left')),
+      },
+    };
+  }
+
+  function fsStatusBadge(row) {
+    const cls = row.status === 'active' ? 'active' : row.status === 'inactive' ? 'inactive' : 'left';
+    const lbl = row.status === 'active' ? 'Active' : row.status === 'inactive' ? 'Inactive' : 'Left';
+    const extra = row.status === 'left' && row.leftDate ? ` title="Left ${esc(row.leftDate)}"` : '';
+    return `<span class="od-fs-status ${cls}"${extra}><span class="od-fs-dot" aria-hidden="true"></span>${lbl}</span>`;
+  }
+
+  async function loadFleetStatusData(container) {
+    const fs = state.fleetStatus;
+    fsEnsureDates();
+    if (fs.endDate < fs.startDate) {
+      fs.loading = false;
+      fs.error = 'End date cannot be before start date.';
+      paintFleetStatusBody(container);
+      return;
+    }
+
+    fs.loading = true;
+    fs.error = '';
+    paintFleetStatusBody(container);
+
+    try {
+      const qs = new URLSearchParams({ startDate: fs.startDate, endDate: fs.endDate });
+      const data = await api(`/offdays/fleet-status?${qs.toString()}`);
+      fs.data = data;
+      fs.loading = false;
+      fs.error = '';
+    } catch (err) {
+      if (err.message === 'Signed out') return;
+      fs.loading = false;
+      fs.error = err.message || 'Could not load Fleet Status data.';
+    }
+    paintFleetStatusBody(container);
+  }
+
+  async function renderFleetStatus(container) {
+    fsEnsureDates();
+    const fs = state.fleetStatus;
+
+    container.innerHTML = `
+      <div class="od-fs-wrap">
+        <div class="od-card od-fs-controls">
+          <div class="od-fs-top-row">
+            <div class="od-fs-range-group">
+              <div class="od-seg" role="group" aria-label="Date range preset">
+                <button type="button" data-fs-preset="this_month" class="${fs.preset === 'this_month' ? 'on' : ''}">This month</button>
+                <button type="button" data-fs-preset="last_month" class="${fs.preset === 'last_month' ? 'on' : ''}">Last month</button>
+                <button type="button" data-fs-preset="custom" class="${fs.preset === 'custom' ? 'on' : ''}">Custom</button>
+              </div>
+              <div class="od-fs-custom-dates" id="odFsCustomWrap" ${fs.preset === 'custom' ? '' : 'hidden'}>
+                <label class="od-fs-date-lbl">
+                  <span>From</span>
+                  <input type="date" id="odFsFrom" value="${esc(fs.startDate)}">
+                </label>
+                <label class="od-fs-date-lbl">
+                  <span>To</span>
+                  <input type="date" id="odFsTo" value="${esc(fs.endDate)}">
+                </label>
+                <button type="button" class="sm pri" id="odFsApplyCustom">Apply</button>
+              </div>
+              <span class="mut od-fs-range-note" id="odFsRangeNote"></span>
+            </div>
+
+            <div class="od-fs-right-actions">
+              <a class="od-dl-btn od-fs-export-btn" id="odFsExportBtn" href="${esc(fsExportUrl())}" download>
+                <span aria-hidden="true">↓</span>
+                <span>Export Excel</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="od-fs-filter-row">
+            <div class="od-fs-chips" id="odFsFilterChips" role="group" aria-label="Status filter"></div>
+            <div class="od-fs-search-wrap">
+              <input
+                type="search"
+                id="odFsSearch"
+                placeholder="Search unit, owner, or driver…"
+                value="${esc(fs.q)}"
+                aria-label="Search by unit, owner, or driver"
+              >
+            </div>
+          </div>
+        </div>
+
+        <div id="odFsBody"></div>
+      </div>
+    `;
+
+    // Wire preset buttons
+    container.querySelectorAll('[data-fs-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.fsPreset;
+        const today = state.bootstrap?.today || new Date().toISOString().slice(0, 10);
+        const curYm = today.slice(0, 7);
+        fs.preset = preset;
+        container.querySelectorAll('[data-fs-preset]').forEach((b) => b.classList.toggle('on', b.dataset.fsPreset === preset));
+        const customWrap = container.querySelector('#odFsCustomWrap');
+        if (customWrap) customWrap.hidden = preset !== 'custom';
+
+        if (preset === 'this_month') {
+          fs.startDate = fsMonthStart(curYm);
+          fs.endDate = fsMonthEnd(curYm);
+          const fromEl = container.querySelector('#odFsFrom');
+          const toEl = container.querySelector('#odFsTo');
+          if (fromEl) fromEl.value = fs.startDate;
+          if (toEl) toEl.value = fs.endDate;
+          loadFleetStatusData(container);
+        } else if (preset === 'last_month') {
+          const prev = shiftMonth(curYm, -1);
+          fs.startDate = fsMonthStart(prev);
+          fs.endDate = fsMonthEnd(prev);
+          const fromEl = container.querySelector('#odFsFrom');
+          const toEl = container.querySelector('#odFsTo');
+          if (fromEl) fromEl.value = fs.startDate;
+          if (toEl) toEl.value = fs.endDate;
+          loadFleetStatusData(container);
+        }
+      });
+    });
+
+    const applyCustomRange = () => {
+      const fromVal = container.querySelector('#odFsFrom')?.value || '';
+      const toVal = container.querySelector('#odFsTo')?.value || '';
+      if (!fromVal || !toVal) {
+        fs.error = 'Choose both From and To dates.';
+        paintFleetStatusBody(container);
+        return;
+      }
+      fs.preset = 'custom';
+      fs.startDate = fromVal;
+      fs.endDate = toVal;
+      loadFleetStatusData(container);
+    };
+
+    container.querySelector('#odFsApplyCustom')?.addEventListener('click', applyCustomRange);
+    container.querySelector('#odFsFrom')?.addEventListener('change', () => {
+      const f = container.querySelector('#odFsFrom')?.value;
+      const t = container.querySelector('#odFsTo')?.value;
+      if (f && t && f <= t) applyCustomRange();
+    });
+    container.querySelector('#odFsTo')?.addEventListener('change', () => {
+      const f = container.querySelector('#odFsFrom')?.value;
+      const t = container.querySelector('#odFsTo')?.value;
+      if (f && t && f <= t) applyCustomRange();
+    });
+
+    container.querySelector('#odFsSearch')?.addEventListener('input', (e) => {
+      fs.q = e.target.value || '';
+      paintFleetStatusBody(container);
+    });
+
+    await loadFleetStatusData(container);
+  }
+
+  function paintFleetStatusBody(container) {
+    const fs = state.fleetStatus;
+    const bodyEl = container.querySelector('#odFsBody');
+    const chipsEl = container.querySelector('#odFsFilterChips');
+    const noteEl = container.querySelector('#odFsRangeNote');
+    const exportBtn = container.querySelector('#odFsExportBtn');
+    if (!bodyEl) return;
+
+    if (exportBtn) {
+      exportBtn.href = fsExportUrl();
+      exportBtn.classList.toggle('disabled', fs.loading || Boolean(fs.error));
+    }
+
+    // Update range caption
+    if (noteEl) {
+      if (fs.data) {
+        const eff = fs.data.effectiveEndDate;
+        const clipped = eff && eff < fs.data.endDate;
+        noteEl.textContent = eff
+          ? `${fmtDateShort(fs.data.startDate)} – ${fmtDateShort(eff)}${clipped ? ' (up to today)' : ''}`
+          : `${fmtDateShort(fs.data.startDate)} – ${fmtDateShort(fs.data.endDate)} (future range)`;
+      } else if (fs.startDate && fs.endDate) {
+        noteEl.textContent = `${fmtDateShort(fs.startDate)} – ${fmtDateShort(fs.endDate)}`;
+      }
+    }
+
+    // Update filter chips (keep counts synced to current report)
+    if (chipsEl) {
+      const counts = fs.data?.counts || { all: 0, active: 0, inactive: 0, was_inactive: 0, left: 0 };
+      const filters = [
+        { id: 'all', label: 'All', count: counts.all },
+        { id: 'active', label: 'Active now', count: counts.active, tone: 'active' },
+        { id: 'inactive', label: 'Inactive now', count: counts.inactive, tone: 'inactive' },
+        { id: 'was_inactive', label: 'Was inactive', count: counts.was_inactive },
+        { id: 'left', label: 'Left', count: counts.left, tone: 'left' },
+      ];
+      chipsEl.innerHTML = filters
+        .map(
+          (f) => `
+          <button type="button" class="od-chip od-fs-chip ${f.tone || ''} ${fs.filter === f.id ? 'on' : ''}" data-fs-filter="${f.id}">
+            <span>${esc(f.label)}</span>
+            ${fs.data ? `<span class="od-fs-chip-cnt od-num">${f.count}</span>` : ''}
+          </button>`
+        )
+        .join('');
+      chipsEl.querySelectorAll('[data-fs-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          fs.filter = btn.dataset.fsFilter;
+          paintFleetStatusBody(container);
+        });
+      });
+    }
+
+    // Loading state
+    if (fs.loading) {
+      bodyEl.innerHTML = `
+        <div class="od-fs-kpis">
+          <div class="od-skel" style="height:92px"></div>
+          <div class="od-skel" style="height:92px"></div>
+          <div class="od-skel" style="height:92px"></div>
+          <div class="od-skel" style="height:92px"></div>
+        </div>
+        <div class="od-skel" style="height:340px;margin-top:16px"></div>
+      `;
+      return;
+    }
+
+    // Error state
+    if (fs.error) {
+      bodyEl.innerHTML = `
+        <div class="od-error-box">
+          <strong>Could not load Fleet Status</strong>
+          <span>${esc(fs.error)}</span>
+          <div style="margin-top:6px"><button type="button" class="sm" id="odFsRetryBtn">Retry</button></div>
+        </div>
+      `;
+      bodyEl.querySelector('#odFsRetryBtn')?.addEventListener('click', () => loadFleetStatusData(container));
+      return;
+    }
+
+    const report = fs.data;
+    if (!report) return;
+
+    const rows = fsFilterAndSort(report.rows);
+    const { totals, groupTotals } = fsSummarize(rows);
+    const pct = (part) => (totals.supposed > 0 ? `${((part / totals.supposed) * 100).toFixed(1)}% of supposed` : '—');
+
+    const sortArrow = (key) => {
+      if (fs.sortBy !== key) return `<span class="od-fs-sort-ico" aria-hidden="true">↕</span>`;
+      return `<span class="od-fs-sort-ico active" aria-hidden="true">${fs.sortDir === 'asc' ? '▲' : '▼'}</span>`;
+    };
+
+    const thSort = (key, label, isNum = false) => `
+      <th class="${isNum ? 'num' : ''}" aria-sort="${fs.sortBy === key ? (fs.sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}">
+        <button type="button" class="od-fs-th-btn ${isNum ? 'num' : ''} ${fs.sortBy === key ? 'on' : ''}" data-fs-sort="${key}">
+          <span>${esc(label)}</span>${sortArrow(key)}
+        </button>
+      </th>`;
+
+    const summaryCardsHtml = `
+      <div class="od-fs-kpis">
+        <div class="od-kpi">
+          <div class="od-kpi-lbl">Supposed</div>
+          <div class="od-kpi-val od-num">${esc(fmtFsNum(totals.supposed))}</div>
+          <div class="od-kpi-meaning">${totals.trucks} truck${totals.trucks === 1 ? '' : 's'} shown</div>
+        </div>
+        <div class="od-kpi od-fs-kpi-worked">
+          <div class="od-kpi-lbl">Worked</div>
+          <div class="od-kpi-val od-num" style="color:var(--ok)">${esc(fmtFsNum(totals.worked))}</div>
+          <div class="od-kpi-meaning">${esc(pct(totals.worked))}</div>
+        </div>
+        <div class="od-kpi od-fs-kpi-inactive">
+          <div class="od-kpi-lbl">Inactive (HR/No driver)</div>
+          <div class="od-kpi-val od-num" style="color:var(--bad)">${esc(fmtFsNum(totals.inactive))}</div>
+          <div class="od-kpi-meaning">${esc(pct(totals.inactive))}</div>
+        </div>
+        <div class="od-kpi">
+          <div class="od-kpi-lbl">Other off</div>
+          <div class="od-kpi-val od-num">${esc(fmtFsNum(totals.otherOff))}</div>
+          <div class="od-kpi-meaning">${esc(pct(totals.otherOff))} · includes all home time</div>
+        </div>
+      </div>
+    `;
+
+    if (!rows.length) {
+      const hasFilters = fs.filter !== 'all' || fs.q.trim() !== '';
+      bodyEl.innerHTML = `
+        ${summaryCardsHtml}
+        <div class="od-card" style="margin-top:16px">
+          <div class="od-empty">
+            <h3>${hasFilters ? 'No trucks match your filters' : 'No fleet trucks found'}</h3>
+            <p>${
+              hasFilters
+                ? 'Try clearing your search or switching back to "All" trucks.'
+                : 'Add trucks in Settings → Fleet Active Periods to see their status here.'
+            }</p>
+            ${hasFilters ? `<button type="button" class="sm pri" id="odFsClearFilters">Clear filters</button>` : ''}
+          </div>
+        </div>
+      `;
+      bodyEl.querySelector('#odFsClearFilters')?.addEventListener('click', () => {
+        fs.filter = 'all';
+        fs.q = '';
+        const sEl = container.querySelector('#odFsSearch');
+        if (sEl) sEl.value = '';
+        paintFleetStatusBody(container);
+      });
+      return;
+    }
+
+    const rowByUnit = new Map(rows.map((r) => [r.unit, r]));
+
+    bodyEl.innerHTML = `
+      ${summaryCardsHtml}
+      <div class="od-card flush" style="margin-top:16px">
+        <div class="od-fs-tbl-head">
+          <div>
+            <h3 class="od-card-title" style="margin:0">Fleet Status (${rows.length} truck${rows.length === 1 ? '' : 's'})</h3>
+            <p class="od-card-sub" style="margin:2px 0 0">Click any truck to inspect its day-by-day timeline · Partial days count as hours / 24</p>
+          </div>
+        </div>
+        <div class="od-fs-table-scroll">
+          <table class="od-fs-table">
+            <thead>
+              <tr>
+                ${thSort('unit', 'Unit')}
+                ${thSort('owner', 'Owner')}
+                ${thSort('driver', 'Driver')}
+                ${thSort('status', 'Status')}
+                ${thSort('supposed', 'Supposed', true)}
+                ${thSort('worked', 'Worked', true)}
+                ${thSort('inactive', 'Inactive', true)}
+                ${thSort('otherOff', 'Other off', true)}
+                ${thSort('inactiveRanges', 'Inactive date ranges')}
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map(
+                  (r) => `
+                <tr class="od-fs-row" tabindex="0" data-fs-unit="${esc(r.unit)}" title="Click to view day-by-day timeline for Unit ${esc(r.unit)}">
+                  <td class="od-fs-unit"><strong>${esc(r.unit)}</strong></td>
+                  <td>${r.owner ? esc(r.owner) : '<span class="mut">—</span>'}</td>
+                  <td>${r.driver ? esc(r.driver) : '<span class="mut">—</span>'}</td>
+                  <td>${fsStatusBadge(r)}</td>
+                  <td class="num od-num">${esc(fmtFsNum(r.supposed))}</td>
+                  <td class="num od-num od-fs-val-worked">${esc(fmtFsNum(r.worked))}</td>
+                  <td class="num od-num ${r.inactive > 0 ? 'od-fs-val-inactive' : 'mut'}">${esc(fmtFsNum(r.inactive))}</td>
+                  <td class="num od-num ${r.otherOff > 0 ? '' : 'mut'}">${esc(fmtFsNum(r.otherOff))}</td>
+                  <td class="od-fs-ranges">${
+                    r.inactiveRangesText
+                      ? `<span class="od-fs-range-pill">${esc(r.inactiveRangesText)}</span>`
+                      : '<span class="mut">—</span>'
+                  }</td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+            <tfoot>
+              <tr class="od-fs-total-row">
+                <td colspan="4"><strong>Total</strong> <span class="mut" style="font-weight:500">(${totals.trucks} truck${totals.trucks === 1 ? '' : 's'})</span></td>
+                <td class="num od-num"><strong>${esc(fmtFsNum(totals.supposed))}</strong></td>
+                <td class="num od-num od-fs-val-worked"><strong>${esc(fmtFsNum(totals.worked))}</strong></td>
+                <td class="num od-num ${totals.inactive > 0 ? 'od-fs-val-inactive' : ''}"><strong>${esc(fmtFsNum(totals.inactive))}</strong></td>
+                <td class="num od-num"><strong>${esc(fmtFsNum(totals.otherOff))}</strong></td>
+                <td></td>
+              </tr>
+              <tr class="od-fs-group-row">
+                <td colspan="4">
+                  <span class="od-fs-status active"><span class="od-fs-dot" aria-hidden="true"></span>Active now</span>
+                  <span class="mut od-fs-grp-cnt">${groupTotals.active.trucks} truck${groupTotals.active.trucks === 1 ? '' : 's'}</span>
+                </td>
+                <td class="num od-num">${esc(fmtFsNum(groupTotals.active.supposed))}</td>
+                <td class="num od-num od-fs-val-worked">${esc(fmtFsNum(groupTotals.active.worked))}</td>
+                <td class="num od-num ${groupTotals.active.inactive > 0 ? 'od-fs-val-inactive' : 'mut'}">${esc(fmtFsNum(groupTotals.active.inactive))}</td>
+                <td class="num od-num ${groupTotals.active.otherOff > 0 ? '' : 'mut'}">${esc(fmtFsNum(groupTotals.active.otherOff))}</td>
+                <td></td>
+              </tr>
+              <tr class="od-fs-group-row">
+                <td colspan="4">
+                  <span class="od-fs-status inactive"><span class="od-fs-dot" aria-hidden="true"></span>Inactive now</span>
+                  <span class="mut od-fs-grp-cnt">${groupTotals.inactive.trucks} truck${groupTotals.inactive.trucks === 1 ? '' : 's'}</span>
+                </td>
+                <td class="num od-num">${esc(fmtFsNum(groupTotals.inactive.supposed))}</td>
+                <td class="num od-num od-fs-val-worked">${esc(fmtFsNum(groupTotals.inactive.worked))}</td>
+                <td class="num od-num ${groupTotals.inactive.inactive > 0 ? 'od-fs-val-inactive' : 'mut'}">${esc(fmtFsNum(groupTotals.inactive.inactive))}</td>
+                <td class="num od-num ${groupTotals.inactive.otherOff > 0 ? '' : 'mut'}">${esc(fmtFsNum(groupTotals.inactive.otherOff))}</td>
+                <td></td>
+              </tr>
+              <tr class="od-fs-group-row">
+                <td colspan="4">
+                  <span class="od-fs-status left"><span class="od-fs-dot" aria-hidden="true"></span>Left</span>
+                  <span class="mut od-fs-grp-cnt">${groupTotals.left.trucks} truck${groupTotals.left.trucks === 1 ? '' : 's'}</span>
+                </td>
+                <td class="num od-num">${esc(fmtFsNum(groupTotals.left.supposed))}</td>
+                <td class="num od-num od-fs-val-worked">${esc(fmtFsNum(groupTotals.left.worked))}</td>
+                <td class="num od-num ${groupTotals.left.inactive > 0 ? 'od-fs-val-inactive' : 'mut'}">${esc(fmtFsNum(groupTotals.left.inactive))}</td>
+                <td class="num od-num ${groupTotals.left.otherOff > 0 ? '' : 'mut'}">${esc(fmtFsNum(groupTotals.left.otherOff))}</td>
+                <td></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+    `;
+
+    // Wire column sorting
+    bodyEl.querySelectorAll('[data-fs-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.fsSort;
+        if (fs.sortBy === key) {
+          fs.sortDir = fs.sortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          fs.sortBy = key;
+          fs.sortDir = key === 'supposed' || key === 'worked' || key === 'inactive' || key === 'otherOff' ? 'desc' : 'asc';
+        }
+        paintFleetStatusBody(container);
+      });
+    });
+
+    // Wire row click / keyboard Enter to open day-by-day timeline
+    bodyEl.querySelectorAll('.od-fs-row').forEach((tr) => {
+      const open = () => {
+        const truck = rowByUnit.get(tr.dataset.fsUnit);
+        if (truck) openFleetStatusTimelineDrawer(truck, report);
+      };
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          open();
+        }
+      });
+    });
+  }
+
+  function openFleetStatusTimelineDrawer(truck, report) {
+    openDrawer('fleet-timeline', 600);
+    const dr = document.getElementById('odDrawer');
+    if (!dr) return;
+
+    const paint = () => {
+      const onlyOff = state.fleetStatus.timelineOnlyOff;
+      const allDays = truck.timeline || [];
+      const shownDays = onlyOff
+        ? allDays.filter((d) => d.inactive > 0 || d.otherOff > 0 || (d.ignoredIncidents && d.ignoredIncidents.length > 0))
+        : allDays;
+
+      const periodsText = (truck.fleetPeriods || [])
+        .map((p) => `${fmtDateShort(p.activeFrom)} – ${p.activeTo ? fmtDateShort(p.activeTo) : 'Present'}`)
+        .join(', ');
+
+      const dayBadge = (d) => {
+        if (d.future) return `<span class="od-fs-day-badge future">Future</span>`;
+        if (!d.inFleet) return `<span class="od-fs-day-badge left">Not in fleet</span>`;
+        if (d.kind === 'inactive') return `<span class="od-fs-day-badge inactive">Inactive (HR)</span>`;
+        if (d.kind === 'other_off') return `<span class="od-fs-day-badge other">Other off</span>`;
+        if (d.kind === 'partial') {
+          const parts = [];
+          if (d.worked > 0) parts.push(`${fmtFsNum(d.worked)}d worked`);
+          if (d.inactive > 0) parts.push(`${fmtFsNum(d.inactive)}d inactive`);
+          if (d.otherOff > 0) parts.push(`${fmtFsNum(d.otherOff)}d off`);
+          return `<span class="od-fs-day-badge partial">${esc(parts.join(' · '))}</span>`;
+        }
+        return `<span class="od-fs-day-badge active">Worked</span>`;
+      };
+
+      const renderIncNotes = (list, ignored = false) => {
+        if (!list || !list.length) return '';
+        return list
+          .map((inc) => {
+            const hrs = inc.hoursLost !== null ? ` (${fmtFsNum(inc.hoursLost)}h)` : '';
+            const ong = inc.ongoing ? ' · Still off' : '';
+            const load = inc.loadNo ? ` · Load #${esc(inc.loadNo)}` : '';
+            return `
+              <div class="od-fs-tl-inc ${ignored ? 'ignored' : ''}">
+                <div class="od-fs-tl-inc-head">
+                  ${partyPills(inc.parties)}
+                  <span class="od-fs-tl-reason">${esc(inc.reasonName)}${esc(hrs)}${esc(ong)}${load}</span>
+                  ${ignored ? `<span class="od-fs-ignored-tag">Not counted (outside fleet period)</span>` : ''}
+                </div>
+                ${inc.note ? `<div class="od-fs-tl-note">${esc(inc.note)}</div>` : ''}
+              </div>`;
+          })
+          .join('');
+      };
+
+      dr.innerHTML = `
+        <div class="od-drawer-head">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <h2 style="margin:0">Unit ${esc(truck.unit)}</h2>
+              ${fsStatusBadge(truck)}
+            </div>
+            <div class="mut" style="font-size:12.5px;margin-top:4px">
+              ${truck.owner ? `Owner: <strong>${esc(truck.owner)}</strong> · ` : ''}
+              ${truck.driver ? `Driver: <strong>${esc(truck.driver)}</strong> · ` : ''}
+              ${esc(fmtDateShort(report.startDate))} – ${esc(fmtDateShort(report.effectiveEndDate || report.endDate))}
+            </div>
+            ${periodsText ? `<div class="mut" style="font-size:12px;margin-top:2px">Fleet periods: ${esc(periodsText)}</div>` : ''}
+          </div>
+          <button type="button" class="sm" id="odDrClose" aria-label="Close">✕</button>
+        </div>
+
+        <div class="od-drawer-body">
+          <div class="od-fs-tl-kpis">
+            <div class="od-fs-tl-kpi">
+              <span>Supposed</span>
+              <strong class="od-num">${esc(fmtFsNum(truck.supposed))}</strong>
+            </div>
+            <div class="od-fs-tl-kpi">
+              <span>Worked</span>
+              <strong class="od-num" style="color:var(--ok)">${esc(fmtFsNum(truck.worked))}</strong>
+            </div>
+            <div class="od-fs-tl-kpi">
+              <span>Inactive</span>
+              <strong class="od-num" style="color:var(--bad)">${esc(fmtFsNum(truck.inactive))}</strong>
+            </div>
+            <div class="od-fs-tl-kpi">
+              <span>Other off</span>
+              <strong class="od-num">${esc(fmtFsNum(truck.otherOff))}</strong>
+            </div>
+          </div>
+
+          ${
+            truck.inactiveRangesText
+              ? `<div class="od-fs-tl-ranges-bar">
+                   <span class="mut" style="font-size:12px;font-weight:600">Inactive ranges:</span>
+                   <span class="od-fs-range-pill">${esc(truck.inactiveRangesText)}</span>
+                 </div>`
+              : ''
+          }
+
+          <div class="od-fs-tl-strip" aria-label="Day-by-day visual bar">
+            ${allDays
+              .map((d) => {
+                const cls = d.future
+                  ? 'future'
+                  : !d.inFleet
+                  ? 'left'
+                  : d.kind === 'inactive'
+                  ? 'inactive'
+                  : d.kind === 'other_off'
+                  ? 'other'
+                  : d.kind === 'partial'
+                  ? 'partial'
+                  : 'active';
+                return `<span class="od-fs-tl-pip ${cls}" title="${esc(`${d.date}: ${cls.replace('_', ' ')}`)}"></span>`;
+              })
+              .join('')}
+          </div>
+
+          <div class="od-fs-tl-bar">
+            <strong style="font-size:13.5px">Day-by-day timeline (${shownDays.length} day${shownDays.length === 1 ? '' : 's'})</strong>
+            <div class="od-seg">
+              <button type="button" id="odFsTlAll" class="${!onlyOff ? 'on' : ''}">All days</button>
+              <button type="button" id="odFsTlOff" class="${onlyOff ? 'on' : ''}">Inactive &amp; Off</button>
+            </div>
+          </div>
+
+          ${
+            shownDays.length
+              ? `<div class="od-fs-tl-list">
+                  ${shownDays
+                    .map(
+                      (d) => `
+                    <div class="od-fs-tl-day ${d.future ? 'future' : !d.inFleet ? 'not-in-fleet' : d.kind}">
+                      <div class="od-fs-tl-day-head">
+                        <span class="od-fs-tl-date od-num">${esc(fmtWeekdayDate(d.date))}</span>
+                        ${dayBadge(d)}
+                      </div>
+                      ${renderIncNotes(d.incidents, false)}
+                      ${renderIncNotes(d.ignoredIncidents, true)}
+                    </div>`
+                    )
+                    .join('')}
+                </div>`
+              : `<div class="od-empty" style="padding:28px 16px"><p>No inactive or off days in this range.</p></div>`
+          }
+        </div>
+      `;
+
+      dr.querySelector('#odDrClose')?.addEventListener('click', closeDrawer);
+      dr.querySelector('#odFsTlAll')?.addEventListener('click', () => {
+        state.fleetStatus.timelineOnlyOff = false;
+        paint();
+      });
+      dr.querySelector('#odFsTlOff')?.addEventListener('click', () => {
+        state.fleetStatus.timelineOnlyOff = true;
+        paint();
+      });
+    };
+
+    paint();
   }
 
   // Expose public API to index.html router

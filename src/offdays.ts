@@ -519,6 +519,16 @@ export function uptimeBand(availabilityPct: number): UptimeBand {
   return 'Critical';
 }
 
+export function isUnitInFleetOnDate(fleet: OffdayFleetRow[], unit: string, date: string): boolean {
+  for (const f of fleet) {
+    if (f.unit !== unit) continue;
+    if (!f.activeFrom || f.activeFrom > date) continue;
+    if (f.activeTo && date > f.activeTo) continue;
+    return true;
+  }
+  return false;
+}
+
 export function activeTrucksOnDate(fleet: OffdayFleetRow[], date: string): Set<string> {
   const out = new Set<string>();
   for (const f of fleet) {
@@ -526,6 +536,47 @@ export function activeTrucksOnDate(fleet: OffdayFleetRow[], date: string): Set<s
     if (f.activeTo && date > f.activeTo) continue;
     out.add(f.unit);
   }
+  return out;
+}
+
+/**
+ * Reactivates a unit starting on `activeFrom` WITHOUT clearing any prior closed `activeTo`.
+ * - If the unit has no rows, adds `{ unit, activeFrom, activeTo: '' }`.
+ * - If the latest period is closed (`activeTo` set), keeps it closed and adds a new open period
+ *   starting on `activeFrom` so days the truck was gone are never counted again.
+ * - If the latest period is already open (`activeTo === ''`) and starts after `activeFrom`,
+ *   extends it back to `activeFrom` only as far as it does not overlap a prior closed period's gap.
+ */
+export function applyTruckReactivate(
+  fleet: OffdayFleetRow[],
+  unit: string,
+  activeFrom: string
+): OffdayFleetRow[] {
+  const out = fleet.map((f) => ({ ...f }));
+  const unitRows = out
+    .filter((f) => f.unit === unit)
+    .sort((a, b) => a.activeFrom.localeCompare(b.activeFrom));
+
+  if (!unitRows.length) {
+    out.push({ unit, activeFrom, activeTo: '' });
+  } else {
+    const latest = unitRows[unitRows.length - 1];
+    if (latest.activeTo) {
+      // Keep the old period closed and add a new open period starting on activeFrom
+      const alreadyExists = unitRows.some((r) => r.activeFrom === activeFrom && r.activeTo === '');
+      if (!alreadyExists) {
+        out.push({ unit, activeFrom, activeTo: '' });
+      }
+    } else if (latest.activeFrom > activeFrom) {
+      // Already open, starting later than activeFrom: pull back only if it won't bridge a prior closed gap
+      const prev = unitRows.length >= 2 ? unitRows[unitRows.length - 2] : null;
+      if (!prev || !prev.activeTo || activeFrom > prev.activeTo) {
+        latest.activeFrom = activeFrom;
+      }
+    }
+  }
+
+  out.sort((a, b) => natCompare(a.unit, b.unit) || a.activeFrom.localeCompare(b.activeFrom));
   return out;
 }
 
@@ -594,11 +645,13 @@ export function calcPeriodCapacity(
 /**
  * Splits every non-voided incident into per-day slices (clipped to <= today) and applies the
  * per-driver per-calendar-month free Home time allowance strictly in chronological date order.
+ * When `fleet` is provided, days where the truck was not in the fleet are excluded.
  */
 export function expandIncidentsByDay(
   incidents: Iterable<OffdayIncident>,
   today: string,
-  freeHomeDaysPerMonth: number
+  freeHomeDaysPerMonth: number,
+  fleet?: OffdayFleetRow[]
 ): DaySlice[] {
   const makePartyWeights = (inc: OffdayIncident, weight: number): DayPartyWeight[] => {
     const ps = incidentParties(inc);
@@ -606,11 +659,33 @@ export function expandIncidentsByDay(
     return ps.map((party) => ({ party, raw: share, free: 0, billable: share }));
   };
 
+  let fleetByUnit: Map<string, OffdayFleetRow[]> | null = null;
+  if (fleet) {
+    fleetByUnit = new Map();
+    for (const f of fleet) {
+      const list = fleetByUnit.get(f.unit) ?? [];
+      list.push(f);
+      fleetByUnit.set(f.unit, list);
+    }
+  }
+  const inFleet = (unit: string, date: string): boolean => {
+    if (!fleetByUnit) return true;
+    const rows = fleetByUnit.get(unit);
+    if (!rows?.length) return false;
+    for (const f of rows) {
+      if (!f.activeFrom || f.activeFrom > date) continue;
+      if (f.activeTo && date > f.activeTo) continue;
+      return true;
+    }
+    return false;
+  };
+
   const slices: DaySlice[] = [];
   for (const inc of incidents) {
     if (inc.voided || !isYmd(inc.startDate)) continue;
     if (inc.startDate > today) continue;
     if (inc.hoursLost !== null) {
+      if (!inFleet(inc.unit, inc.startDate)) continue;
       const w = inc.hoursLost / 24;
       slices.push({
         date: inc.startDate,
@@ -625,6 +700,7 @@ export function expandIncidentsByDay(
       const rawEnd = effectiveEndDate(inc, today);
       const end = rawEnd <= today ? rawEnd : today;
       for (let d = inc.startDate; d <= end; d = addDays(d, 1)) {
+        if (!inFleet(inc.unit, d)) continue;
         slices.push({
           date: d,
           month: d.slice(0, 7),
@@ -1017,6 +1093,7 @@ export function calcMonthForecast(
       if (inc.voided || !isYmd(inc.startDate)) continue;
       if (inc.hoursLost !== null) {
         if (inc.startDate < mStart || inc.startDate > mEnd) continue;
+        if (!isUnitInFleetOnDate(fleet, inc.unit, inc.startDate)) continue;
         const w = inc.hoursLost / 24;
         const kind: ForecastSlice['kind'] = inc.startDate <= today ? 'elapsed' : 'scheduled';
         monthSlices.push({ date: inc.startDate, weight: w, billableWeight: w, kind, incident: inc });
@@ -1033,6 +1110,7 @@ export function calcMonthForecast(
           const sFrom = inc.startDate > mStart ? inc.startDate : mStart;
           const sTo = today < mEnd ? today : mEnd;
           for (let d = sFrom; d <= sTo; d = addDays(d, 1)) {
+            if (!isUnitInFleetOnDate(fleet, inc.unit, d)) continue;
             monthSlices.push({ date: d, weight: 1, billableWeight: 1, kind: 'elapsed', incident: inc });
           }
         }
@@ -1045,6 +1123,7 @@ export function calcMonthForecast(
       const sFrom = inc.startDate > mStart ? inc.startDate : mStart;
       const sTo = incEnd < mEnd ? incEnd : mEnd;
       for (let d = sFrom; d <= sTo; d = addDays(d, 1)) {
+        if (!isUnitInFleetOnDate(fleet, inc.unit, d)) continue;
         const kind: ForecastSlice['kind'] = d <= today ? 'elapsed' : 'scheduled';
         monthSlices.push({ date: d, weight: 1, billableWeight: 1, kind, incident: inc });
         if (kind === 'scheduled') {
@@ -1068,6 +1147,7 @@ export function calcMonthForecast(
             })();
         const fStart = addDays(today, 1);
         for (let d = fStart; d <= horizonEnd; d = addDays(d, 1)) {
+          if (!isUnitInFleetOnDate(fleet, inc.unit, d)) continue;
           const uk = `${inc.unit}|${d}`;
           const alreadySched = scheduledUnitDayWeight.get(uk) ?? 0;
           if (alreadySched >= 1 || ongoingUnitDayUsed.has(uk)) continue;
@@ -1314,7 +1394,7 @@ export function computeOffdaysAnalytics(params: {
 }): OverviewAnalytics {
   const { month, today, incidents, fleet, reasons, freeHomeDaysPerMonth } = params;
   const reasonMap = new Map(reasons.map((r) => [r.id, r.name]));
-  const slices = expandIncidentsByDay(incidents, today, freeHomeDaysPerMonth);
+  const slices = expandIncidentsByDay(incidents, today, freeHomeDaysPerMonth, fleet);
 
   // Discover all relevant months from fleet, slices, and selected month
   const monthSet = new Set<string>([month, today.slice(0, 7)]);
@@ -1906,6 +1986,7 @@ export function computeOffdaysAnalytics(params: {
           if (inc.hoursLost !== null) {
             const mo = inc.startDate.slice(0, 7);
             if (!touchedMonths.has(mo)) continue;
+            if (!isUnitInFleetOnDate(fleet, inc.unit, inc.startDate)) continue;
             const wt = inc.hoursLost / 24;
             if (inc.startDate <= predAnchor) {
               wSlices.push({ date: inc.startDate, month: mo, weight: wt, billableWeight: wt, kind: 'elapsed', incident: inc });
@@ -1929,6 +2010,7 @@ export function computeOffdaysAnalytics(params: {
               const from = inc.startDate > ms ? inc.startDate : ms;
               const to = eEnd < me ? eEnd : me;
               for (let d = from; d <= to; d = addDays(d, 1)) {
+                if (!isUnitInFleetOnDate(fleet, inc.unit, d)) continue;
                 wSlices.push({ date: d, month: mo, weight: 1, billableWeight: 1, kind: 'elapsed', incident: inc });
               }
             }
@@ -1943,6 +2025,7 @@ export function computeOffdaysAnalytics(params: {
                 const from = inc.startDate > predStart ? inc.startDate : predStart;
                 const to = incEnd < predEnd ? incEnd : predEnd;
                 for (let d = from; d <= to; d = addDays(d, 1)) {
+                  if (!isUnitInFleetOnDate(fleet, inc.unit, d)) continue;
                   wSlices.push({ date: d, month: d.slice(0, 7), weight: 1, billableWeight: 1, kind: 'scheduled', incident: inc });
                   schedUnitDay.set(`${inc.unit}|${d}`, 1);
                 }
@@ -1969,6 +2052,7 @@ export function computeOffdaysAnalytics(params: {
               })();
           const from = predStart > addDays(predAnchor, 1) ? predStart : addDays(predAnchor, 1);
           for (let d = from; d <= horizonEnd; d = addDays(d, 1)) {
+            if (!isUnitInFleetOnDate(fleet, inc.unit, d)) continue;
             const uk = `${inc.unit}|${d}`;
             const already = schedUnitDay.get(uk) ?? 0;
             if (already >= 1 || ongoingUnitDay.has(uk)) continue;
@@ -2227,6 +2311,538 @@ export function computeOffdaysAnalytics(params: {
     topRepeatDrivers,
     weeks,
   };
+}
+
+// ───────────────────────── Fleet Status Calculation & Excel Export ─────────────────────────
+
+export type FleetTruckStatus = 'active' | 'inactive' | 'left';
+export type FleetStatusFilter = 'all' | 'active' | 'inactive' | 'was_inactive' | 'left';
+export type FleetStatusSortKey =
+  | 'unit'
+  | 'owner'
+  | 'driver'
+  | 'status'
+  | 'supposed'
+  | 'worked'
+  | 'inactive'
+  | 'otherOff'
+  | 'inactiveRanges';
+
+export interface FleetStatusInactiveRange {
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  days: number;
+}
+
+export interface FleetStatusDayIncident {
+  id: string;
+  parties: OffdayParty[];
+  reasonName: string;
+  hoursLost: number | null;
+  ongoing: boolean;
+  note: string;
+  loadNo: string;
+}
+
+export interface FleetStatusDayItem {
+  date: string;
+  inFleet: boolean;
+  future: boolean;
+  kind: 'worked' | 'inactive' | 'other_off' | 'partial' | 'not_in_fleet' | 'future';
+  supposed: number;
+  worked: number;
+  inactive: number;
+  otherOff: number;
+  incidents: FleetStatusDayIncident[];
+  ignoredIncidents: FleetStatusDayIncident[];
+}
+
+export interface FleetStatusTruckRow {
+  unit: string;
+  owner: string;
+  driver: string;
+  status: FleetTruckStatus;
+  statusLabel: 'Active' | 'Inactive' | 'Left';
+  leftDate: string;
+  fleetPeriods: Array<{ activeFrom: string; activeTo: string }>;
+  supposed: number;
+  worked: number;
+  inactive: number;
+  otherOff: number;
+  wasInactive: boolean;
+  inactiveRanges: FleetStatusInactiveRange[];
+  inactiveRangesText: string;
+  timeline: FleetStatusDayItem[];
+}
+
+export interface FleetStatusTotals {
+  trucks: number;
+  supposed: number;
+  worked: number;
+  inactive: number;
+  otherOff: number;
+}
+
+export interface FleetStatusReport {
+  startDate: string;
+  endDate: string;
+  effectiveEndDate: string;
+  today: string;
+  rows: FleetStatusTruckRow[];
+  totals: FleetStatusTotals;
+  groupTotals: {
+    active: FleetStatusTotals;
+    inactive: FleetStatusTotals;
+    left: FleetStatusTotals;
+  };
+  counts: {
+    all: number;
+    active: number;
+    inactive: number;
+    was_inactive: number;
+    left: number;
+  };
+}
+
+function fmtFleetDateShort(ymd: string, includeYear: boolean): string {
+  const y = ymd.slice(0, 4);
+  const m = MONTHS_SHORT[Number(ymd.slice(5, 7)) - 1] ?? '';
+  const d = Number(ymd.slice(8, 10));
+  return includeYear ? `${m} ${d}, ${y}` : `${m} ${d}`;
+}
+
+export function formatInactiveRangesText(ranges: FleetStatusInactiveRange[], includeYear = false): string {
+  if (!ranges.length) return '';
+  return ranges
+    .map((rg) => {
+      if (rg.startDate === rg.endDate) return fmtFleetDateShort(rg.startDate, includeYear);
+      const sameYear = rg.startDate.slice(0, 4) === rg.endDate.slice(0, 4);
+      const sameMonth = rg.startDate.slice(0, 7) === rg.endDate.slice(0, 7);
+      if (sameMonth && !includeYear) {
+        return `${fmtFleetDateShort(rg.startDate, false)}–${Number(rg.endDate.slice(8, 10))}`;
+      }
+      if (sameMonth && includeYear) {
+        return `${fmtFleetDateShort(rg.startDate, false)}–${Number(rg.endDate.slice(8, 10))}, ${rg.endDate.slice(0, 4)}`;
+      }
+      if (sameYear && !includeYear) {
+        return `${fmtFleetDateShort(rg.startDate, false)} – ${fmtFleetDateShort(rg.endDate, false)}`;
+      }
+      return `${fmtFleetDateShort(rg.startDate, true)} – ${fmtFleetDateShort(rg.endDate, true)}`;
+    })
+    .join(', ');
+}
+
+export function summarizeFleetStatusRows(rows: FleetStatusTruckRow[]): {
+  totals: FleetStatusTotals;
+  groupTotals: {
+    active: FleetStatusTotals;
+    inactive: FleetStatusTotals;
+    left: FleetStatusTotals;
+  };
+} {
+  const sumGroup = (list: FleetStatusTruckRow[]): FleetStatusTotals => {
+    const supposed = r2(list.reduce((a, r) => a + r.supposed, 0));
+    const inactive = r2(list.reduce((a, r) => a + r.inactive, 0));
+    const otherOff = r2(list.reduce((a, r) => a + r.otherOff, 0));
+    const worked = r2(Math.max(0, supposed - inactive - otherOff));
+    return { trucks: list.length, supposed, worked, inactive, otherOff };
+  };
+
+  return {
+    totals: sumGroup(rows),
+    groupTotals: {
+      active: sumGroup(rows.filter((r) => r.status === 'active')),
+      inactive: sumGroup(rows.filter((r) => r.status === 'inactive')),
+      left: sumGroup(rows.filter((r) => r.status === 'left')),
+    },
+  };
+}
+
+export function filterAndSortFleetStatusRows(
+  rows: FleetStatusTruckRow[],
+  opts?: {
+    filter?: FleetStatusFilter;
+    q?: string;
+    sortBy?: FleetStatusSortKey;
+    sortDir?: 'asc' | 'desc';
+  }
+): FleetStatusTruckRow[] {
+  const filter = opts?.filter ?? 'all';
+  const q = (opts?.q ?? '').trim().toLowerCase();
+  const sortBy = opts?.sortBy ?? 'unit';
+  const sortDir = opts?.sortDir === 'desc' ? 'desc' : 'asc';
+
+  const filtered = rows.filter((r) => {
+    if (filter === 'active' && r.status !== 'active') return false;
+    if (filter === 'inactive' && r.status !== 'inactive') return false;
+    if (filter === 'was_inactive' && !r.wasInactive) return false;
+    if (filter === 'left' && r.status !== 'left') return false;
+    if (q) {
+      const hay = `${r.unit} ${r.owner} ${r.driver}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const statusOrder: Record<FleetTruckStatus, number> = { active: 0, inactive: 1, left: 2 };
+  const dir = sortDir === 'desc' ? -1 : 1;
+
+  return filtered.sort((a, b) => {
+    let cmp = 0;
+    switch (sortBy) {
+      case 'owner':
+        cmp = (a.owner || '').localeCompare(b.owner || '', undefined, { sensitivity: 'base' });
+        break;
+      case 'driver':
+        cmp = (a.driver || '').localeCompare(b.driver || '', undefined, { sensitivity: 'base' });
+        break;
+      case 'status':
+        cmp = statusOrder[a.status] - statusOrder[b.status];
+        break;
+      case 'supposed':
+        cmp = a.supposed - b.supposed;
+        break;
+      case 'worked':
+        cmp = a.worked - b.worked;
+        break;
+      case 'inactive':
+        cmp = a.inactive - b.inactive;
+        break;
+      case 'otherOff':
+        cmp = a.otherOff - b.otherOff;
+        break;
+      case 'inactiveRanges': {
+        const aKey = a.inactiveRanges[0]?.startDate || '9999-99-99';
+        const bKey = b.inactiveRanges[0]?.startDate || '9999-99-99';
+        cmp = aKey.localeCompare(bKey);
+        break;
+      }
+      case 'unit':
+      default:
+        cmp = natCompare(a.unit, b.unit);
+        break;
+    }
+    return cmp !== 0 ? cmp * dir : natCompare(a.unit, b.unit);
+  });
+}
+
+/**
+ * Pure Fleet Status computation for any date range [startDate, endDate] clipped to <= today.
+ * Rules per truck, per fleet day:
+ * - Supposed = days truck was in the fleet.
+ * - Inactive = fleet days tagged "HR/No driver" (even if co-tagged with other parties, counts as 1 inactive day).
+ * - Other off = fleet days off for any other reason (all Home time counts as off, including free allowance).
+ * - Worked = Supposed - Inactive - Other off.
+ * - Never count the same day twice; partial day = hours / 24.
+ */
+export function computeFleetStatus(params: {
+  startDate: string;
+  endDate: string;
+  today: string;
+  fleet: OffdayFleetRow[];
+  incidents: OffdayIncident[];
+  reasons: OffdayReason[];
+  unitMeta?: Map<string, { owner?: string; driver?: string }>;
+}): FleetStatusReport {
+  const { startDate, endDate, today, fleet, incidents, reasons, unitMeta } = params;
+  if (!isYmd(startDate) || !isYmd(endDate) || endDate < startDate) {
+    throw new UserError('Select a valid date range (start date must be on or before end date)');
+  }
+
+  const effectiveEnd = endDate <= today ? endDate : today;
+  const multiYear = startDate.slice(0, 4) !== endDate.slice(0, 4) || startDate.slice(0, 4) !== today.slice(0, 4);
+  const reasonMap = new Map(reasons.map((r) => [r.id, r.name]));
+
+  // Index fleet periods by unit
+  const fleetByUnit = new Map<string, OffdayFleetRow[]>();
+  for (const f of fleet) {
+    if (!f.unit || !isYmd(f.activeFrom)) continue;
+    const list = fleetByUnit.get(f.unit) ?? [];
+    list.push({ unit: f.unit, activeFrom: f.activeFrom, activeTo: f.activeTo || '' });
+    fleetByUnit.set(f.unit, list);
+  }
+  for (const list of fleetByUnit.values()) {
+    list.sort((a, b) => a.activeFrom.localeCompare(b.activeFrom));
+  }
+
+  // Index live incidents by unit
+  const liveIncidentsByUnit = new Map<string, OffdayIncident[]>();
+  const lastDriverByUnit = new Map<string, string>();
+  const sortedLive = incidents
+    .filter((e) => !e.voided && isYmd(e.startDate))
+    .sort((a, b) => b.startDate.localeCompare(a.startDate));
+  for (const inc of sortedLive) {
+    const list = liveIncidentsByUnit.get(inc.unit) ?? [];
+    list.push(inc);
+    liveIncidentsByUnit.set(inc.unit, list);
+    if (inc.driver && !lastDriverByUnit.has(inc.unit)) {
+      lastDriverByUnit.set(inc.unit, inc.driver);
+    }
+  }
+
+  const unitInFleet = (unit: string, date: string): boolean => {
+    const periods = fleetByUnit.get(unit);
+    if (!periods?.length) return false;
+    for (const p of periods) {
+      if (p.activeFrom > date) continue;
+      if (p.activeTo && date > p.activeTo) continue;
+      return true;
+    }
+    return false;
+  };
+
+  const incidentCoversDate = (inc: OffdayIncident, date: string): boolean => {
+    if (inc.hoursLost !== null) return inc.startDate === date;
+    const end = effectiveEndDate(inc, today);
+    return inc.startDate <= date && date <= end;
+  };
+
+  const toDayIncident = (inc: OffdayIncident): FleetStatusDayIncident => ({
+    id: inc.id,
+    parties: incidentParties(inc),
+    reasonName: reasonMap.get(inc.reasonId) ?? inc.reasonId,
+    hoursLost: inc.hoursLost,
+    ongoing: inc.ongoing,
+    note: inc.note,
+    loadNo: inc.loadNo,
+  });
+
+  const allUnits = [...fleetByUnit.keys()].sort(natCompare);
+  const rows: FleetStatusTruckRow[] = [];
+
+  for (const unit of allUnits) {
+    const periods = fleetByUnit.get(unit) ?? [];
+    const unitIncs = liveIncidentsByUnit.get(unit) ?? [];
+    const meta = unitMeta?.get(unit);
+    const owner = (meta?.owner ?? '').trim();
+    const driver = (meta?.driver ?? '').trim() || lastDriverByUnit.get(unit) || '';
+
+    // Current status as of `today`
+    const inFleetToday = unitInFleet(unit, today);
+    let status: FleetTruckStatus;
+    let statusLabel: 'Active' | 'Inactive' | 'Left';
+    let leftDate = '';
+
+    if (!inFleetToday) {
+      status = 'left';
+      statusLabel = 'Left';
+      const closed = periods.filter((p) => Boolean(p.activeTo)).sort((a, b) => a.activeTo.localeCompare(b.activeTo));
+      const latestClosed = closed[closed.length - 1];
+      if (latestClosed && isYmd(latestClosed.activeTo)) {
+        leftDate = addDays(latestClosed.activeTo, 1);
+      }
+    } else {
+      const hrToday = unitIncs.some(
+        (inc) => incidentCoversDate(inc, today) && incidentParties(inc).includes('HR/No driver')
+      );
+      if (hrToday) {
+        status = 'inactive';
+        statusLabel = 'Inactive';
+      } else {
+        status = 'active';
+        statusLabel = 'Active';
+      }
+    }
+
+    let supposed = 0;
+    let inactiveRaw = 0;
+    let otherOffRaw = 0;
+    const inactiveDates: string[] = [];
+    const timeline: FleetStatusDayItem[] = [];
+
+    for (let d = startDate; d <= endDate; d = addDays(d, 1)) {
+      const inFleet = unitInFleet(unit, d);
+      if (d > today) {
+        timeline.push({
+          date: d,
+          inFleet,
+          future: true,
+          kind: 'future',
+          supposed: 0,
+          worked: 0,
+          inactive: 0,
+          otherOff: 0,
+          incidents: [],
+          ignoredIncidents: [],
+        });
+        continue;
+      }
+
+      const covering = unitIncs.filter((inc) => incidentCoversDate(inc, d));
+      const mappedIncs = covering.map(toDayIncident);
+
+      if (!inFleet) {
+        timeline.push({
+          date: d,
+          inFleet: false,
+          future: false,
+          kind: 'not_in_fleet',
+          supposed: 0,
+          worked: 0,
+          inactive: 0,
+          otherOff: 0,
+          incidents: [],
+          ignoredIncidents: mappedIncs,
+        });
+        continue;
+      }
+
+      // Fleet day: calculate weights without ever counting the same day twice.
+      // "HR/No driver" takes precedence; any co-tagged day still counts as 1 inactive day.
+      let hrWeight = 0;
+      let otherWeight = 0;
+      for (const inc of covering) {
+        const w = inc.hoursLost !== null ? Math.min(1, Math.max(0, inc.hoursLost / 24)) : 1;
+        if (incidentParties(inc).includes('HR/No driver')) {
+          hrWeight += w;
+        } else {
+          otherWeight += w;
+        }
+      }
+
+      const dayInactive = Math.min(1, hrWeight);
+      const dayOtherOff = Math.min(Math.max(0, 1 - dayInactive), otherWeight);
+      const dayWorked = Math.max(0, 1 - dayInactive - dayOtherOff);
+
+      supposed += 1;
+      inactiveRaw += dayInactive;
+      otherOffRaw += dayOtherOff;
+      if (dayInactive > 0) inactiveDates.push(d);
+
+      let kind: FleetStatusDayItem['kind'] = 'worked';
+      if (dayInactive >= 1) kind = 'inactive';
+      else if (dayOtherOff >= 1) kind = 'other_off';
+      else if (dayInactive > 0 || dayOtherOff > 0) kind = 'partial';
+
+      timeline.push({
+        date: d,
+        inFleet: true,
+        future: false,
+        kind,
+        supposed: 1,
+        worked: r2(dayWorked),
+        inactive: r2(dayInactive),
+        otherOff: r2(dayOtherOff),
+        incidents: mappedIncs,
+        ignoredIncidents: [],
+      });
+    }
+
+    const inactive = r2(inactiveRaw);
+    const otherOff = r2(otherOffRaw);
+    const worked = r2(Math.max(0, supposed - inactive - otherOff));
+
+    // Merge back-to-back inactive dates into contiguous ranges
+    const inactiveRanges: FleetStatusInactiveRange[] = [];
+    for (const d of inactiveDates) {
+      const prev = inactiveRanges[inactiveRanges.length - 1];
+      if (prev && addDays(prev.endDate, 1) === d) {
+        prev.endDate = d;
+        prev.days++;
+      } else {
+        inactiveRanges.push({ startDate: d, endDate: d, days: 1 });
+      }
+    }
+
+    rows.push({
+      unit,
+      owner,
+      driver,
+      status,
+      statusLabel,
+      leftDate,
+      fleetPeriods: periods.map((p) => ({ activeFrom: p.activeFrom, activeTo: p.activeTo })),
+      supposed: r2(supposed),
+      worked,
+      inactive,
+      otherOff,
+      wasInactive: inactive > 0,
+      inactiveRanges,
+      inactiveRangesText: formatInactiveRangesText(inactiveRanges, multiYear),
+      timeline,
+    });
+  }
+
+  const { totals, groupTotals } = summarizeFleetStatusRows(rows);
+
+  return {
+    startDate,
+    endDate,
+    effectiveEndDate: startDate <= today ? effectiveEnd : '',
+    today,
+    rows,
+    totals,
+    groupTotals,
+    counts: {
+      all: rows.length,
+      active: rows.filter((r) => r.status === 'active').length,
+      inactive: rows.filter((r) => r.status === 'inactive').length,
+      was_inactive: rows.filter((r) => r.wasInactive).length,
+      left: rows.filter((r) => r.status === 'left').length,
+    },
+  };
+}
+
+export function buildFleetStatusXlsx(params: {
+  report: FleetStatusReport;
+  filter?: FleetStatusFilter;
+  q?: string;
+  sortBy?: FleetStatusSortKey;
+  sortDir?: 'asc' | 'desc';
+}): Buffer {
+  const filter = params.filter ?? 'all';
+  const q = (params.q ?? '').trim();
+  const sortBy = params.sortBy ?? 'unit';
+  const sortDir = params.sortDir ?? 'asc';
+
+  const visible = filterAndSortFleetStatusRows(params.report.rows, { filter, q, sortBy, sortDir });
+  const { totals, groupTotals } = summarizeFleetStatusRows(visible);
+
+  const filterLabels: Record<FleetStatusFilter, string> = {
+    all: 'All',
+    active: 'Active now',
+    inactive: 'Inactive now',
+    was_inactive: 'Was inactive',
+    left: 'Left',
+  };
+
+  const mainRows: Array<Array<string | number | boolean | null>> = [
+    ['Unit', 'Owner', 'Driver', 'Status', 'Supposed', 'Worked', 'Inactive', 'Other Off', 'Inactive Date Ranges'],
+    ...visible.map((r) => [
+      r.unit,
+      r.owner,
+      r.driver,
+      r.statusLabel,
+      r.supposed,
+      r.worked,
+      r.inactive,
+      r.otherOff,
+      r.inactiveRangesText,
+    ]),
+    [],
+    ['TOTAL', `${totals.trucks} truck${totals.trucks === 1 ? '' : 's'}`, '', '', totals.supposed, totals.worked, totals.inactive, totals.otherOff, ''],
+    ['Active now', `${groupTotals.active.trucks} truck${groupTotals.active.trucks === 1 ? '' : 's'}`, '', 'Active', groupTotals.active.supposed, groupTotals.active.worked, groupTotals.active.inactive, groupTotals.active.otherOff, ''],
+    ['Inactive now', `${groupTotals.inactive.trucks} truck${groupTotals.inactive.trucks === 1 ? '' : 's'}`, '', 'Inactive', groupTotals.inactive.supposed, groupTotals.inactive.worked, groupTotals.inactive.inactive, groupTotals.inactive.otherOff, ''],
+    ['Left', `${groupTotals.left.trucks} truck${groupTotals.left.trucks === 1 ? '' : 's'}`, '', 'Left', groupTotals.left.supposed, groupTotals.left.worked, groupTotals.left.inactive, groupTotals.left.otherOff, ''],
+  ];
+
+  const summaryRows: Array<Array<string | number | boolean | null>> = [
+    ['Field', 'Value'],
+    ['Date Range', `${params.report.startDate} to ${params.report.endDate}`],
+    ['Counted Through', params.report.effectiveEndDate || 'No elapsed days'],
+    ['Filter', filterLabels[filter] ?? filter],
+    ['Search', q || '(none)'],
+    ['Trucks Shown', totals.trucks],
+    ['Supposed Days', totals.supposed],
+    ['Worked Days', totals.worked],
+    ['Inactive Days', totals.inactive],
+    ['Other Off Days', totals.otherOff],
+  ];
+
+  return buildWorkbookXlsx([
+    { name: 'Fleet Status', rows: mainRows },
+    { name: 'Summary', rows: summaryRows },
+  ]);
 }
 
 // ───────────────────────── Pure Validation & Overlap Detection ─────────────────────────
@@ -3636,24 +4252,18 @@ export async function markTruckStandingHR(params: {
   return sheets.runSerial(async () => {
     const now = new Date().toISOString();
 
-    // Ensure truck is active in offday_fleet (activeTo = '')
-    const nextFleet = odState.fleet.map((f) => ({ ...f }));
-    const existingFleet = nextFleet.filter((f) => f.unit === unit);
-    if (!existingFleet.length) {
-      nextFleet.push({ unit, activeFrom: startDate, activeTo: '' });
+    // Ensure truck is active in offday_fleet starting on startDate without reopening prior closed periods
+    const nextFleet = applyTruckReactivate(odState.fleet, unit, startDate);
+    if (
+      nextFleet.length !== odState.fleet.length ||
+      nextFleet.some(
+        (f, idx) =>
+          f.unit !== odState.fleet[idx]?.unit ||
+          f.activeFrom !== odState.fleet[idx]?.activeFrom ||
+          f.activeTo !== odState.fleet[idx]?.activeTo
+      )
+    ) {
       await saveFleet(nextFleet);
-    } else {
-      let changed = false;
-      const latest = existingFleet[existingFleet.length - 1];
-      if (latest.activeTo) {
-        latest.activeTo = '';
-        changed = true;
-      }
-      if (latest.activeFrom > startDate) {
-        latest.activeFrom = startDate;
-        changed = true;
-      }
-      if (changed) await saveFleet(nextFleet);
     }
 
     // Pick valid active HR/No driver reason
@@ -3825,7 +4435,8 @@ export async function removeOrDeactivateOffdayTruck(params: {
 }
 
 /**
- * Reactivates a previously deactivated truck in Off Days fleet (clears activeTo on latest row or adds row).
+ * Reactivates a previously deactivated truck in Off Days fleet by keeping prior closed
+ * periods intact and adding a new open period starting on `activeFrom`.
  */
 export async function reactivateOffdayTruck(params: {
   unit: string;
@@ -3838,14 +4449,7 @@ export async function reactivateOffdayTruck(params: {
   const sheets = await getSheets();
 
   return sheets.runSerial(async () => {
-    const nextFleet = odState.fleet.map((f) => ({ ...f }));
-    const rows = nextFleet.filter((f) => f.unit === unit);
-    if (!rows.length) {
-      nextFleet.push({ unit, activeFrom: fromDate, activeTo: '' });
-    } else {
-      const latest = rows[rows.length - 1];
-      latest.activeTo = '';
-    }
+    const nextFleet = applyTruckReactivate(odState.fleet, unit, fromDate);
     await saveFleet(nextFleet);
     return odState.fleet;
   });
@@ -3957,12 +4561,13 @@ async function buildTruckCatalog() {
   const main = sheets.snapshot();
   const map = new Map<
     string,
-    { unit: string; driver: string; archived: boolean; activeFrom: string; activeTo: string }
+    { unit: string; owner: string; driver: string; archived: boolean; activeFrom: string; activeTo: string }
   >();
 
   for (const a of main.archived) {
     map.set(a.unit, {
       unit: a.unit,
+      owner: a.owner ?? '',
       driver: a.driver,
       archived: true,
       activeFrom: a.createdAt ? a.createdAt.slice(0, 10) : '',
@@ -3972,6 +4577,7 @@ async function buildTruckCatalog() {
   for (const u of main.units) {
     map.set(u.unit, {
       unit: u.unit,
+      owner: u.owner ?? '',
       driver: u.driver,
       archived: false,
       activeFrom: u.createdAt ? u.createdAt.slice(0, 10) : '',
@@ -3983,10 +4589,11 @@ async function buildTruckCatalog() {
     if (cur) {
       cur.activeFrom = f.activeFrom;
       cur.activeTo = f.activeTo;
-      if (f.activeTo) cur.archived = true;
+      cur.archived = Boolean(f.activeTo);
     } else {
       map.set(f.unit, {
         unit: f.unit,
+        owner: '',
         driver: '',
         archived: Boolean(f.activeTo),
         activeFrom: f.activeFrom,
@@ -4481,6 +5088,103 @@ export function registerOffdays(app: Express): void {
     })
   );
 
+  // Fleet Status report endpoint (date range clipped to today, per-truck metrics & day-by-day timeline)
+  app.get(
+    '/api/offdays/fleet-status',
+    h(async (req, res) => {
+      const today = todayET();
+      const defaultStart = monthStart(today.slice(0, 7));
+      const defaultEnd = monthEnd(today.slice(0, 7));
+      const startDate =
+        typeof req.query.startDate === 'string' && req.query.startDate.trim()
+          ? req.query.startDate.trim()
+          : defaultStart;
+      const endDate =
+        typeof req.query.endDate === 'string' && req.query.endDate.trim()
+          ? req.query.endDate.trim()
+          : defaultEnd;
+
+      const catalog = await buildTruckCatalog();
+      const unitMeta = new Map(catalog.map((t) => [t.unit, { owner: t.owner, driver: t.driver }]));
+
+      const report = computeFleetStatus({
+        startDate,
+        endDate,
+        today,
+        fleet: odState.fleet,
+        incidents: [...odState.latest.values()],
+        reasons: odState.reasons,
+        unitMeta,
+      });
+
+      res.json(report);
+    })
+  );
+
+  // Fleet Status Excel export (exports EXACTLY what is filtered & sorted on screen)
+  app.get(
+    '/api/offdays/fleet-status/export.xlsx',
+    h(async (req, res) => {
+      const today = todayET();
+      const defaultStart = monthStart(today.slice(0, 7));
+      const defaultEnd = monthEnd(today.slice(0, 7));
+      const startDate =
+        typeof req.query.startDate === 'string' && req.query.startDate.trim()
+          ? req.query.startDate.trim()
+          : defaultStart;
+      const endDate =
+        typeof req.query.endDate === 'string' && req.query.endDate.trim()
+          ? req.query.endDate.trim()
+          : defaultEnd;
+
+      const rawFilter = typeof req.query.filter === 'string' ? req.query.filter.trim() : 'all';
+      const validFilters: FleetStatusFilter[] = ['all', 'active', 'inactive', 'was_inactive', 'left'];
+      const filter: FleetStatusFilter = validFilters.includes(rawFilter as FleetStatusFilter)
+        ? (rawFilter as FleetStatusFilter)
+        : 'all';
+
+      const rawSort = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : 'unit';
+      const validSorts: FleetStatusSortKey[] = [
+        'unit',
+        'owner',
+        'driver',
+        'status',
+        'supposed',
+        'worked',
+        'inactive',
+        'otherOff',
+        'inactiveRanges',
+      ];
+      const sortBy: FleetStatusSortKey = validSorts.includes(rawSort as FleetStatusSortKey)
+        ? (rawSort as FleetStatusSortKey)
+        : 'unit';
+      const sortDir: 'asc' | 'desc' = req.query.sortDir === 'desc' ? 'desc' : 'asc';
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+
+      const catalog = await buildTruckCatalog();
+      const unitMeta = new Map(catalog.map((t) => [t.unit, { owner: t.owner, driver: t.driver }]));
+
+      const report = computeFleetStatus({
+        startDate,
+        endDate,
+        today,
+        fleet: odState.fleet,
+        incidents: [...odState.latest.values()],
+        reasons: odState.reasons,
+        unitMeta,
+      });
+
+      const xlsxBuf = buildFleetStatusXlsx({ report, filter, q, sortBy, sortDir });
+      const fname = `fleet-status-${startDate}-to-${endDate}.xlsx`;
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+      res.send(xlsxBuf);
+    })
+  );
+
   // Overview & Weeks analytics endpoint
   app.get(
     '/api/offdays/analytics',
@@ -4518,7 +5222,7 @@ export function registerOffdays(app: Express): void {
       const driverByUnit = new Map(catalog.map((t) => [t.unit, t.driver]));
 
       const allLive = [...odState.latest.values()].filter((e) => !e.voided);
-      const slices = expandIncidentsByDay(allLive, today, odState.settings.freeHomeDaysPerMonth);
+      const slices = expandIncidentsByDay(allLive, today, odState.settings.freeHomeDaysPerMonth, odState.fleet);
       const slicesByUnitDate = new Map<string, DaySlice[]>();
       for (const s of slices) {
         if (s.date < wRangeStart || s.date > wRangeEnd) continue;
